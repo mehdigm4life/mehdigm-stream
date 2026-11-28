@@ -105,12 +105,17 @@ class AnimeWitcher : MainAPI() {
         }
 
         val cloudstreamEpisodes = episodes.mapIndexed { index, episode ->
-            newEpisode(AnimeWitcherParser.episodeUrl(item.id, episode.id)) {
-                this.name = episode.name
-                this.episode = episode.number ?: (index + 1)
-                this.season = 1
-                this.posterUrl = episode.posterUrl
-            }
+            // These are internal provider routes, not URLs relative to FIRESTORE_ORIGIN.
+            newEpisode(
+                url = AnimeWitcherParser.episodeUrl(item.id, episode.id),
+                initializer = {
+                    this.name = episode.name
+                    this.episode = episode.number ?: (index + 1)
+                    this.season = 1
+                    this.posterUrl = episode.posterUrl
+                },
+                fix = false,
+            )
         }
         return newTvSeriesLoadResponse(item.title, canonicalUrl, contentType, cloudstreamEpisodes) {
             this.posterUrl = item.posterUrl
@@ -230,12 +235,12 @@ class AnimeWitcher : MainAPI() {
         val type = contentType(item.rawType)
         val url = AnimeWitcherParser.catalogUrl(item.id)
         return if (type == TvType.AnimeMovie) {
-            newMovieSearchResponse(item.title, url, type) {
+            newMovieSearchResponse(item.title, url, type, fix = false) {
                 this.posterUrl = item.posterUrl
                 this.year = item.year
             }
         } else {
-            newAnimeSearchResponse(item.title, url, type) {
+            newAnimeSearchResponse(item.title, url, type, fix = false) {
                 this.posterUrl = item.posterUrl
                 this.year = item.year
                 item.dubbed?.let { addDubStatus(it) }

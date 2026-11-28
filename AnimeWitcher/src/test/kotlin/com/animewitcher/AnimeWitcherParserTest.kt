@@ -155,6 +155,14 @@ class AnimeWitcherParserTest {
         assertEquals(animeId, route?.animeId)
         assertEquals(episodeId, route?.episodeId)
         assertEquals("anime", AnimeWitcherParser.parseRoute(AnimeWitcherParser.catalogUrl(animeId))?.kind)
+        val legacyCatalogUrl = "https://firestore.googleapis.com/${AnimeWitcherParser.catalogUrl(animeId)}"
+        assertEquals(animeId, AnimeWitcherParser.parseRoute(legacyCatalogUrl)?.animeId)
+        val legacyEpisodeUrl = "https://firestore.googleapis.com/${AnimeWitcherParser.episodeUrl(animeId, episodeId)}"
+        val legacyEpisodeRoute = AnimeWitcherParser.parseRoute(legacyEpisodeUrl)
+        assertEquals("episode", legacyEpisodeRoute?.kind)
+        assertEquals(animeId, legacyEpisodeRoute?.animeId)
+        assertEquals(episodeId, legacyEpisodeRoute?.episodeId)
+        assertNull(AnimeWitcherParser.parseRoute("https://example.com/${AnimeWitcherParser.catalogUrl(animeId)}"))
         assertNull(AnimeWitcherParser.parseRoute("animewitcher://anime/a%2Fb"))
         assertNull(AnimeWitcherParser.parseRoute("animewitcher://anime/.."))
     }

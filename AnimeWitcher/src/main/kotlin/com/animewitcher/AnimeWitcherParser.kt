@@ -364,7 +364,17 @@ internal object AnimeWitcherParser {
         "animewitcher://episode/${encodeSegment(animeId)}/${encodeSegment(episodeId)}"
 
     fun parseRoute(rawUrl: String): AnimeWitcherRoute? {
-        val uri = runCatching { URI(rawUrl.trim()) }.getOrNull() ?: return null
+        val input = runCatching { URI(rawUrl.trim()) }.getOrNull() ?: return null
+        val uri = when {
+            input.scheme.equals("animewitcher", ignoreCase = true) -> input
+            // Older builds let CloudStream's fixUrl prepend mainUrl to the custom route.
+            // Keep those already-cached detail links working after the plugin is updated.
+            (input.scheme.equals("http", ignoreCase = true) || input.scheme.equals("https", ignoreCase = true)) &&
+                input.host?.equals("firestore.googleapis.com", ignoreCase = true) == true &&
+                input.rawPath.orEmpty().startsWith("/animewitcher://") ->
+                runCatching { URI(input.rawPath.orEmpty().removePrefix("/")) }.getOrNull() ?: return null
+            else -> return null
+        }
         if (!uri.scheme.equals("animewitcher", ignoreCase = true)) return null
         val kind = uri.host?.lowercase(Locale.ROOT) ?: return null
         val segments = uri.rawPath.orEmpty().split('/').filter(String::isNotBlank).mapNotNull(::decodeSegment)
