@@ -518,5 +518,27 @@
         "url": "https://github.com/mehdigm4life/mehdigm-stream/raw/refs/heads/main/build/MySeed.cs3",
         "name": "ماي سيد (MySeed)",
         "description": "MySeed — بحث وتصفح ومشاهدة وتحميل الأفلام والمسلسلات والحلقات."
+    },
+    {
+        "iconUrl": "https://raw.githubusercontent.com/mehdigm4life/mehdigm-stream/main/AnimeWitcher/src/main/assets/icon.png",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/mehdigm4life/mehdigm-stream",
+        "fileSize": 0,
+        "status": 1,
+        "language": "ar",
+        "authors": [
+            "mehdigm4life"
+        ],
+        "tvTypes": [
+            "Anime",
+            "AnimeMovie",
+            "OVA",
+            "TvSeries"
+        ],
+        "version": 1,
+        "internalName": "AnimeWitcher",
+        "url": "https://github.com/mehdigm4life/mehdigm-stream/raw/refs/heads/main/build/AnimeWitcher.cs3",
+        "name": "أنمي ويتشر (Anime Witcher)",
+        "description": "Anime Witcher — تصفح وابحث عن الأنمي، واستعرض الحلقات ومصادر التشغيل المتاحة."
     }
 ]
