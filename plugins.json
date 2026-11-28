@@ -523,7 +523,7 @@
         "iconUrl": "https://raw.githubusercontent.com/mehdigm4life/mehdigm-stream/main/AnimeWitcher/src/main/assets/icon.png",
         "apiVersion": 1,
         "repositoryUrl": "https://github.com/mehdigm4life/mehdigm-stream",
-        "fileSize": 51095,
+        "fileSize": 52091,
         "status": 1,
         "language": "ar",
         "authors": [
@@ -535,7 +535,7 @@
             "OVA",
             "TvSeries"
         ],
-        "version": 2,
+        "version": 3,
         "internalName": "AnimeWitcher",
         "url": "https://github.com/mehdigm4life/mehdigm-stream/raw/refs/heads/main/build/AnimeWitcher.cs3",
         "name": "أنمي ويتشر (Anime Witcher)",
