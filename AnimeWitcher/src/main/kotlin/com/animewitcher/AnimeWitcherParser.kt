@@ -62,6 +62,13 @@ internal data class AnimeWitcherRoute(
 /** Pure data/URL helpers; kept separate from network calls so the wire formats can be tested. */
 internal object AnimeWitcherParser {
     private val mapper = ObjectMapper()
+    private val streamTapeHosts = setOf(
+        "streamtape.com",
+        "streamtape.net",
+        "streamtape.xyz",
+        "watchadsontape.com",
+        "shavetape.cash",
+    )
 
     fun parseJson(text: String): JsonNode? = runCatching { mapper.readTree(text) }.getOrNull()
 
@@ -341,6 +348,29 @@ internal object AnimeWitcherParser {
         val word4 = words.word4?.takeIf(String::isNotBlank) ?: return null
         val extracted = extractBetweenMarkers(pageText, word3, word4) ?: return null
         return cleanExtractedTarget(extracted)
+    }
+
+    /**
+     * StreamTape's `/get_video` URL is a short-lived signed redirect. CloudStream's
+     * StreamTape extractor expects the player page, where it can obtain a fresh link.
+     */
+    fun streamTapePlayerPageUrl(rawUrl: String): String? {
+        val safeUrl = safeHttpUrl(rawUrl) ?: return null
+        val uri = runCatching { URI(safeUrl) }.getOrNull() ?: return null
+        val host = uri.host?.lowercase(Locale.ROOT) ?: return null
+        if (streamTapeHosts.none { host == it || host.endsWith(".$it") }) return null
+        if (!uri.path.orEmpty().trimEnd('/').equals("/get_video", ignoreCase = true)) return null
+
+        val id = uri.rawQuery.orEmpty().split('&').firstNotNullOfOrNull { parameter ->
+            val key = decodeSegment(parameter.substringBefore('='))
+            if (key?.equals("id", ignoreCase = true) == true) {
+                decodeSegment(parameter.substringAfter('=', ""))
+            } else {
+                null
+            }
+        }?.trim()?.takeIf { it.matches(Regex("[A-Za-z0-9_-]{4,80}")) } ?: return null
+
+        return "https://streamtape.com/v/$id"
     }
 
     private fun cleanExtractedTarget(raw: String): String? {

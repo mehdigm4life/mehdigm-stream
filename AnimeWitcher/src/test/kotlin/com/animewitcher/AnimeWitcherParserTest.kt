@@ -203,6 +203,25 @@ class AnimeWitcherParserTest {
     }
 
     @Test
+    fun normalizesStreamTapeGetVideoLinksToPlayerPages() {
+        val signedUrl =
+            "https://streamtape.com/get_video?id=abc123&expires=1795974129&ip=test-ip&token=test-token&dl=1"
+
+        assertEquals(
+            "https://streamtape.com/v/abc123",
+            AnimeWitcherParser.streamTapePlayerPageUrl(signedUrl),
+        )
+        assertEquals(
+            "https://streamtape.com/v/xyz789",
+            AnimeWitcherParser.streamTapePlayerPageUrl(
+                "https://www.streamtape.com/get_video?dl=1&amp;id=xyz789",
+            ),
+        )
+        assertNull(AnimeWitcherParser.streamTapePlayerPageUrl("https://example.com/get_video?id=abc123"))
+        assertNull(AnimeWitcherParser.streamTapePlayerPageUrl("https://streamtape.com/get_video?id=bad%2Fid"))
+    }
+
+    @Test
     fun normalizesArabicSearchTextAndQualityLabels() {
         assertEquals("افلام انمي", AnimeWitcherParser.normalizeSearchText("أَفْلام أنمي"))
         assertEquals(2160, AnimeWitcherParser.qualityHeight("4K UHD"))

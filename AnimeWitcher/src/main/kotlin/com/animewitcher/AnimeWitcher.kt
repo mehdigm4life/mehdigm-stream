@@ -142,7 +142,13 @@ class AnimeWitcher : MainAPI() {
         var emittedAny = false
 
         suspend fun resolve(source: AnimeWitcherVideoSource): Boolean {
-            val mediaKind = AnimeWitcherParser.mediaKind(source.url, source.direct)
+            val streamTapePageUrl = AnimeWitcherParser.streamTapePlayerPageUrl(source.url)
+            val extractorUrl = streamTapePageUrl ?: source.url
+            val mediaKind = if (streamTapePageUrl == null) {
+                AnimeWitcherParser.mediaKind(source.url, source.direct)
+            } else {
+                null
+            }
             if (mediaKind != null) {
                 if (!seen.add(source.url)) return false
                 callback(
@@ -160,7 +166,7 @@ class AnimeWitcher : MainAPI() {
 
             var extractedAny = false
             try {
-                loadExtractor(source.url, source.url, subtitleCallback) { link ->
+                loadExtractor(extractorUrl, source.url, subtitleCallback) { link ->
                     if (seen.add(link.url)) {
                         callback(link)
                         extractedAny = true
@@ -177,15 +183,17 @@ class AnimeWitcher : MainAPI() {
             // per-server Firestore document. Reuse that data only as a fallback to CloudStream's
             // normal extractor registry; values are fetched on demand and never persisted.
             for (resolvedUrl in api.resolveServerWords(source)) {
-                val resolvedSource = source.copy(url = resolvedUrl, direct = false)
-                val resolvedKind = AnimeWitcherParser.mediaKind(resolvedUrl)
+                val resolvedPlayerUrl = AnimeWitcherParser.streamTapePlayerPageUrl(resolvedUrl)
+                val extractorTarget = resolvedPlayerUrl ?: resolvedUrl
+                val resolvedSource = source.copy(url = extractorTarget, direct = false)
+                val resolvedKind = AnimeWitcherParser.mediaKind(extractorTarget)
                 if (resolvedKind != null) {
-                    if (!seen.add(resolvedUrl)) continue
+                    if (!seen.add(extractorTarget)) continue
                     callback(
                         newExtractorLink(
                             source = "Anime Witcher",
                             name = linkLabel(source),
-                            url = resolvedUrl,
+                            url = extractorTarget,
                             type = resolvedKind.toExtractorType(),
                         ) {
                             this.quality = source.quality.toQualityValue()
