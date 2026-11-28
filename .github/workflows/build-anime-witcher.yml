@@ -1,0 +1,133 @@
+name: Build Anime Witcher Plugin
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'AnimeWitcher/**'
+      - 'plugins.json'
+      - 'build.gradle.kts'
+      - 'settings.gradle.kts'
+      - 'gradle/**'
+      - 'gradlew'
+      - '.github/workflows/build-anime-witcher.yml'
+
+permissions:
+  contents: write
+  checks: write
+
+jobs:
+  build:
+    if: github.event_name != 'push' || (!contains(github.event.head_commit.message, '[skip ci]') && !contains(github.event.head_commit.message, '🤖'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v5
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+
+      - name: Test and build Anime Witcher
+        run: |
+          set -o pipefail
+          chmod +x gradlew
+          echo "sdk.dir=$ANDROID_HOME" > local.properties
+          ./gradlew :AnimeWitcher:testDebugUnitTest :AnimeWitcher:make --no-daemon --stacktrace 2>&1 | tee gradle.log
+          test -s AnimeWitcher/build/AnimeWitcher.cs3
+
+      - name: Publish filtered build diagnostics to GitHub Checks
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_SHA: ${{ github.sha }}
+          GH_REPO: ${{ github.repository }}
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          from pathlib import Path
+          import subprocess
+          import xml.etree.ElementTree as ET
+
+          log = Path("gradle.log")
+          lines = log.read_text(encoding="utf-8", errors="replace").splitlines() if log.exists() else []
+          diagnostics = [line for line in lines if (
+              "AnimeWitcher.kt:" in line or "AnimeWitcherApi.kt:" in line or
+              "AnimeWitcherParser.kt:" in line or "AnimeWitcherParserTest.kt:" in line or
+              re.search(r"(?i)(error:|what went wrong|could not resolve|could not find|failed to resolve)", line)
+          )]
+          test_failures = []
+          for report in Path("AnimeWitcher/build/test-results/testDebugUnitTest").glob("TEST-*.xml"):
+              try:
+                  root = ET.parse(report).getroot()
+              except ET.ParseError:
+                  continue
+              for case in root.iter("testcase"):
+                  for failure in list(case.findall("failure")) + list(case.findall("error")):
+                      message = failure.attrib.get("message", "").strip()
+                      test_failures.append(f"{case.attrib.get('name', 'unknown test')}: {message}")
+          diagnostic_text = "\n".join(diagnostics[-100:]) or "No compiler/dependency diagnostic lines matched."
+          if test_failures:
+              diagnostic_text += "\n\nJUnit failure details:\n" + "\n".join(test_failures[-20:])
+          diagnostic_text = diagnostic_text[-10000:]
+          conclusion = "success" if os.environ.get("JOB_STATUS") == "success" else "failure"
+          payload = {
+              "name": "AnimeWitcher Gradle Diagnostics",
+              "head_sha": os.environ["GH_SHA"],
+              "status": "completed",
+              "conclusion": conclusion,
+              "output": {
+                  "title": f"AnimeWitcher Gradle diagnostics ({conclusion})",
+                  "summary": f"Gradle test/build: {conclusion}\n\nFiltered diagnostics:\n{diagnostic_text}",
+                  "text": diagnostic_text,
+              },
+          }
+          Path("gradle-check.json").write_text(json.dumps(payload), encoding="utf-8")
+          subprocess.run(
+              ["gh", "api", "--method", "POST", f"repos/{os.environ['GH_REPO']}/check-runs", "--input", "gradle-check.json"],
+              check=False,
+          )
+          PY
+
+      - name: Upload Anime Witcher plugin artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AnimeWitcher
+          path: AnimeWitcher/build/AnimeWitcher.cs3
+
+      - name: Copy artifact and update catalog size
+        run: |
+          mkdir -p build
+          cp -f AnimeWitcher/build/AnimeWitcher.cs3 build/AnimeWitcher.cs3
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+
+          catalog = Path("plugins.json")
+          plugins = json.loads(catalog.read_text(encoding="utf-8"))
+          size = Path("build/AnimeWitcher.cs3").stat().st_size
+          matches = [plugin for plugin in plugins if plugin.get("internalName") == "AnimeWitcher"]
+          if len(matches) != 1:
+              raise SystemExit("Expected exactly one AnimeWitcher entry in plugins.json")
+          matches[0]["fileSize"] = size
+          catalog.write_text(json.dumps(plugins, ensure_ascii=False, indent=4) + "\n", encoding="utf-8")
+          PY
+
+      - name: Publish built plugin to the current branch
+        run: |
+          git config --local user.email "github-actions[bot]@users.noreply.github.com"
+          git config --local user.name "github-actions[bot]"
+          git add -f build/AnimeWitcher.cs3 plugins.json
+          if ! git diff --cached --quiet; then
+            git commit -m "🤖 Build AnimeWitcher.cs3 [skip ci]"
+            git pull --rebase origin "$GITHUB_REF_NAME"
+            git push origin "$GITHUB_REF_NAME"
+          fi
