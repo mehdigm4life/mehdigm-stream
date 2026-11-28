@@ -38,7 +38,7 @@ class AnimeWitcherPlugin : Plugin() {
 class AnimeWitcher : MainAPI() {
     private val api = AnimeWitcherApi()
 
-    override var name = "Anime Witcher"
+    override var name = "أنمي ويتشر (Anime Witcher)"
     override var mainUrl = AnimeWitcherApi.FIRESTORE_ORIGIN
     override var lang = "ar"
     override val hasMainPage = true
