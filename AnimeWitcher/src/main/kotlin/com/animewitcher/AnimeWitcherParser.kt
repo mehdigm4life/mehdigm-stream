@@ -351,26 +351,52 @@ internal object AnimeWitcherParser {
     }
 
     /**
-     * StreamTape's `/get_video` URL is a short-lived signed redirect. CloudStream's
-     * StreamTape extractor expects the player page, where it can obtain a fresh link.
+     * StreamTape `/v/{id}` URLs are HTML player pages even when their title ends in `.mp4`.
+     * `/get_video` is a short-lived signed redirect. Route both forms through `/v/{id}` so
+     * CloudStream's StreamTape extractor can obtain the actual media URL before playback.
      */
     fun streamTapePlayerPageUrl(rawUrl: String): String? {
         val safeUrl = safeHttpUrl(rawUrl) ?: return null
         val uri = runCatching { URI(safeUrl) }.getOrNull() ?: return null
         val host = uri.host?.lowercase(Locale.ROOT) ?: return null
         if (streamTapeHosts.none { host == it || host.endsWith(".$it") }) return null
-        if (!uri.path.orEmpty().trimEnd('/').equals("/get_video", ignoreCase = true)) return null
 
-        val id = uri.rawQuery.orEmpty().split('&').firstNotNullOfOrNull { parameter ->
-            val key = decodeSegment(parameter.substringBefore('='))
-            if (key?.equals("id", ignoreCase = true) == true) {
-                decodeSegment(parameter.substringAfter('=', ""))
-            } else {
-                null
+        val pathSegments = uri.path.orEmpty().split('/').filter(String::isNotBlank)
+        val route = pathSegments.firstOrNull()?.lowercase(Locale.ROOT) ?: return null
+        val id = when (route) {
+            "get_video" -> uri.rawQuery.orEmpty().split('&').firstNotNullOfOrNull { parameter ->
+                val key = decodeSegment(parameter.substringBefore('='))
+                if (key?.equals("id", ignoreCase = true) == true) {
+                    decodeSegment(parameter.substringAfter('=', ""))
+                } else {
+                    null
+                }
             }
+            "v", "e" -> pathSegments.getOrNull(1)
+            else -> null
         }?.trim()?.takeIf { it.matches(Regex("[A-Za-z0-9_-]{4,80}")) } ?: return null
 
-        return "https://streamtape.com/v/$id"
+        val title = if (route == "v") {
+            pathSegments.drop(2).takeIf { it.isNotEmpty() }?.joinToString("/") { encodeSegment(it) }
+        } else {
+            null
+        }
+        return buildString {
+            append("https://streamtape.com/v/")
+            append(id)
+            title?.let { append('/'); append(it) }
+        }
+    }
+
+    fun isStreamTapePlayerPage(rawUrl: String): Boolean {
+        val safeUrl = safeHttpUrl(rawUrl) ?: return false
+        val uri = runCatching { URI(safeUrl) }.getOrNull() ?: return false
+        val host = uri.host?.lowercase(Locale.ROOT) ?: return false
+        if (streamTapeHosts.none { host == it || host.endsWith(".$it") }) return false
+        val segments = uri.path.orEmpty().split('/').filter(String::isNotBlank)
+        val route = segments.firstOrNull()?.lowercase(Locale.ROOT)
+        return (route == "v" || route == "e") &&
+            segments.getOrNull(1)?.matches(Regex("[A-Za-z0-9_-]{4,80}")) == true
     }
 
     private fun cleanExtractedTarget(raw: String): String? {
@@ -444,6 +470,8 @@ internal object AnimeWitcherParser {
     }
 
     fun mediaKind(rawUrl: String, knownDirect: Boolean = false): AnimeWitcherMediaKind? {
+        // StreamTape player URLs can have an .mp4-looking title but return HTML, not media bytes.
+        if (streamTapePlayerPageUrl(rawUrl) != null) return null
         val uri = runCatching { URI(rawUrl) }.getOrNull() ?: return null
         val path = uri.path.orEmpty().lowercase(Locale.ROOT)
         return when {
@@ -495,7 +523,7 @@ internal object AnimeWitcherParser {
                 name = firstNonBlank(text(source.get("name")), text(source.get("quality"))) ?: "جودة مباشرة",
                 quality = firstNonBlank(text(source.get("name")), text(source.get("quality"))),
                 url = url,
-                direct = true,
+                direct = streamTapePlayerPageUrl(url) == null,
             )
         }.distinctBy { it.url }
     }

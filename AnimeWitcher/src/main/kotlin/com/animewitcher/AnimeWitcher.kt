@@ -167,7 +167,8 @@ class AnimeWitcher : MainAPI() {
             var extractedAny = false
             try {
                 loadExtractor(extractorUrl, source.url, subtitleCallback) { link ->
-                    if (seen.add(link.url)) {
+                    // Never publish a StreamTape HTML player page as if it were a media file.
+                    if (!AnimeWitcherParser.isStreamTapePlayerPage(link.url) && seen.add(link.url)) {
                         callback(link)
                         extractedAny = true
                     }
@@ -204,7 +205,7 @@ class AnimeWitcher : MainAPI() {
                 }
                 try {
                     loadExtractor(resolvedSource.url, source.url, subtitleCallback) { link ->
-                        if (seen.add(link.url)) {
+                        if (!AnimeWitcherParser.isStreamTapePlayerPage(link.url) && seen.add(link.url)) {
                             callback(link)
                             extractedAny = true
                         }

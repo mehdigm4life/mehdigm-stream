@@ -222,6 +222,46 @@ class AnimeWitcherParserTest {
     }
 
     @Test
+    fun streamTapePlayerPagesAreNotClassifiedAsDirectMedia() {
+        val playerPage = "https://streamtape.com/v/abc123/Kyoufu_Collector_008_1080p.mp4"
+
+        assertEquals(playerPage, AnimeWitcherParser.streamTapePlayerPageUrl(playerPage))
+        assertTrue(AnimeWitcherParser.isStreamTapePlayerPage(playerPage))
+        assertNull(AnimeWitcherParser.mediaKind(playerPage, knownDirect = true))
+        assertEquals(
+            "https://streamtape.com/v/xyz789",
+            AnimeWitcherParser.streamTapePlayerPageUrl("https://streamtape.com/e/xyz789"),
+        )
+        assertFalse(AnimeWitcherParser.isStreamTapePlayerPage("https://streamtape.com/get_video?id=abc123"))
+    }
+
+    @Test
+    fun streamTapeQualityPlayerPagesAreNotMarkedDirect() {
+        val document = AnimeWitcherParser.parseJson(
+            """
+            {
+              "name": "projects/demo/databases/(default)/documents/anime_list/demo/episodes/episode-1",
+              "fields": {
+                "name": {"stringValue": "الحلقة 1"},
+                "qualities": {"arrayValue": {"values": [
+                  {"mapValue": {"fields": {
+                    "name": {"stringValue": "1080p"},
+                    "video_uri": {"stringValue": "https://streamtape.com/v/abc123/Kyoufu_Collector_008_1080p.mp4"}
+                  }}}
+                ]}}
+              }
+            }
+            """.trimIndent(),
+        )!!
+
+        val source = AnimeWitcherParser.parseEpisodeDocument(document, 0)?.sources?.single()
+
+        assertNotNull(source)
+        assertFalse(source!!.direct)
+        assertNull(AnimeWitcherParser.mediaKind(source.url, source.direct))
+    }
+
+    @Test
     fun normalizesArabicSearchTextAndQualityLabels() {
         assertEquals("افلام انمي", AnimeWitcherParser.normalizeSearchText("أَفْلام أنمي"))
         assertEquals(2160, AnimeWitcherParser.qualityHeight("4K UHD"))
