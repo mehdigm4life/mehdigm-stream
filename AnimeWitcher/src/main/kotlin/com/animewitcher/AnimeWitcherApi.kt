@@ -237,7 +237,7 @@ internal class AnimeWitcherApi {
             }
             val response = getJson("$base?$query") ?: break
             val pageDocuments = response.get("documents")?.takeIf { it.isArray } ?: break
-            pageDocuments.forEach { documents += it }
+            pageDocuments.forEach { documents.add(it) }
             token = response.path("nextPageToken").asText().takeIf(String::isNotBlank)
             page++
         } while (!token.isNullOrBlank() && page < MAX_COLLECTION_PAGES)
