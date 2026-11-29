@@ -1710,19 +1710,6 @@ internal object MySeedParser {
                 val decoded = decodeBase64Url(payload) ?: return null
                 return absoluteHttpUrl(decoded, base)
             }
-            if (uri.host?.lowercase(Locale.ROOT) in MYSEED_PLAYER_HOSTS && path.equals("/vid/", ignoreCase = true)) {
-                val encodedId = uri.rawQuery.orEmpty().split('&')
-                    .firstOrNull { it.substringBefore('=').equals("id", ignoreCase = true) }
-                    ?.substringAfter('=', "")
-                    ?.takeIf(String::isNotBlank)
-                if (encodedId != null) {
-                    val id = runCatching {
-                        URLDecoder.decode(encodedId.replace("+", "%2B"), "UTF-8")
-                    }.getOrDefault(encodedId)
-                    val decoded = decodeBase64Url(id) ?: return null
-                    return absoluteHttpUrl(decoded, base)
-                }
-            }
             return absolute
         }
         val decoded = decodeBase64Url(clean) ?: return null
