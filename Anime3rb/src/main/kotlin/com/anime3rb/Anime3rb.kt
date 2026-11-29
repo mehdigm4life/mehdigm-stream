@@ -315,7 +315,7 @@ class Anime3rb(private val context: android.content.Context) : MainAPI() {
         return false
     }
 
-    private fun emitStream(
+    private suspend fun emitStream(
         url: String,
         label: String,
         mimeType: String?,
@@ -338,7 +338,7 @@ class Anime3rb(private val context: android.content.Context) : MainAPI() {
         )
     }
 
-    private fun emitDownload(
+    private suspend fun emitDownload(
         downloadUrl: String,
         label: String,
         referer: String,
