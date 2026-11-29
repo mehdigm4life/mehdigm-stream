@@ -1,4 +1,4 @@
-version = 4
+version = 5
 
 cloudstream {
     description = "Anime Witcher — تصفح وابحث عن الأنمي، واستعرض الحلقات ومصادر التشغيل المتاحة."
