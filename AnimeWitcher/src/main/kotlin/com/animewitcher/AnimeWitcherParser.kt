@@ -2,7 +2,6 @@ package com.animewitcher
 
 import com.fasterxml.jackson.databind.JsonNode
 import com.fasterxml.jackson.databind.ObjectMapper
-import com.lagradost.cloudstream3.ShowStatus
 import com.fasterxml.jackson.databind.node.BooleanNode
 import com.fasterxml.jackson.databind.node.DoubleNode
 import com.fasterxml.jackson.databind.node.LongNode
@@ -15,6 +14,8 @@ import java.net.URLEncoder
 import java.text.Normalizer
 import java.util.Locale
 
+internal enum class AnimeWitcherShowStatus { ONGOING, COMPLETED }
+
 internal data class AnimeWitcherCatalogItem(
     val id: String,
     val title: String,
@@ -25,7 +26,7 @@ internal data class AnimeWitcherCatalogItem(
     val tags: List<String>,
     val score: Double?,
     val dubbed: Boolean?,
-    val showStatus: ShowStatus?,
+    val showStatus: AnimeWitcherShowStatus?,
 )
 
 internal data class AnimeWitcherVideoSource(
@@ -214,15 +215,15 @@ internal object AnimeWitcherParser {
         )
     }
 
-    private fun parseShowStatus(node: JsonNode?): ShowStatus? {
+    private fun parseShowStatus(node: JsonNode?): AnimeWitcherShowStatus? {
         val status = text(node)?.lowercase(Locale.ROOT) ?: return null
         return when {
             status.contains("مستمر") || status.contains("يعرض") ||
                 status.contains("ongoing") || status.contains("airing") || status.contains("returning") ->
-                ShowStatus.Ongoing
+                AnimeWitcherShowStatus.ONGOING
             status.contains("مكتمل") || status.contains("منتهي") || status.contains("انتهى") ||
                 status.contains("completed") || status.contains("finished") || status.contains("ended") ->
-                ShowStatus.Completed
+                AnimeWitcherShowStatus.COMPLETED
             else -> null
         }
     }

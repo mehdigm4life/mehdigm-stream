@@ -1,6 +1,5 @@
 package com.animewitcher
 
-import com.lagradost.cloudstream3.ShowStatus
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -39,7 +38,7 @@ class AnimeWitcherParserTest {
         assertEquals("مسلسل", item?.rawType)
         assertEquals("https://images.example/poster.jpg", item?.posterUrl)
         assertEquals(2026, item?.year)
-        assertEquals(ShowStatus.Completed, item?.showStatus)
+        assertEquals(AnimeWitcherShowStatus.COMPLETED, item?.showStatus)
         assertEquals(8.5, item?.score!!, 0.001)
         assertEquals(listOf("رعب", "غموض"), item.tags)
     }
@@ -106,8 +105,8 @@ class AnimeWitcherParserTest {
             ),
         )
 
-        assertEquals(ShowStatus.Ongoing, ongoing?.showStatus)
-        assertEquals(ShowStatus.Completed, completed?.showStatus)
+        assertEquals(AnimeWitcherShowStatus.ONGOING, ongoing?.showStatus)
+        assertEquals(AnimeWitcherShowStatus.COMPLETED, completed?.showStatus)
         assertNull(unknown?.showStatus)
     }
 

@@ -6,6 +6,7 @@ import com.lagradost.cloudstream3.MainAPI
 import com.lagradost.cloudstream3.MainPageRequest
 import com.lagradost.cloudstream3.SearchResponse
 import com.lagradost.cloudstream3.SearchResponseList
+import com.lagradost.cloudstream3.ShowStatus
 import com.lagradost.cloudstream3.SubtitleFile
 import com.lagradost.cloudstream3.TvType
 import com.lagradost.cloudstream3.addDubStatus
@@ -122,7 +123,7 @@ class AnimeWitcher : MainAPI() {
             this.plot = item.plot
             this.year = item.year
             this.tags = item.tags
-            this.showStatus = item.showStatus
+            this.showStatus = item.showStatus.toCloudStreamShowStatus()
         }
     }
 
@@ -269,6 +270,12 @@ class AnimeWitcher : MainAPI() {
         source.quality?.takeIf(String::isNotBlank)?.let(::add)
         if (source.openInBrowser) add("قد يتطلب فتحًا خارجيًا")
     }.joinToString(" · ")
+
+    private fun AnimeWitcherShowStatus?.toCloudStreamShowStatus(): ShowStatus? = when (this) {
+        AnimeWitcherShowStatus.ONGOING -> ShowStatus.Ongoing
+        AnimeWitcherShowStatus.COMPLETED -> ShowStatus.Completed
+        null -> null
+    }
 
     private fun AnimeWitcherMediaKind.toExtractorType(): ExtractorLinkType = when (this) {
         AnimeWitcherMediaKind.M3U8 -> ExtractorLinkType.M3U8
