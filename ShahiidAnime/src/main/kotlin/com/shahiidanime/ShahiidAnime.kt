@@ -8,6 +8,7 @@ import com.lagradost.cloudstream3.HomePageResponse
 import com.lagradost.cloudstream3.LoadResponse
 import com.lagradost.cloudstream3.MainAPI
 import com.lagradost.cloudstream3.MainPageRequest
+import com.lagradost.cloudstream3.Score
 import com.lagradost.cloudstream3.SearchResponse
 import com.lagradost.cloudstream3.SubtitleFile
 import com.lagradost.cloudstream3.TvType
@@ -24,7 +25,6 @@ import com.lagradost.cloudstream3.newMovieSearchResponse
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.Qualities
-import com.lagradost.cloudstream3.utils.Score
 import com.lagradost.cloudstream3.utils.loadExtractor
 import com.lagradost.cloudstream3.utils.newExtractorLink
 import kotlinx.coroutines.CancellationException
@@ -127,10 +127,10 @@ class ShahiidAnime : MainAPI() {
     private fun ShahiidAnimeParser.SearchItem.toSearchResponse(): SearchResponse {
         val tvType = if (kind == ShahiidAnimeParser.ContentKind.MOVIE) TvType.AnimeMovie else TvType.Anime
         return if (tvType == TvType.AnimeMovie) {
-            newMovieSearchResponse(displayTitle, url, tvType) {
+            val title = if (dubbed) "$displayTitle — مدبلج" else displayTitle
+            newMovieSearchResponse(title, url, tvType) {
                 posterUrl = poster
                 score?.let { this.score = Score.from10(it) }
-                addDubStatus(dubbed, episode)
             }
         } else {
             newAnimeSearchResponse(displayTitle, url, tvType) {
@@ -231,7 +231,7 @@ class ShahiidAnime : MainAPI() {
         return buildAnime(details, parsed.finalUrl, allEpisodes.values.toList())
     }
 
-    private fun buildMovie(
+    private suspend fun buildMovie(
         parsed: ParsedPage,
         details: ShahiidAnimeParser.Details,
         dubbed: Boolean,
@@ -247,7 +247,7 @@ class ShahiidAnime : MainAPI() {
         tags = if (dubbed && details.tags.none { it.equals("مدبلج", true) }) details.tags + "مدبلج" else details.tags
     }
 
-    private fun buildAnime(
+    private suspend fun buildAnime(
         details: ShahiidAnimeParser.Details,
         url: String,
         rawEpisodes: List<ShahiidAnimeParser.EpisodeItem>,
@@ -275,7 +275,7 @@ class ShahiidAnime : MainAPI() {
         addEpisodes(DubStatus.Dubbed, episodes.filter { it.data.trimEnd('/').lowercase() in dubbedUrls })
     }
 
-    private fun fallbackLoad(
+    private suspend fun fallbackLoad(
         url: String,
         title: String = "Shahiid Anime",
         poster: String? = null,
@@ -361,39 +361,46 @@ class ShahiidAnime : MainAPI() {
         var found = false
         for (candidate in candidates.values) {
             val emittedBefore = emitted.size
-            val wrapped: (ExtractorLink) -> Unit = { extracted ->
-                val identity = "${candidate.purpose.name}|${extracted.url.lowercase()}"
-                if (emitted.add(identity)) {
+            val pendingLinks = java.util.Collections.synchronizedList(ArrayList<ExtractorLink>())
+            val collectLink: (ExtractorLink) -> Unit = { pendingLinks.add(it) }
+
+            suspend fun flushPendingLinks() {
+                val queued = synchronized(pendingLinks) {
+                    pendingLinks.toList().also { pendingLinks.clear() }
+                }
+                for (extracted in queued) {
+                    val identity = "${candidate.purpose.name}|${extracted.url.lowercase()}"
+                    if (!emitted.add(identity)) continue
                     val finalName = displayLinkName(candidate, extracted.name, extracted.quality)
-                    callback(
-                        newExtractorLink(
-                            source = name,
-                            name = finalName,
-                            url = extracted.url,
-                            type = extracted.type,
-                        ) {
-                            referer = extracted.referer.ifBlank { candidate.referer }
-                            quality = extracted.quality
-                            headers = extracted.headers
-                            extractorData = extracted.extractorData
-                        }
-                    )
+                    val wrapped = newExtractorLink(
+                        source = name,
+                        name = finalName,
+                        url = extracted.url,
+                        type = extracted.type,
+                    ) {
+                        referer = extracted.referer.ifBlank { candidate.referer }
+                        quality = extracted.quality
+                        headers = extracted.headers
+                        extractorData = extracted.extractorData
+                    }
+                    callback(wrapped)
                     found = true
                 }
             }
 
             try {
                 when {
-                    ShahiidAnimeParser.isMediaUrl(candidate.url) -> emitDirect(candidate, wrapped)
+                    ShahiidAnimeParser.isMediaUrl(candidate.url) -> emitDirect(candidate, collectLink)
                     ShahiidAnimeParser.isMegaMaxUrl(candidate.url, candidate.label) ->
-                        ShahiidMegaMaxExtractor().getUrl(candidate.url, candidate.referer, subtitleCallback, wrapped)
-                    else -> loadExtractor(candidate.url, candidate.referer, subtitleCallback, wrapped)
+                        ShahiidMegaMaxExtractor().getUrl(candidate.url, candidate.referer, subtitleCallback, collectLink)
+                    else -> loadExtractor(candidate.url, candidate.referer, subtitleCallback, collectLink)
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (e: Exception) {
                 Log.w(name, "Extractor failed (${candidate.label}): ${candidate.url}", e)
             }
+            flushPendingLinks()
 
             // A few providers put the real source in a lightweight iframe page that has no
             // CloudStream extractor registered. Inspect it once for direct HLS/MP4 fallbacks.
@@ -404,8 +411,9 @@ class ShahiidAnime : MainAPI() {
                     .filter { ShahiidAnimeParser.isMediaUrl(it.url) }
                     .forEach { media ->
                         val direct = candidate.copy(url = media.url, label = "${candidate.label} ${media.label}")
-                        emitDirect(direct, wrapped)
+                        emitDirect(direct, collectLink)
                     }
+                flushPendingLinks()
             }
         }
         return found
@@ -423,7 +431,7 @@ class ShahiidAnime : MainAPI() {
         }
     }
 
-    private fun emitDirect(candidate: LinkCandidate, callback: (ExtractorLink) -> Unit) {
+    private suspend fun emitDirect(candidate: LinkCandidate, callback: (ExtractorLink) -> Unit) {
         val type = when {
             candidate.url.contains(".m3u8", true) || candidate.url.contains(".m3u?", true) ||
                 candidate.url.contains("/master.txt", true) -> ExtractorLinkType.M3U8

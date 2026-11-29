@@ -389,7 +389,7 @@ internal object ShahiidAnimeParser {
             if (!directMedia && (isShahiidUrl(url) || isExcludedShareHost(url))) continue
             val label = element.text().trim()
                 .ifBlank { element.attr("title").trim() }
-                .ifBlank { element.parent()?.text()?.trim()?.take(90) }
+                .ifBlank { element.parent()?.text()?.trim()?.take(90).orEmpty() }
                 .ifBlank { hostLabel(url) }
             out.putIfAbsent(url.lowercase(), ExternalLink(url, label))
         }
