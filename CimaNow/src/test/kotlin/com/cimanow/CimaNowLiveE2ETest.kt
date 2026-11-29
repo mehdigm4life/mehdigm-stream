@@ -285,6 +285,11 @@ class CimaNowLiveE2ETest {
         assertEquals(540f, wideViewportPt.first, 0.5f)
         assertEquals(1211f, wideViewportPt.second, 1.5f)
 
+        // A hard upstream WAF denial is not fixed by replaying the same request with a spoofed profile.
+        assertTrue(CimaNowGatewaySolver.shouldRetryDesktopAfterGatewayFailure(manualInteractionRequired = false, hardBlocked = false))
+        assertFalse(CimaNowGatewaySolver.shouldRetryDesktopAfterGatewayFailure(manualInteractionRequired = true, hardBlocked = false))
+        assertFalse(CimaNowGatewaySolver.shouldRetryDesktopAfterGatewayFailure(manualInteractionRequired = false, hardBlocked = true))
+
         // 2. Lossless `evaluateJavascript` JSON string decoding (`JSONTokener`)
         val rawJsStr = org.json.JSONObject.quote(
             "META|4|0|UpnShare|196,420,800,360\nIF|https://cimanow.upns.online/#cfv8l1\nDL|https://reva.cimanowtv.com/f.mp4?dl=1\t1080p \\ \"HD\"",

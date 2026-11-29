@@ -42,6 +42,7 @@ import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.coroutines.resume
 
 /**
@@ -267,6 +268,11 @@ object CimaNowGatewaySolver {
         }
     }
 
+    internal fun shouldRetryDesktopAfterGatewayFailure(
+        manualInteractionRequired: Boolean,
+        hardBlocked: Boolean,
+    ): Boolean = !manualInteractionRequired && !hardBlocked
+
     private fun hostOnly(url: String?): String =
         runCatching { URI(CimaNowNetwork.encodeUrl(url.orEmpty())).host?.lowercase().orEmpty() }.getOrDefault("")
 
@@ -442,6 +448,7 @@ object CimaNowGatewaySolver {
             val previousPreferredUa = CimaNowNetwork.preferredUserAgent
             val activeActivity = if (Build.VERSION.SDK_INT > 0) CimaNowNetwork.resolveActivity() else null
             var manualGatewayInteractionRequested = false
+            var gatewayHardBlocked = false
             val minted = if (Build.VERSION.SDK_INT > 0 && activeActivity != null) {
                 // Attempt #1 preserves the stock WebView identity and any existing gateway session.
                 mintViaAndroidWebView(
@@ -451,12 +458,15 @@ object CimaNowGatewaySolver {
                     attempt = 1,
                     useNativeDefaultUa = true,
                     onManualVerificationRequired = { manualGatewayInteractionRequested = true },
-                ) ?: if (manualGatewayInteractionRequested) {
+                    onGatewayHardBlock = { gatewayHardBlocked = true },
+                ) ?: if (!shouldRetryDesktopAfterGatewayFailure(manualGatewayInteractionRequested, gatewayHardBlocked)) {
+                    if (gatewayHardBlocked) {
+                        logWarn("Skipping desktop-profile retry after the gateway explicitly denied the request")
+                    }
                     null
                 } else {
-                    // Prior gateway diagnostics rejected Android/WebView identity variants. Retry
-                    // with a desktop UA, matching Sec-CH-UA metadata when available, and a document-
-                    // start shim for WebView-only `window.chrome` / `Notification` markers.
+                    // Retry a neutral device/profile failure, but do not replay an explicit gateway
+                    // denial with a different browser identity; that cannot fix a server-side 403.
                     purgeAllWebViewCookiesOnMain()
                     mintViaAndroidWebView(
                         shineUrl = cleanShine,
@@ -465,6 +475,7 @@ object CimaNowGatewaySolver {
                         attempt = 2,
                         useNativeDefaultUa = false,
                         onManualVerificationRequired = { manualGatewayInteractionRequested = true },
+                        onGatewayHardBlock = { gatewayHardBlocked = true },
                     )
                 }
             } else if (Build.VERSION.SDK_INT == 0) {
@@ -494,6 +505,7 @@ object CimaNowGatewaySolver {
         attempt: Int,
         useNativeDefaultUa: Boolean,
         onManualVerificationRequired: () -> Unit,
+        onGatewayHardBlock: () -> Unit,
     ): String? {
         val activity = CimaNowNetwork.resolveActivity() ?: return null
         if (activity.isFinishing || activity.isDestroyed) return null
@@ -505,6 +517,7 @@ object CimaNowGatewaySolver {
         var documentStartShim: Any? = null
         val popupWebViews = ArrayList<WebView>(2)
         val mainHandler = Handler(Looper.getMainLooper())
+        val mainFrameHttpStatusCode = AtomicInteger(0)
 
         return try {
             withContext(Dispatchers.Main) {
@@ -739,6 +752,7 @@ object CimaNowGatewaySolver {
                     }
 
                     override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
+                        mainFrameHttpStatusCode.set(0)
                         val target = url?.trim().orEmpty()
                         normalizeMintedWatchingUrl(target)?.let { minted ->
                             logInfo("Attempt #$attempt onPageStarted captured minted watching URL!")
@@ -764,7 +778,9 @@ object CimaNowGatewaySolver {
                         errorResponse: WebResourceResponse?,
                     ) {
                         if (request?.isForMainFrame == true) {
-                            logWarn("Attempt #$attempt HTTP ${errorResponse?.statusCode} on ${request.url.toString().take(90)}")
+                            val status = errorResponse?.statusCode ?: 0
+                            mainFrameHttpStatusCode.set(status)
+                            logWarn("Attempt #$attempt HTTP $status on ${request.url.toString().take(90)}")
                         }
                     }
 
@@ -865,7 +881,15 @@ object CimaNowGatewaySolver {
                         continue
                     }
 
-                    if (probeResult == "ERR:WAF" || probeResult == "ERR:BROWSER" || probeResult == "ERR:ADBLOCK") {
+                    if (probeResult.startsWith("ERR:WAF")) {
+                        onGatewayHardBlock()
+                        val status = mainFrameHttpStatusCode.get().takeIf { it > 0 }?.toString() ?: "unknown"
+                        logWarn("Attempt #$attempt gateway denied the request (HTTP $status, $probeResult) at ${elapsedMs}ms")
+                        deferred.complete(null)
+                        break
+                    }
+
+                    if (probeResult == "ERR:BROWSER" || probeResult == "ERR:ADBLOCK") {
                         logWarn("Attempt #$attempt gateway rejected page ($probeResult) at ${elapsedMs}ms")
                         deferred.complete(null)
                         break
