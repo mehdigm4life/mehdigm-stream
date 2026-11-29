@@ -1823,6 +1823,7 @@ object CimaNowGatewaySolver {
                                     var lowerBody = bodyText.toLowerCase();
                                     var captchaPrompt = lowerBody.indexOf('solve the captcha') !== -1 || (lowerBody.indexOf('please solve') !== -1 && lowerBody.indexOf('captcha') !== -1) || bodyText.indexOf('الرجاء حل الكابتشا') !== -1 || bodyText.indexOf('حل الكابتشا') !== -1;
                                     if ((captchaPrompt || captchaWidget) && !captchaTokenReady && h !== '#watch-ready') return 'ERR:CAPTCHA';
+                                    if (lowerBody.indexOf('sorry, you have been blocked') !== -1 || lowerBody.indexOf('unable to access freex2line') !== -1 || lowerBody.indexOf('attention required! | cloudflare') !== -1) return 'ERR:WAF';
                                     var iw = Math.round(window.innerWidth || 412);
                                     var ih = Math.round(window.innerHeight || 915);
                                     var countdownText = cd ? String(cd.innerText || cd.textContent || '').trim() : '';
@@ -1866,8 +1867,14 @@ object CimaNowGatewaySolver {
                         }
                         if (pv.startsWith('URL:')) {
                             return cleanup({ url: pv.slice(4), diag });
-                        } else if (pv === 'ERR:CAPTCHA' || pv.startsWith('OVL:') || pv.startsWith('ERR:')) {
+                        } else if (pv === 'ERR:CAPTCHA' || pv.startsWith('OVL:')) {
                             diag.push(ms + ':manual-required:' + pv + ':state=' + await readPageState());
+                            return cleanup({ url: '', diag });
+                        } else if (pv.startsWith('ERR:WAF')) {
+                            diag.push(ms + ':gateway-hard-block:' + pv + ':state=' + await readPageState());
+                            return cleanup({ url: '', diag });
+                        } else if (pv.startsWith('ERR:')) {
+                            diag.push(ms + ':gateway-error:' + pv + ':state=' + await readPageState());
                             return cleanup({ url: '', diag });
                         } else if (pv.startsWith('BTN:') && !buttonClickDone) {
                             buttonClickDone = true;
