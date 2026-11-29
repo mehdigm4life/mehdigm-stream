@@ -77,6 +77,85 @@ internal object Anime3rbParser {
             .takeIf(String::isNotBlank)
     }
 
+    fun mergeCookieHeader(existing: String?, setCookieHeader: String?): String? {
+        val cookies = LinkedHashMap<String, String>()
+        existing.orEmpty().split(';').forEach { pair ->
+            val equals = pair.indexOf('=')
+            if (equals > 0) {
+                val name = pair.substring(0, equals).trim()
+                val value = pair.substring(equals + 1).trim()
+                if (name.isNotBlank() && value.isNotBlank()) cookies[name] = value
+            }
+        }
+        cookieHeaderFromSetCookie(setCookieHeader).orEmpty().split(';').forEach { pair ->
+            val equals = pair.indexOf('=')
+            if (equals > 0) {
+                val name = pair.substring(0, equals).trim()
+                val value = pair.substring(equals + 1).trim()
+                if (name.isNotBlank() && value.isNotBlank()) cookies[name] = value
+            }
+        }
+        return cookies.entries.joinToString("; ") { (name, value) -> "$name=$value" }
+            .takeIf(String::isNotBlank)
+    }
+
+    fun safeReferer(rawUrl: String?): String? {
+        if (rawUrl.isNullOrBlank()) return null
+        val uri = runCatching { URI(rawUrl) }.getOrNull() ?: return null
+        if (uri.scheme?.lowercase(Locale.ROOT) !in setOf("http", "https") || uri.host.isNullOrBlank()) return null
+        return runCatching {
+            URI(uri.scheme, null, uri.host, uri.port, uri.path, null, null).toASCIIString()
+        }.getOrNull()
+    }
+
+    fun mediaRequestHeaders(
+        mediaUrl: String,
+        referer: String?,
+        userAgent: String,
+        cookieHeader: String? = null,
+    ): Map<String, String> = buildMap {
+        put("User-Agent", userAgent)
+        put("Accept", "*/*")
+
+        val safeReferrer = safeReferer(referer)
+        if (!safeReferrer.isNullOrBlank()) {
+            put("Referer", safeReferrer)
+            val referrerUri = runCatching { URI(safeReferrer) }.getOrNull()
+            val scheme = referrerUri?.scheme
+            val host = referrerUri?.host
+            if (referrerUri != null && !scheme.isNullOrBlank() && !host.isNullOrBlank()) {
+                val port = referrerUri.port.takeIf { it >= 0 }?.let { ":$it" }.orEmpty()
+                put("Origin", "$scheme://$host$port")
+            }
+        }
+
+        val mediaHost = runCatching { URI(mediaUrl).host.orEmpty().lowercase(Locale.ROOT) }.getOrDefault("")
+        if ((mediaHost == "anime3rb.com" || mediaHost.endsWith(".anime3rb.com")) && !cookieHeader.isNullOrBlank()) {
+            put("Cookie", cookieHeader)
+        }
+    }
+
+    fun isDownloadUrl(rawUrl: String): Boolean {
+        val path = runCatching { URI(rawUrl).path.orEmpty() }.getOrDefault("")
+        return path.startsWith("/download/", ignoreCase = true)
+    }
+
+    fun isPlayerPageCandidate(rawUrl: String, siteUrl: String = SITE_URL): Boolean {
+        val uri = runCatching { URI(rawUrl) }.getOrNull() ?: return false
+        val path = uri.path.orEmpty()
+        if (isDownloadUrl(rawUrl)) return false
+
+        val siteHost = runCatching { URI(siteUrl).host.orEmpty().lowercase(Locale.ROOT) }.getOrDefault("")
+        val host = uri.host.orEmpty().lowercase(Locale.ROOT)
+        val isSiteHost = host == siteHost || host == "www.$siteHost" || host.endsWith(".$siteHost")
+        val isVid3rbHost = host == "vid3rb.com" || host.endsWith(".vid3rb.com")
+        if (isSiteHost && (path.startsWith("/episode/", ignoreCase = true) || path.startsWith("/titles/", ignoreCase = true))) {
+            return false
+        }
+        if (isVid3rbHost && path.startsWith("/video/", ignoreCase = true)) return false
+        return uri.scheme?.lowercase(Locale.ROOT) in setOf("http", "https") && host.isNotBlank()
+    }
+
     fun cleanTitleText(text: String): String = text
         .replace("\\n", " ")
         .replace('\n', ' ')
@@ -290,8 +369,18 @@ internal object Anime3rbParser {
     }
 
     fun isDirectMediaUrl(rawUrl: String): Boolean {
-        val path = runCatching { URI(rawUrl).path.orEmpty().lowercase(Locale.ROOT) }.getOrDefault("")
-        return path.endsWithAny(".m3u8", ".mpd", ".mp4", ".m4v", ".mkv", ".webm", ".mov", ".avi", ".ts")
+        val uri = runCatching { URI(rawUrl) }.getOrNull() ?: return false
+        val path = uri.path.orEmpty().lowercase(Locale.ROOT)
+        if (path.endsWithAny(".m3u8", ".mpd", ".mp4", ".m4v", ".mkv", ".webm", ".mov", ".avi", ".ts")) {
+            return true
+        }
+
+        // Anime3rb's current player serves signed MP4s from this extensionless route.
+        val host = uri.host.orEmpty().lowercase(Locale.ROOT)
+        val isVid3rbVideo = (host == "vid3rb.com" || host.endsWith(".vid3rb.com")) &&
+            path.startsWith("/video/", ignoreCase = true)
+        val isSigned = Regex("(?i)(?:^|&)(?:token|signature|expires)=").containsMatchIn(uri.rawQuery.orEmpty())
+        return isVid3rbVideo && isSigned
     }
 
     fun mediaKind(rawUrl: String, mimeType: String? = null): Anime3rbMediaKind {

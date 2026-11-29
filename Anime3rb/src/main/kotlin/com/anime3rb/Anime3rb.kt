@@ -57,9 +57,10 @@ class Anime3rb(private val context: android.content.Context) : MainAPI() {
         return try {
             val response = app.get(url, headers = siteHeaders("$mainUrl/"))
             if (response.code in 200..399) {
-                Anime3rbParser.cookieHeaderFromSetCookie(response.headers["set-cookie"])?.let {
-                    savedCookies = it
-                }
+                savedCookies = Anime3rbParser.mergeCookieHeader(
+                    savedCookies,
+                    response.headers["set-cookie"],
+                ).orEmpty()
                 response.document
             } else {
                 null
@@ -160,9 +161,10 @@ class Anime3rb(private val context: android.content.Context) : MainAPI() {
             return emptyList()
         }
         if (postRes.code != 200) return emptyList()
-        Anime3rbParser.cookieHeaderFromSetCookie(postRes.headers["set-cookie"])?.let {
-            savedCookies = it
-        }
+        savedCookies = Anime3rbParser.mergeCookieHeader(
+            savedCookies,
+            postRes.headers["set-cookie"],
+        ).orEmpty()
 
         val responseJson = AppUtils.parseJson<Map<String, Any>>(postRes.text)
         val components = responseJson["components"] as? List<Map<String, Any>> ?: return emptyList()
@@ -235,39 +237,49 @@ class Anime3rb(private val context: android.content.Context) : MainAPI() {
         callback: (ExtractorLink) -> Unit
     ): Boolean {
         val episodeUrl = Anime3rbParser.absoluteUrl(data.trim(), mainUrl) ?: return false
-        val html = try {
-            app.get(episodeUrl, headers = siteHeaders("$mainUrl/")).text
+        val response = try {
+            app.get(episodeUrl, headers = siteHeaders(episodeUrl))
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
             return false
         }
+        savedCookies = Anime3rbParser.mergeCookieHeader(
+            savedCookies,
+            response.headers["set-cookie"],
+        ).orEmpty()
+        val html = response.text
 
         val emittedUrls = HashSet<String>()
         var found = false
         val candidates = Anime3rbParser.extractPlayerCandidates(html, episodeUrl)
         android.util.Log.i(TAG, "loadLinks $episodeUrl candidates=${candidates.size}")
 
-        // Process every player/direct source. Some episode pages expose separate
-        // players for different encodings or hosts; stopping at the first success
-        // silently discarded those qualities.
+        // Only expose actual player streams as playback servers. The site's
+        // /download/<id> links are attachment endpoints; ExoPlayer gets HTTP 403
+        // when it tries to open them as media, so they must not be mixed into
+        // the player's server list.
         for (candidate in candidates) {
+            if (Anime3rbParser.isDownloadUrl(candidate)) continue
+
             if (Anime3rbParser.isDirectMediaUrl(candidate)) {
                 if (emittedUrls.add(candidate)) {
-                    emitStream(candidate, Anime3rbParser.qualityLabel(null, candidate), null, callback)
+                    emitStream(
+                        candidate,
+                        Anime3rbParser.qualityLabel(null, candidate),
+                        null,
+                        episodeUrl,
+                        callback,
+                    )
                     found = true
                 }
-            } else if (emitFromPlayer(candidate, episodeUrl, emittedUrls, callback)) {
+                continue
+            }
+
+            if (!Anime3rbParser.isPlayerPageCandidate(candidate, mainUrl)) continue
+            if (emitFromPlayer(candidate, episodeUrl, emittedUrls, callback)) {
                 found = true
             }
-        }
-
-        // Streaming and download links are independent choices. Always return
-        // the signed per-quality download URLs as well, even when a player works.
-        for (download in Anime3rbParser.extractDownloads(html, episodeUrl)) {
-            if (!emittedUrls.add(download.url)) continue
-            emitDownload(download.url, download.label, episodeUrl, callback)
-            found = true
         }
 
         android.util.Log.i(TAG, "loadLinks found=$found emitted=${emittedUrls.size}")
@@ -283,31 +295,43 @@ class Anime3rb(private val context: android.content.Context) : MainAPI() {
         val host = runCatching { java.net.URI(playerUrl).host.orEmpty() }.getOrDefault("")
         val isVid3rbPlayer = host.equals("vid3rb.com", ignoreCase = true) ||
             host.endsWith(".vid3rb.com", ignoreCase = true)
+        val isAnime3rbPlayer = host.equals("anime3rb.com", ignoreCase = true) ||
+            host.endsWith(".anime3rb.com", ignoreCase = true)
         val referers = if (isVid3rbPlayer) listOf("$mainUrl/", referer) else listOf(referer, "$mainUrl/")
 
         for (pageReferer in referers) {
-            val headers = buildMap {
-                put("User-Agent", USER_AGENT)
-                put("Referer", pageReferer)
-                if (isVid3rbPlayer && host.isNotBlank()) {
-                    put("Host", host)
+            val headers = Anime3rbParser.mediaRequestHeaders(
+                playerUrl,
+                pageReferer,
+                USER_AGENT,
+                savedCookies,
+            ).toMutableMap().apply {
+                if (isVid3rbPlayer) {
                     put("Sec-Fetch-Dest", "iframe")
                     put("Sec-Fetch-Site", "cross-site")
                 }
             }
-            val playerHtml = try {
-                app.get(playerUrl, headers = headers).text
+            val response = try {
+                app.get(playerUrl, headers = headers)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
                 continue
             }
-            android.util.Log.i(TAG, "emitFromPlayer $playerUrl len=${playerHtml.length}")
+            if (isAnime3rbPlayer) {
+                savedCookies = Anime3rbParser.mergeCookieHeader(
+                    savedCookies,
+                    response.headers["set-cookie"],
+                ).orEmpty()
+            }
+            val playerHtml = response.text
+            val safePlayerUrl = Anime3rbParser.safeReferer(playerUrl) ?: "<invalid-player-url>"
+            android.util.Log.i(TAG, "emitFromPlayer $safePlayerUrl len=${playerHtml.length}")
 
             var emittedAny = false
             for (source in Anime3rbParser.extractPlayerSources(playerHtml, playerUrl)) {
                 if (source.premium || !emittedUrls.add(source.url)) continue
-                emitStream(source.url, source.label, source.mimeType, callback)
+                emitStream(source.url, source.label, source.mimeType, playerUrl, callback)
                 emittedAny = true
             }
             if (emittedAny) return true
@@ -319,6 +343,7 @@ class Anime3rb(private val context: android.content.Context) : MainAPI() {
         url: String,
         label: String,
         mimeType: String?,
+        referer: String,
         callback: (ExtractorLink) -> Unit,
     ) {
         val type = when (Anime3rbParser.mediaKind(url, mimeType)) {
@@ -326,6 +351,7 @@ class Anime3rb(private val context: android.content.Context) : MainAPI() {
             Anime3rbMediaKind.DASH -> ExtractorLinkType.DASH
             Anime3rbMediaKind.VIDEO -> ExtractorLinkType.VIDEO
         }
+        val safeReferer = Anime3rbParser.safeReferer(referer).orEmpty()
         callback(
             newExtractorLink(
                 source = name,
@@ -333,32 +359,14 @@ class Anime3rb(private val context: android.content.Context) : MainAPI() {
                 url = url,
                 type = type,
             ) {
+                this.referer = safeReferer
+                this.headers = Anime3rbParser.mediaRequestHeaders(
+                    url,
+                    safeReferer,
+                    USER_AGENT,
+                    savedCookies,
+                )
                 this.quality = qualityValue(label, url)
-            },
-        )
-    }
-
-    private suspend fun emitDownload(
-        downloadUrl: String,
-        label: String,
-        referer: String,
-        callback: (ExtractorLink) -> Unit,
-    ) {
-        callback(
-            newExtractorLink(
-                source = name,
-                name = "$name تحميل - $label",
-                url = downloadUrl,
-                type = ExtractorLinkType.VIDEO,
-            ) {
-                this.referer = referer
-                this.quality = qualityValue(label, downloadUrl)
-                this.headers = buildMap {
-                    put("User-Agent", USER_AGENT)
-                    put("Referer", referer)
-                    put("Accept", "*/*")
-                    savedCookies.takeIf(String::isNotBlank)?.let { put("Cookie", it) }
-                }
             },
         )
     }
