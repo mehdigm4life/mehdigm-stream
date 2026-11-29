@@ -125,17 +125,18 @@ class ShahiidAnime : MainAPI() {
     }
 
     private fun ShahiidAnimeParser.SearchItem.toSearchResponse(): SearchResponse {
+        val rating = score
         val tvType = if (kind == ShahiidAnimeParser.ContentKind.MOVIE) TvType.AnimeMovie else TvType.Anime
         return if (tvType == TvType.AnimeMovie) {
             val title = if (dubbed) "$displayTitle — مدبلج" else displayTitle
             newMovieSearchResponse(title, url, tvType) {
                 posterUrl = poster
-                score?.let { this.score = Score.from10(it) }
+                rating?.let { this.score = Score.from10(it) }
             }
         } else {
             newAnimeSearchResponse(displayTitle, url, tvType) {
                 posterUrl = poster
-                score?.let { this.score = Score.from10(it) }
+                rating?.let { this.score = Score.from10(it) }
                 addDubStatus(dubbed, episode)
             }
         }
