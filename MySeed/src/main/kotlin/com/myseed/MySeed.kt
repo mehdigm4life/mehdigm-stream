@@ -333,31 +333,34 @@ class MySeed : MainAPI() {
         val watchOptions = watchDocument?.let { MySeedParser.parseWatchServers(it, watchUrl) }.orEmpty()
         val playbackState = watchDocument?.let { MySeedParser.parseWatchPlaybackState(it, watchUrl) }
         var found = false
-        var directServerResolved = false
+        val resolvedDirectQualities = mutableSetOf<Int?>()
         for (option in watchOptions) {
             val resolved = resolveServerOption(option, watchUrl, "مشاهدة", false, subtitleCallback, callback, emitted, visited)
             if (resolved) found = true
-            if (MySeedParser.isMySeedDirectServerUrl(option.url) && resolved) directServerResolved = true
+            if (MySeedParser.isMySeedDirectServerUrl(option.url) && resolved) {
+                resolvedDirectQualities += option.quality ?: MySeedParser.qualityFromText(option.url)
+            }
         }
 
-        // MySeed sometimes leaves the direct player's data-link empty and only returns it after
-        // the selected server is requested through its CSRF-protected get__watch__server endpoint.
-        if (!directServerResolved) {
-            playbackState?.let { state ->
-                val directChoice = state.serverChoices.firstOrNull { it.isDirectServer }
-                if (directChoice != null) {
-                    val directUrl = directChoice.url ?: requestMySeedDirectServerUrl(directChoice, state, watchUrl)
-                    if (!directUrl.isNullOrBlank() && directUrl !in visited) {
-                        val directOption = MySeedServerOption(
-                            name = directChoice.name.ifBlank { "سيرفر ماي سيد المباشر" },
-                            quality = directChoice.quality,
-                            url = directUrl
-                        )
-                        if (resolveServerOption(directOption, watchUrl, "مشاهدة", false, subtitleCallback, callback, emitted, visited)) {
-                            found = true
-                            directServerResolved = true
-                        }
-                    }
+        // The page may expose the direct server as a quality selector without a data-link.
+        // Resolve every still-unhandled quality; picking only the first choice silently limited
+        // playback to the page's default (usually 480p).
+        val directChoices = playbackState?.let { state ->
+            MySeedParser.unresolvedDirectServerChoices(state, resolvedDirectQualities)
+        }.orEmpty()
+        for (directChoice in directChoices) {
+            val directUrl = directChoice.url ?: playbackState?.let { state ->
+                requestMySeedDirectServerUrl(directChoice, state, watchUrl)
+            }
+            if (!directUrl.isNullOrBlank()) {
+                val directOption = MySeedServerOption(
+                    name = directChoice.name.ifBlank { "سيرفر ماي سيد المباشر" },
+                    quality = directChoice.quality ?: MySeedParser.qualityFromText(directUrl),
+                    url = directUrl
+                )
+                if (resolveServerOption(directOption, watchUrl, "مشاهدة", false, subtitleCallback, callback, emitted, visited)) {
+                    found = true
+                    resolvedDirectQualities += directOption.quality
                 }
             }
         }
@@ -386,9 +389,10 @@ class MySeed : MainAPI() {
         depth: Int = 0
     ): Boolean {
         val url = option.url.trim()
-        if (url.isBlank() || MySeedParser.isKnownNonMediaEndpoint(url) || !visited.add(url)) return false
-
         val quality = option.quality ?: MySeedParser.qualityFromText(url)
+        val visitKey = "$url\u0000${quality ?: "?"}"
+        if (url.isBlank() || MySeedParser.isKnownNonMediaEndpoint(url) || !visited.add(visitKey)) return false
+
         val mediaType = directMediaType(url)
         if (mediaType != null) {
             if (emitted.add(url)) {
@@ -489,8 +493,7 @@ class MySeed : MainAPI() {
             if (attempt == 0 && unauthorized) {
                 val freshDocument = getFreshDocument(watchUrl, "$mainUrl/") ?: return null
                 state = MySeedParser.parseWatchPlaybackState(freshDocument, watchUrl)
-                choice = state.serverChoices.firstOrNull { it.serverId == initialChoice.serverId }
-                    ?: initialChoice.copy(quality = initialChoice.quality ?: state.serverChoices.firstOrNull()?.quality)
+                choice = MySeedParser.refreshedServerChoice(initialChoice, state)
                 return@repeat
             }
             Log.i(TAG, "MySeed direct server endpoint returned HTTP ${response.code} or an invalid response")
@@ -536,7 +539,10 @@ class MySeed : MainAPI() {
 
         if (redirectedUrl != null) {
             if (directMediaType(redirectedUrl) != null) {
-                directSources += MySeedDirectMediaSource(redirectedUrl, option.quality)
+                directSources += MySeedDirectMediaSource(
+                    redirectedUrl,
+                    MySeedParser.qualityFromText(redirectedUrl) ?: option.quality
+                )
                 gatewayForHeaders = playerBaseUrl
             } else if (gatewayUrl == null) {
                 gatewayUrl = redirectedUrl
@@ -568,7 +574,10 @@ class MySeed : MainAPI() {
                 if (nextLocation != null && gatewayResponse.code in 300..399) {
                     val mediaType = directMediaType(nextLocation)
                     if (mediaType != null) {
-                        directSources += MySeedDirectMediaSource(nextLocation, option.quality)
+                        directSources += MySeedDirectMediaSource(
+                            nextLocation,
+                            MySeedParser.qualityFromText(nextLocation) ?: option.quality
+                        )
                         gatewayForHeaders = gatewayBase
                         break
                     }
@@ -581,7 +590,11 @@ class MySeed : MainAPI() {
                 }
                 val gatewayType = mediaTypeFromContentType(gatewayResponse.headers["Content-Type"].orEmpty())
                 if (gatewayType != null) {
-                    directSources += MySeedDirectMediaSource(gatewayBase, option.quality, gatewayType)
+                    directSources += MySeedDirectMediaSource(
+                        gatewayBase,
+                        MySeedParser.qualityFromText(gatewayBase) ?: option.quality,
+                        gatewayType
+                    )
                     gatewayForHeaders = nextUrl
                     break
                 }
@@ -603,7 +616,11 @@ class MySeed : MainAPI() {
             directSources += MySeedParser.parseMySeedDirectMediaSources(mediaHtml, mediaBaseUrl)
         }
         if (directSources.isEmpty() && playerResponseType != null) {
-            directSources += MySeedDirectMediaSource(playerBaseUrl, option.quality, playerResponseType)
+            directSources += MySeedDirectMediaSource(
+                playerBaseUrl,
+                MySeedParser.qualityFromText(playerBaseUrl) ?: option.quality,
+                playerResponseType
+            )
         }
         if (directSources.isEmpty()) {
             Log.i(TAG, "MySeed direct player did not expose a gateway or media source")
@@ -1234,6 +1251,36 @@ internal object MySeedParser {
         return MySeedWatchPlaybackState(postId, csrfToken, choices)
     }
 
+    fun unresolvedDirectServerChoices(
+        state: MySeedWatchPlaybackState,
+        resolvedQualities: Set<Int?>
+    ): List<MySeedWatchServerChoice> = state.serverChoices.filter { choice ->
+        choice.isDirectServer && choice.quality !in resolvedQualities
+    }
+
+    /** Preserve the requested quality when a CSRF retry refreshes repeated server IDs. */
+    fun refreshedServerChoice(
+        initialChoice: MySeedWatchServerChoice,
+        refreshedState: MySeedWatchPlaybackState
+    ): MySeedWatchServerChoice {
+        val sameQuality = refreshedState.serverChoices.firstOrNull { choice ->
+            choice.serverId == initialChoice.serverId &&
+                choice.quality == initialChoice.quality &&
+                choice.isDirectServer == initialChoice.isDirectServer
+        }
+        if (sameQuality != null) return sameQuality
+
+        val sameServer = refreshedState.serverChoices.firstOrNull { choice ->
+            choice.serverId == initialChoice.serverId &&
+                choice.isDirectServer == initialChoice.isDirectServer
+        } ?: return initialChoice
+        return sameServer.copy(
+            name = sameServer.name.ifBlank { initialChoice.name },
+            quality = initialChoice.quality ?: sameServer.quality,
+            url = sameServer.url ?: initialChoice.url
+        )
+    }
+
     fun directServerRequestData(
         choice: MySeedWatchServerChoice,
         state: MySeedWatchPlaybackState
@@ -1282,7 +1329,8 @@ internal object MySeedParser {
                 element.attr("label"), element.attr("size"), element.attr("res"), element.attr("data-quality"),
                 element.attr("type"), element.parent()?.text()
             ).filterNotNull().joinToString(" ")
-            MySeedDirectMediaSource(url, qualityFromText(qualityContext), mediaType)
+            val quality = qualityFromText(qualityContext) ?: qualityFromText(url)
+            MySeedDirectMediaSource(url, quality, mediaType)
         }.distinctBy { it.url }
     }
 

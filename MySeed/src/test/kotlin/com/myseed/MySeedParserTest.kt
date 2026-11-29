@@ -534,6 +534,63 @@ class MySeedParserTest {
     }
 
     @Test
+    fun directServerChoicesRequestEveryQualityAndRetryKeepsTheSelectedQuality() {
+        val watchUrl = "$base/film-alpha-2026/watch/"
+        val document = Jsoup.parse(
+            """
+            <script>
+              const myseedPlayer = { psot_id: 9274, csrf__token: "csrf-quality-token" };
+            </script>
+            <ul class="servers__list">
+              <li data-server="0" data-qu="480"><span>سيرفر ماي سيد المباشر</span></li>
+              <li data-server="0" data-qu="720"><span>سيرفر ماي سيد المباشر</span></li>
+              <li data-server="0" data-qu="1080"><span>سيرفر ماي سيد المباشر</span></li>
+            </ul>
+            """.trimIndent(),
+            watchUrl
+        )
+        val state = MySeedParser.parseWatchPlaybackState(document, watchUrl)
+        val directChoices = state.serverChoices.filter { it.isDirectServer }
+
+        assertEquals(listOf(480, 720, 1080), directChoices.map { it.quality })
+        assertEquals(
+            listOf("480", "720", "1080"),
+            directChoices.map { choice ->
+                MySeedParser.directServerRequestData(choice, state)?.get("quality")
+            }
+        )
+        assertEquals(
+            listOf(720, 1080),
+            MySeedParser.unresolvedDirectServerChoices(state, setOf(480)).map { it.quality }
+        )
+
+        val refreshedState = state.copy(serverChoices = directChoices)
+        val refreshed1080Choice = MySeedParser.refreshedServerChoice(
+            directChoices.last(),
+            refreshedState
+        )
+        assertEquals(1080, refreshed1080Choice.quality)
+        assertEquals("1080", MySeedParser.directServerRequestData(refreshed1080Choice, refreshedState)?.get("quality"))
+    }
+
+    @Test
+    fun directMediaParserInfersQualityFromUnlabeledMediaUrls() {
+        val gatewayUrl = "https://d.myseed.tv/player-gateway.php?id=quality-test"
+        val html = """
+            <video controls>
+              <source src="/media/film-1080p.mp4" type="video/mp4">
+              <source src="https://cdn.myseed.tv/media/episode-720.m3u8?token=x" type="application/x-mpegURL">
+            </video>
+        """.trimIndent()
+
+        val sources = MySeedParser.parseMySeedDirectMediaSources(html, gatewayUrl)
+
+        assertEquals(2, sources.size)
+        assertTrue(sources.any { it.url.endsWith("film-1080p.mp4") && it.quality == 1080 })
+        assertTrue(sources.any { it.url.contains("episode-720.m3u8") && it.quality == 720 })
+    }
+
+    @Test
     fun mySeedDirectPlayerUnwrapsGatewayAndQualitySources() {
         val playerUrl = "$base/vids.php?t=0123456789abcdef"
         val playerHtml = """<div class="player"><iframe src="https://d.myseed.tv/player-gateway.php?id=abc"></iframe></div>"""
@@ -822,5 +879,37 @@ class MySeedParserTest {
         assertTrue(servers.any { it.name == "Fastdrive" && it.url.startsWith("https://fastdrive.io/") })
         assertTrue(servers.any { it.name == "Userload" && it.url.startsWith("https://userload.co/") })
         assertTrue(servers.any { it.name == "Uptobox" && it.url.startsWith("https://uptobox.com/") })
+    }
+
+    @Test
+    fun downloadParserKeepsAvailableServersSeparatedBy480p720pAnd1080p() {
+        val downloadUrl = "$base/film-alpha-2026/download/"
+        val document = Jsoup.parse(
+            """
+            <div class="downloads">
+              <section class="download-quality" data-quality="480p">
+                <h3>تحميل 480p</h3>
+                <a href="https://download.example/film-480-a.mp4">سيرفر 1</a>
+                <a href="https://download.example/film-480-b.mp4">سيرفر 2</a>
+              </section>
+              <section class="download-quality" data-quality="720p">
+                <h3>تحميل 720p</h3>
+                <a href="https://download.example/film-720-a.mp4">سيرفر 1</a>
+                <a href="https://download.example/film-720-b.mp4">سيرفر 2</a>
+              </section>
+              <section class="download-quality" data-quality="1080p">
+                <h3>تحميل 1080p</h3>
+                <a href="https://download.example/film-1080-a.mp4">سيرفر 1</a>
+                <a href="https://download.example/film-1080-b.mp4">سيرفر 2</a>
+              </section>
+            </div>
+            """.trimIndent(),
+            downloadUrl
+        )
+
+        val servers = MySeedParser.parseDownloadServers(document, downloadUrl)
+        val serversByQuality = servers.groupingBy { it.quality }.eachCount()
+
+        assertEquals(mapOf(480 to 2, 720 to 2, 1080 to 2), serversByQuality)
     }
 }
