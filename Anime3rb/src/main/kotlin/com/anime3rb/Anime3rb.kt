@@ -14,12 +14,14 @@ import com.lagradost.cloudstream3.mainPageOf
 import com.lagradost.cloudstream3.newAnimeSearchResponse
 import com.lagradost.cloudstream3.newEpisode
 import com.lagradost.cloudstream3.newHomePageResponse
+import com.lagradost.cloudstream3.newMovieLoadResponse
 import com.lagradost.cloudstream3.newTvSeriesLoadResponse
 import com.lagradost.cloudstream3.utils.AppUtils
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.Qualities
 import com.lagradost.cloudstream3.utils.newExtractorLink
+import kotlinx.coroutines.CancellationException
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
@@ -36,41 +38,35 @@ class Anime3rb(private val context: android.content.Context) : MainAPI() {
         const val TAG = "Anime3rb"
         private var savedCookies: String = ""
         private const val USER_AGENT = "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
-        val NON_DIGITS = Regex("[^0-9]")
-        val TITLE_EP_REGEX = Regex("الحلقة \\d+")
+        val TITLE_EP_REGEX = Regex("الحلق(?:ة|ه)\\s*[0-9٠-٩۰-۹]+")
     }
 
     override val mainPage = mainPageOf(
         "$mainUrl/" to "الرئيسية"
     )
 
-    private fun toAbsoluteUrl(url: String): String {
-        return when {
-            url.startsWith("http") -> url
-            url.startsWith("//") -> "https:$url"
-            url.startsWith("/") -> "$mainUrl$url"
-            else -> "$mainUrl/$url"
-        }
+    private fun cleanTitleText(text: String): String = Anime3rbParser.cleanTitleText(text)
+
+    private fun siteHeaders(referer: String? = null): Map<String, String> = buildMap {
+        put("User-Agent", USER_AGENT)
+        referer?.takeIf(String::isNotBlank)?.let { put("Referer", it) }
+        savedCookies.takeIf(String::isNotBlank)?.let { put("Cookie", it) }
     }
 
-    private fun cleanTitleText(text: String): String {
-        return text.replace("\\n", " ")
-            .replace("\n", " ")
-            .replace(Regex("بترجمة.*"), "")
-            .replace(Regex("\\s+"), " ")
-            .trim()
-    }
     private suspend fun getDocumentSmart(url: String): Document? {
         return try {
-            val response = app.get(url, headers = mapOf("User-Agent" to USER_AGENT))
+            val response = app.get(url, headers = siteHeaders("$mainUrl/"))
             if (response.code in 200..399) {
-                val setCookie = response.headers["set-cookie"]
-                if (!setCookie.isNullOrBlank()) savedCookies = setCookie
+                Anime3rbParser.cookieHeaderFromSetCookie(response.headers["set-cookie"])?.let {
+                    savedCookies = it
+                }
                 response.document
             } else {
                 null
             }
-        } catch (e: Exception) {
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
             null
         }
     }
@@ -106,20 +102,26 @@ class Anime3rb(private val context: android.content.Context) : MainAPI() {
     }
 
     private fun toSearchResult(element: Element): SearchResponse? {
-        try {
-            val rawTitle = element.select("h3.title-name").text()
-            val title = cleanTitleText(rawTitle)
-            val href = toAbsoluteUrl(element.attr("href"))
-            val posterUrl = element.select("img").attr("src")
-            val episodeText = cleanTitleText(element.select("p.number").text())
-            val episodeNum = episodeText.filter { it.isDigit() }.toIntOrNull()
+        return try {
+            val title = cleanTitleText(element.select("h3.title-name").text())
+            if (title.isBlank()) return null
+            val href = Anime3rbParser.absoluteUrl(element.attr("href"), mainUrl) ?: return null
+            val posterUrl = Anime3rbParser.imageUrl(element, mainUrl)
+            val episodeNum = Anime3rbParser.episodeNumber(
+                element.selectFirst("p.number, .episode-number")?.text(),
+                element.attr("data-episode-number"),
+            )
+            val typeText = element.select(".badge, .type, [data-type]").text()
+            val type = if (Anime3rbParser.isMovie(title, typeText, href)) TvType.AnimeMovie else TvType.Anime
 
-            return newAnimeSearchResponse(title, href, TvType.Anime) {
+            newAnimeSearchResponse(title, href, type) {
                 this.posterUrl = posterUrl
-                addDubStatus(false, episodeNum)
+                if (type != TvType.AnimeMovie) addDubStatus(false, episodeNum)
             }
-        } catch (e: Exception) {
-            return null
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            null
         }
     }
     override suspend fun search(query: String): List<SearchResponse> {
@@ -132,15 +134,10 @@ class Anime3rb(private val context: android.content.Context) : MainAPI() {
         val snapshotRaw = form?.attr("wire:snapshot") ?: return emptyList()
         val snapshotStr = org.jsoup.parser.Parser.unescapeEntities(snapshotRaw, true)
 
-        val headers = mutableMapOf(
-            "User-Agent" to USER_AGENT,
-            "Accept" to "*/*",
-            "Content-Type" to "application/json",
-            "Origin" to mainUrl,
-            "Referer" to "$mainUrl/"
-        )
-        if (savedCookies.isNotBlank()) {
-            headers["Cookie"] = savedCookies
+        val headers = siteHeaders("$mainUrl/").toMutableMap().apply {
+            put("Accept", "*/*")
+            put("Content-Type", "application/json")
+            put("Origin", mainUrl)
         }
 
         val updateUrl = "$mainUrl/livewire/update"
@@ -155,8 +152,17 @@ class Anime3rb(private val context: android.content.Context) : MainAPI() {
             )
         )
 
-        val postRes = app.post(updateUrl, headers = headers, json = payload)
+        val postRes = try {
+            app.post(updateUrl, headers = headers, json = payload)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            return emptyList()
+        }
         if (postRes.code != 200) return emptyList()
+        Anime3rbParser.cookieHeaderFromSetCookie(postRes.headers["set-cookie"])?.let {
+            savedCookies = it
+        }
 
         val responseJson = AppUtils.parseJson<Map<String, Any>>(postRes.text)
         val components = responseJson["components"] as? List<Map<String, Any>> ?: return emptyList()
@@ -168,14 +174,12 @@ class Anime3rb(private val context: android.content.Context) : MainAPI() {
         return soupResults.select("a.simple-title-card").mapNotNull { item ->
             val rawTitle = item.selectFirst("h4")?.text()?.trim() ?: return@mapNotNull null
             val title = cleanTitleText(rawTitle)
-            val link = item.attr("href")
-            val absoluteLink = toAbsoluteUrl(link)
-            val img = item.selectFirst("img")
-            val image = img?.attr("src")
-            val ratingTag = item.selectFirst(".badge")
-            val rating = ratingTag?.text()?.trim() ?: "N/A"
-
-            val type = if (rating.contains("Movie") || rating.contains("Film") || title.contains("فيلم")) {
+            if (title.isBlank()) return@mapNotNull null
+            val absoluteLink = Anime3rbParser.absoluteUrl(item.attr("href"), mainUrl)
+                ?: return@mapNotNull null
+            val image = Anime3rbParser.imageUrl(item, mainUrl)
+            val typeText = item.select(".badge, .type, [data-type]").text()
+            val type = if (Anime3rbParser.isMovie(title, typeText, absoluteLink)) {
                 TvType.AnimeMovie
             } else {
                 TvType.Anime
@@ -189,51 +193,36 @@ class Anime3rb(private val context: android.content.Context) : MainAPI() {
 
     override suspend fun load(url: String): LoadResponse? {
         val doc = getDocumentSmart(url) ?: return null
+        val title = cleanTitleText(TITLE_EP_REGEX.replace(doc.selectFirst("h1")?.text().orEmpty(), ""))
+            .ifBlank { return null }
+        val posterElement = doc.selectFirst("img[alt*='بوستر'], .anime-poster img, .poster img, .cover img")
+        val poster = Anime3rbParser.imageUrl(posterElement, url)
+            ?: Anime3rbParser.absoluteUrl(
+                doc.selectFirst("meta[property=og:image]")?.attr("content"),
+                url,
+            )
+        val desc = doc.selectFirst("p.synopsis")?.text()
+            ?: doc.selectFirst("meta[name=description]")?.attr("content")
+            ?: ""
+        val episodeInfo = Anime3rbParser.parseEpisodes(doc, url)
+        val typeText = doc.select(".badge, .type, [data-type], .anime-type").text()
 
-        val title = TITLE_EP_REGEX.replace(doc.selectFirst("h1")?.text() ?: "", "").trim()
-        val poster = doc.selectFirst("img[alt*='بوستر']")?.attr("src") ?: ""
-        val desc = doc.selectFirst("p.synopsis")?.text() ?: doc.selectFirst("meta[name='description']")?.attr("content") ?: ""
-
-        val episodes = doc.select(".video-list a").reversed().mapNotNull { element ->
-            val href = toAbsoluteUrl(element.attr("href"))
-            val videoData = element.selectFirst(".video-data")
-            val epText = videoData?.child(0)?.text() ?: ""
-            val epName = videoData?.child(1)?.text() ?: ""
-            val epNum = epText.replace(NON_DIGITS, "").toIntOrNull()
-            val imgAttr = element.selectFirst("img")?.attr("src") ?: ""
-
-            newEpisode(href) {
-                this.name = epName.ifBlank { epText }
-                this.episode = epNum
-                this.posterUrl = imgAttr
+        if (Anime3rbParser.isMovie(title, typeText, url)) {
+            val movieData = episodeInfo.firstOrNull()?.url ?: url
+            return newMovieLoadResponse(title, url, TvType.AnimeMovie, movieData) {
+                this.posterUrl = poster
+                this.plot = desc
             }
         }
 
-        // Safety net: the site renamed the episode list container more than
-        // once (`videos-container` -> `videos-list` -> `video-list`) and may
-        // split very long series. Whatever the reference selector did not pick
-        // up is added here, so no episode of the series can be lost. This can
-        // only add episodes, it never changes the ones the reference found.
-        val known = episodes.map { it.data }.toMutableSet()
-        val missing = doc.select("a[href*=/episode/]").reversed().mapNotNull { element ->
-            val href = toAbsoluteUrl(element.attr("href"))
-            if (!known.add(href)) return@mapNotNull null
-            val videoData = element.selectFirst(".video-data, .video-metadata")
-            val epText = videoData?.child(0)?.text() ?: videoData?.text() ?: ""
-            val epName = videoData?.child(1)?.text() ?: ""
-            val epNum = epText.replace(NON_DIGITS, "").toIntOrNull()
-                ?: href.trimEnd('/').substringAfterLast('/').toIntOrNull()
-            val imgAttr = element.selectFirst("img")?.attr("src") ?: ""
-
-            newEpisode(href) {
-                this.name = epName.ifBlank { epText }
-                this.episode = epNum
-                this.posterUrl = imgAttr
+        val episodes = episodeInfo.map { info ->
+            newEpisode(info.url) {
+                this.name = info.name
+                this.episode = info.number
+                this.posterUrl = info.posterUrl ?: poster
             }
         }
-        val allEpisodes = episodes + missing
-
-        return newTvSeriesLoadResponse(title, url, TvType.Anime, allEpisodes) {
+        return newTvSeriesLoadResponse(title, url, TvType.Anime, episodes) {
             this.posterUrl = poster
             this.plot = desc
         }
@@ -245,224 +234,107 @@ class Anime3rb(private val context: android.content.Context) : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
-        val episodeUrl = data.trim()
-        if (episodeUrl.isBlank()) return false
+        val episodeUrl = Anime3rbParser.absoluteUrl(data.trim(), mainUrl) ?: return false
+        val html = try {
+            app.get(episodeUrl, headers = siteHeaders("$mainUrl/")).text
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            return false
+        }
 
-        val html = runCatching {
-            app.get(episodeUrl, headers = mapOf("User-Agent" to USER_AGENT)).text
-        }.getOrNull() ?: return false
+        val emittedUrls = HashSet<String>()
         var found = false
-
-        // 1) Streaming: the episode page points at the vid3rb player; the player
-        //    page exposes the direct MP4 sources. The player host is not stable
-        //    across the site's history (older episodes live on `vid3rb.com` /
-        //    `videos.vid3rb.com`, newer ones on `video.vid3rb.com`), so every
-        //    candidate is tried instead of only the first one.
-        val candidates = extractPlayerCandidates(html)
+        val candidates = Anime3rbParser.extractPlayerCandidates(html, episodeUrl)
         android.util.Log.i(TAG, "loadLinks $episodeUrl candidates=${candidates.size}")
+
+        // Process every player/direct source. Some episode pages expose separate
+        // players for different encodings or hosts; stopping at the first success
+        // silently discarded those qualities.
         for (candidate in candidates) {
-            if (emitFromPlayer(candidate, episodeUrl, callback)) {
+            if (Anime3rbParser.isDirectMediaUrl(candidate)) {
+                if (emittedUrls.add(candidate)) {
+                    emitStream(candidate, Anime3rbParser.qualityLabel(null, candidate), null, callback)
+                    found = true
+                }
+            } else if (emitFromPlayer(candidate, episodeUrl, emittedUrls, callback)) {
                 found = true
-                break
-            }
-        }
-        android.util.Log.i(TAG, "loadLinks streaming found=$found")
-
-        // 2) Downloads: `/download/<uuid>?expires=&signature=` per quality.
-        //    Only offered when streaming is unavailable — these live on the
-        //    Cloudflare-protected main domain and are not playable in-app.
-        if (!found) {
-            for (link in extractDownloads(html)) {
-                emitDownload(link.first, link.second, episodeUrl, callback)
             }
         }
 
+        // Streaming and download links are independent choices. Always return
+        // the signed per-quality download URLs as well, even when a player works.
+        for (download in Anime3rbParser.extractDownloads(html, episodeUrl)) {
+            if (!emittedUrls.add(download.url)) continue
+            emitDownload(download.url, download.label, episodeUrl, callback)
+            found = true
+        }
+
+        android.util.Log.i(TAG, "loadLinks found=$found emitted=${emittedUrls.size}")
         return found
-    }
-
-    /**
-     * Every player-ish URL the episode page can offer, most specific first:
-     * the Livewire snapshot field `video_url`, any raw/escaped vid3rb player
-     * URL, the legacy `data-video-source` / `data-source` attributes and
-     * finally the site's own `/embed/` endpoint from the JSON-LD block.
-     */
-    private fun extractPlayerCandidates(html: String): List<String> {
-        val out = LinkedHashSet<String>()
-        val decoded = html
-            .replace("\\/", "/")
-            .replace("\\u0026", "&")
-            .replace("&quot;", "\"")
-            .replace("&amp;", "&")
-
-        val videoUrlField = Regex("\"video_url\"\\s*:\\s*\"(https?://[^\"]+)\"")
-        for (m in videoUrlField.findAll(decoded)) out += normalizeUrl(m.groupValues[1])
-
-        val playerUrl = Regex("""https?://(?:[a-z0-9\-]+\.)*vid3rb\.com/player/[^"'\s<>]+""")
-        for (m in playerUrl.findAll(decoded)) out += normalizeUrl(m.groupValues[0])
-
-        for (re in listOf(
-            Regex("""data-video-source="(https?://[^"]+)""""),
-            Regex("""data-source="(https?://[^"]+)"""")
-        )) {
-            for (m in re.findAll(decoded)) out += normalizeUrl(m.groupValues[1])
-        }
-
-        val embedUrl = Regex("\"embedUrl\"\\s*:\\s*\"(https?://[^\"]+)\"")
-        for (m in embedUrl.findAll(decoded)) out += normalizeUrl(m.groupValues[1])
-
-        return out.toList()
-    }
-
-    /**
-     * JSON escaping turns `https://` into `https:\/\/`, and naive removal of the
-     * backslashes yields `https:////`. Unescape `\/` first, decode HTML entities,
-     * then collapse any duplicated slashes that follow the scheme.
-     */
-    private fun normalizeUrl(raw: String): String {
-        var u = raw
-            .replace("\\/", "/")
-            .replace("\\u0026", "&")
-            .replace("&amp;", "&")
-            .replace("\\", "")
-            .trim()
-        u = u.replace(Regex("""^https?:/+"""), "https://")
-        u = u.replace(Regex("""([^:])/{2,}"""), "$1/")
-        return u
-    }
-
-    private fun extractDownloads(html: String): List<Pair<String, String>> {
-        val out = LinkedHashMap<String, String>()
-        // <a href="https://anime3rb.com/download/<uuid>?...&signature=..."> .. <label>..جودة..</label>
-        val re = Regex("""href="(https://anime3rb\.com/download/[^"]+)"[^>]*>(.*?)</a>""", RegexOption.DOT_MATCHES_ALL)
-        for (m in re.findAll(html)) {
-            val href = m.groupValues[1].replace("&amp;", "&")
-            val quality = Regex("""\[([^\]]+)\]""").find(m.groupValues[2])?.groupValues?.get(1)
-                ?: Regex("""(\d{3,4}p)""").find(m.groupValues[2])?.groupValues?.get(1)
-                ?: "تحميل"
-            out[href] = quality
-        }
-        return out.entries.map { it.key to it.value }
     }
 
     private suspend fun emitFromPlayer(
         playerUrl: String,
         referer: String,
-        callback: (ExtractorLink) -> Unit
+        emittedUrls: MutableSet<String>,
+        callback: (ExtractorLink) -> Unit,
     ): Boolean {
-        // The player is loaded as a cross-site iframe. The Host header must
-        // match the host actually being requested, otherwise the request is
-        // answered by the wrong vhost and the player page never arrives.
-        val host = Regex("""https?://([^/]+)""").find(playerUrl)?.groupValues?.get(1)
-            ?: "video.vid3rb.com"
-        val isPlayer = host.endsWith("vid3rb.com")
+        val host = runCatching { java.net.URI(playerUrl).host.orEmpty() }.getOrDefault("")
+        val isVid3rbPlayer = host.equals("vid3rb.com", ignoreCase = true) ||
+            host.endsWith(".vid3rb.com", ignoreCase = true)
+        val referers = if (isVid3rbPlayer) listOf("$mainUrl/", referer) else listOf(referer, "$mainUrl/")
 
-        val referers = if (isPlayer) listOf("$mainUrl/", referer) else listOf(referer, "$mainUrl/")
-
-        for (ref in referers) {
-            val headers = if (isPlayer) {
-                mapOf(
-                    "Host" to host,
-                    "User-Agent" to USER_AGENT,
-                    "Referer" to ref,
-                    "Sec-Fetch-Dest" to "iframe",
-                    "Sec-Fetch-Site" to "cross-site",
-                )
-            } else {
-                mapOf(
-                    "User-Agent" to USER_AGENT,
-                    "Referer" to ref,
-                )
+        for (pageReferer in referers) {
+            val headers = buildMap {
+                put("User-Agent", USER_AGENT)
+                put("Referer", pageReferer)
+                if (isVid3rbPlayer && host.isNotBlank()) {
+                    put("Host", host)
+                    put("Sec-Fetch-Dest", "iframe")
+                    put("Sec-Fetch-Site", "cross-site")
+                }
             }
-
-            val playerHtml = runCatching {
+            val playerHtml = try {
                 app.get(playerUrl, headers = headers).text
-            }.getOrNull() ?: continue
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                continue
+            }
             android.util.Log.i(TAG, "emitFromPlayer $playerUrl len=${playerHtml.length}")
-            if (emitSources(playerHtml, callback)) return true
+
+            var emittedAny = false
+            for (source in Anime3rbParser.extractPlayerSources(playerHtml, playerUrl)) {
+                if (source.premium || !emittedUrls.add(source.url)) continue
+                emitStream(source.url, source.label, source.mimeType, callback)
+                emittedAny = true
+            }
+            if (emittedAny) return true
         }
         return false
-    }
-
-    /**
-     * Reads the `var video_sources = [ ... ]` array of the player page and
-     * emits every non-premium source.
-     */
-    private suspend fun emitSources(playerHtml: String, callback: (ExtractorLink) -> Unit): Boolean {
-        var any = false
-
-        val arrayRe = Regex(
-            """video_sources\s*=\s*(\[.*?\])\s*;""",
-            setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE)
-        )
-        for (arr in arrayRe.findAll(playerHtml)) {
-            val json = arr.groupValues[1]
-                .replace("\\/", "/")
-                .replace("&amp;", "&")
-                .replace("\\u0026", "&")
-                .replace("\\", "")
-            val items = runCatching {
-                AppUtils.parseJson<List<Map<String, Any>>>(json)
-            }.getOrNull() ?: continue
-            for (item in items) {
-                val src = item["src"]?.toString()
-                    ?.replace("\\/", "/")?.replace("&amp;", "&")?.replace("\\u0026", "&")
-                    ?.trim().orEmpty()
-                if (!src.startsWith("http")) continue
-                if (item["premium"]?.toString() == "true") continue
-                val label = item["label"]?.toString()?.takeIf { it.isNotBlank() } ?: qualityLabel(src)
-                emitStream(src, label, callback)
-                any = true
-            }
-            if (any) return true
-        }
-
-        // Fallback: legacy players exposed `var videos = [ { src: 'https://files-4.vid3rb.com/.../720p.mp4?e=..&t=..', type: 'video/mp4', label: '720p' } ]`
-        // — single quoted, direct MP4 links and a different variable name.
-        if (!any) {
-            val legacyRe = Regex(
-                """src\s*[:=]\s*['"](https?://[^'"]+)['"][\s\S]{0,240}?label\s*[:=]\s*['"]?([A-Za-z0-9]{2,6}p?)['"]?""",
-                setOf(RegexOption.IGNORE_CASE)
-            )
-            for (m in legacyRe.findAll(playerHtml)) {
-                val src = m.groupValues[1].replace("\\/", "/").replace("&amp;", "&")
-                if (!src.startsWith("http")) continue
-                if (!src.contains("vid3rb") && !src.contains(".mp4") && !src.contains(".m3u8")) continue
-                val label = m.groupValues[2].ifBlank { qualityLabel(src) }
-                emitStream(src, label, callback)
-                any = true
-            }
-        }
-
-        // Last resort: any direct media file hosted on the vid3rb CDN.
-        if (!any) {
-            val mediaRe = Regex(
-                """https?://[a-z0-9.\-]*vid3rb\.com/[^"'\\s<>]*?/\d{3,4}p\.mp4[^"'\\s<>]*""",
-                setOf(RegexOption.IGNORE_CASE)
-            )
-            for (m in mediaRe.findAll(playerHtml)) {
-                val src = m.groupValues[0].replace("\\/", "/").replace("&amp;", "&")
-                emitStream(src, qualityLabel(src), callback)
-                any = true
-            }
-        }
-        return any
     }
 
     private suspend fun emitStream(
         url: String,
         label: String,
-        callback: (ExtractorLink) -> Unit
+        mimeType: String?,
+        callback: (ExtractorLink) -> Unit,
     ) {
-        // The working reference emits the source with no custom referer/headers;
-        // adding them (Host/Referer) makes ExoPlayer's request fail with 2004.
+        val type = when (Anime3rbParser.mediaKind(url, mimeType)) {
+            Anime3rbMediaKind.M3U8 -> ExtractorLinkType.M3U8
+            Anime3rbMediaKind.DASH -> ExtractorLinkType.DASH
+            Anime3rbMediaKind.VIDEO -> ExtractorLinkType.VIDEO
+        }
         callback(
             newExtractorLink(
                 source = name,
                 name = "$name - $label",
-                url = url
+                url = url,
+                type = type,
             ) {
                 this.quality = qualityValue(label, url)
-            }
+            },
         )
     }
 
@@ -470,47 +342,35 @@ class Anime3rb(private val context: android.content.Context) : MainAPI() {
         downloadUrl: String,
         label: String,
         referer: String,
-        callback: (ExtractorLink) -> Unit
-    ): Boolean {
+        callback: (ExtractorLink) -> Unit,
+    ) {
         callback(
             newExtractorLink(
                 source = name,
                 name = "$name تحميل - $label",
                 url = downloadUrl,
-                type = ExtractorLinkType.VIDEO
+                type = ExtractorLinkType.VIDEO,
             ) {
                 this.referer = referer
                 this.quality = qualityValue(label, downloadUrl)
-                this.headers = mapOf(
-                    "User-Agent" to USER_AGENT,
-                    "Referer" to referer,
-                    "Accept" to "*/*",
-                )
-            }
+                this.headers = buildMap {
+                    put("User-Agent", USER_AGENT)
+                    put("Referer", referer)
+                    put("Accept", "*/*")
+                    savedCookies.takeIf(String::isNotBlank)?.let { put("Cookie", it) }
+                }
+            },
         )
-        return true
     }
 
-    private fun qualityValue(label: String, url: String): Int {
-        val s = (label + " " + url).lowercase()
-        return when {
-            s.contains("2160") || s.contains("4k") -> Qualities.P2160.value
-            s.contains("1080") || s.contains("hevc") || s.contains("premium") -> Qualities.P1080.value
-            s.contains("720") -> Qualities.P720.value
-            s.contains("480") -> Qualities.P480.value
-            s.contains("360") -> Qualities.P360.value
-            else -> Qualities.Unknown.value
-        }
-    }
-
-    private fun qualityLabel(url: String): String {
-        val s = url.lowercase()
-        return when {
-            s.contains("1080") -> "1080p"
-            s.contains("720") -> "720p"
-            s.contains("480") -> "480p"
-            s.contains("360") -> "360p"
-            else -> "auto"
-        }
+    private fun qualityValue(label: String, url: String): Int = when (Anime3rbParser.qualityHeight(label, url)) {
+        2160 -> Qualities.P2160.value
+        1440 -> Qualities.P1440.value
+        1080 -> Qualities.P1080.value
+        720 -> Qualities.P720.value
+        576, 540, 480 -> Qualities.P480.value
+        360 -> Qualities.P360.value
+        240 -> Qualities.P240.value
+        else -> Qualities.Unknown.value
     }
 }
