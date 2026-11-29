@@ -1,0 +1,97 @@
+name: Build Shahiid Anime Plugin
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'ShahiidAnime/**'
+      - 'plugins.json'
+      - 'settings.gradle.kts'
+      - 'build.gradle.kts'
+      - 'gradle/**'
+      - 'gradlew'
+      - '.github/workflows/build-shahiid-anime.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  test-and-build:
+    if: github.event_name != 'push' || (!contains(github.event.head_commit.message, '[skip ci]') && !contains(github.event.head_commit.message, '🤖'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v5
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+
+      - name: Run unit tests and live playback/download checks
+        env:
+          SHAHIID_LIVE_E2E: '1'
+        run: |
+          chmod +x gradlew
+          echo "sdk.dir=$ANDROID_HOME" > local.properties
+          ./gradlew :ShahiidAnime:clean :ShahiidAnime:testDebugUnitTest --no-daemon --console=plain --stacktrace
+
+      - name: Mark the plugin stable after all live checks pass
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          build_file = Path("ShahiidAnime/build.gradle.kts")
+          source = build_file.read_text(encoding="utf-8")
+          old_status = "    status = 3\n"
+          if source.count(old_status) != 1:
+              raise SystemExit("Expected exactly one experimental plugin status")
+          source = source.replace(old_status, "    status = 1\n", 1)
+          build_file.write_text(source, encoding="utf-8")
+          PY
+
+      - name: Build ShahiidAnime.cs3
+        run: |
+          ./gradlew :ShahiidAnime:make --no-daemon --console=plain --stacktrace
+          test -s ShahiidAnime/build/ShahiidAnime.cs3
+
+      - name: Upload ShahiidAnime.cs3 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ShahiidAnime
+          path: ShahiidAnime/build/ShahiidAnime.cs3
+
+      - name: Copy plugin artifact and sync catalog size
+        run: |
+          mkdir -p build
+          cp -f ShahiidAnime/build/ShahiidAnime.cs3 build/ShahiidAnime.cs3
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+
+          catalog = Path("plugins.json")
+          plugins = json.loads(catalog.read_text(encoding="utf-8"))
+          matches = [plugin for plugin in plugins if plugin.get("internalName") == "ShahiidAnime"]
+          if len(matches) != 1:
+              raise SystemExit("Expected exactly one ShahiidAnime entry in plugins.json")
+          matches[0]["fileSize"] = Path("build/ShahiidAnime.cs3").stat().st_size
+          matches[0]["status"] = 1
+          catalog.write_text(json.dumps(plugins, ensure_ascii=False, indent=4) + "\n", encoding="utf-8")
+          PY
+
+      - name: Publish built plugin to the triggering branch
+        run: |
+          git config --local user.email "github-actions[bot]@users.noreply.github.com"
+          git config --local user.name "github-actions[bot]"
+          git add -f build/ShahiidAnime.cs3 plugins.json ShahiidAnime/build.gradle.kts
+          if ! git diff --cached --quiet; then
+            git commit -m "🤖 Build ShahiidAnime.cs3 [skip ci]"
+            git push origin "HEAD:refs/heads/${GITHUB_REF_NAME}"
+          fi
