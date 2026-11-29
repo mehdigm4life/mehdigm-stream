@@ -545,7 +545,7 @@
         "iconUrl": "https://shahiid-anime.net/wp-content/uploads/150638l.jpg",
         "apiVersion": 1,
         "repositoryUrl": "https://github.com/mehdigm4life/mehdigm-stream",
-        "fileSize": 82494,
+        "fileSize": 91080,
         "status": 1,
         "language": "ar",
         "authors": [
@@ -556,7 +556,7 @@
             "AnimeMovie",
             "OVA"
         ],
-        "version": 1,
+        "version": 2,
         "internalName": "ShahiidAnime",
         "url": "https://github.com/mehdigm4life/mehdigm-stream/raw/refs/heads/main/build/ShahiidAnime.cs3",
         "name": "شاهد أنمي (ShahiidAnime)",

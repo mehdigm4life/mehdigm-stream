@@ -4,6 +4,7 @@ import org.jsoup.Jsoup
 import org.jsoup.nodes.Element
 import java.net.URI
 import java.net.URLDecoder
+import java.net.URLEncoder
 
 /** HTML parsing and URL policy for shahiid-anime.net. Kept Android-free for fixture tests. */
 internal object ShahiidAnimeParser {
@@ -79,6 +80,9 @@ internal object ShahiidAnimeParser {
         """(?i)(?:https?:)?//[^\s"'<>\\]+?\.(?:m3u8|m3u|mp4|m4v|webm|mpd)(?:\?[^\s"'<>\\]*)?|(?:https?:)?//[^\s"'<>\\]+?/master\.txt(?:\?[^\s"'<>\\]*)?"""
     )
     private val deadServerNames = setOf("tunepk", "tunepk hd")
+    private val SEASON_ARCHIVE_PAGE_PARAMS = setOf("page", "paged", "pg", "pagenum", "archive_page")
+    private val EPISODE_TRACKING_PARAMS = setOf("fbclid", "gclid")
+    private const val MAX_PAGINATION_PAGE = 1000
     private val arabicSeasonNumbers = mapOf(
         "الأول" to 1, "الاول" to 1, "الأولى" to 1, "الاولى" to 1,
         "الثاني" to 2, "الثانية" to 2,
@@ -267,10 +271,96 @@ internal object ShahiidAnimeParser {
             val label = element.text().trim().ifBlank { element.attr("title").trim() }
                 .ifBlank { segments[1].replace('-', ' ') }
             val item = SeasonItem(url, label, parseSeasonNumber("$label ${segments[1]}"), kind == ContentKind.SEASON_DUBBED)
-            out.putIfAbsent(url.trimEnd('/').lowercase(), item)
+            out.putIfAbsent(seasonIdentity(url), item)
         }
         return out.values.toList()
     }
+
+    /**
+     * Extracts same-season links such as `?epp=2`. The page number is used as a stable key so
+     * `/season/` and `/season/?epp=1` are treated as the same first page.
+     */
+    fun parseEpisodePageLinks(html: String, pageUrl: String): List<String> {
+        val pageUri = runCatching { URI(pageUrl) }.getOrNull() ?: return emptyList()
+        val kind = contentKind(pageUrl)
+        if (kind != ContentKind.SEASON_SUBBED && kind != ContentKind.SEASON_DUBBED) return emptyList()
+
+        val pageHost = normalizedHost(pageUri)
+        val pagePath = normalizedPath(pageUri)
+        val out = LinkedHashMap<String, String>()
+        for (element in Jsoup.parse(html, pageUrl).select("a[href], option[value]")) {
+            val rawUrl = if (element.tagName().equals("option", true)) element.attr("value") else element.attr("href")
+            val url = absoluteUrl(pageUrl, rawUrl) ?: continue
+            val uri = runCatching { URI(url) }.getOrNull() ?: continue
+            if (!isShahiidUrl(url) || normalizedHost(uri) != pageHost || normalizedPath(uri) != pagePath) continue
+
+            val page = queryValue(uri, "epp")?.toIntOrNull() ?: continue
+            if (page !in 1..MAX_PAGINATION_PAGE) continue
+            out.putIfAbsent(episodePageKey(url), url)
+        }
+        return out.values.toList()
+    }
+
+    /** Extracts pagination links for a `/seasons/?serie=...` season-card archive. */
+    fun parseSeasonArchivePageLinks(html: String, pageUrl: String): List<String> {
+        val pageUri = runCatching { URI(pageUrl) }.getOrNull() ?: return emptyList()
+        val kind = contentKind(pageUrl)
+        if (kind != ContentKind.SERIES_SUBBED && kind != ContentKind.SERIES_DUBBED) return emptyList()
+
+        val pageHost = normalizedHost(pageUri)
+        val pagePath = seasonArchiveBasePath(pageUri.path)
+        val pageSeriesId = queryValue(pageUri, "serie")
+        val out = LinkedHashMap<String, String>()
+        for (element in Jsoup.parse(html, pageUrl).select("a[href], option[value]")) {
+            val rawUrl = if (element.tagName().equals("option", true)) element.attr("value") else element.attr("href")
+            val rawPageUrl = absoluteUrl(pageUrl, rawUrl) ?: continue
+            val rawPageUri = runCatching { URI(rawPageUrl) }.getOrNull() ?: continue
+            if (!isShahiidUrl(rawPageUrl) || normalizedHost(rawPageUri) != pageHost) continue
+            if (seasonArchiveBasePath(rawPageUri.path) != pagePath) continue
+
+            val page = archivePageNumber(rawPageUri) ?: continue
+            if (page !in 1..MAX_PAGINATION_PAGE) continue
+            val linkedSeriesId = queryValue(rawPageUri, "serie")
+            if (pageSeriesId == null && linkedSeriesId != null) continue
+            if (pageSeriesId != null && linkedSeriesId != null && linkedSeriesId != pageSeriesId) continue
+
+            // Some WordPress themes omit the filter query from pretty /page/N/ links.
+            // Carry the current `serie` ID forward so the next page remains this anime's archive.
+            val url = if (pageSeriesId != null && linkedSeriesId == null) {
+                appendQueryParameter(rawPageUrl, "serie", pageSeriesId)
+            } else {
+                rawPageUrl
+            }
+            if (contentKind(url) != kind) continue
+            out.putIfAbsent(seasonArchivePageKey(url), url)
+        }
+        return out.values.toList()
+    }
+
+    /** Canonical identity for a season pagination page (`epp` omitted means page 1). */
+    fun episodePageKey(url: String): String {
+        val uri = URI(url)
+        val page = queryValue(uri, "epp")?.toIntOrNull() ?: 1
+        return "${uri.scheme.orEmpty().lowercase()}://${normalizedHost(uri)}${normalizedPath(uri)}|epp=$page"
+    }
+
+    /** Canonical identity for archive pages, normalizing `/page/1/` and `paged=1`. */
+    fun seasonArchivePageKey(url: String): String {
+        val uri = URI(url)
+        val ignored = SEASON_ARCHIVE_PAGE_PARAMS
+        val otherQuery = queryEntries(uri)
+            .filterNot { it.first.lowercase() in ignored }
+            .map { "${it.first.lowercase()}=${it.second.lowercase()}" }
+            .sorted()
+        val query = otherQuery.takeIf { it.isNotEmpty() }?.joinToString("&")?.let { "?$it" }.orEmpty()
+        val page = archivePageNumber(uri) ?: 1
+        return "${uri.scheme.orEmpty().lowercase()}://${normalizedHost(uri)}${seasonArchiveBasePath(uri.path)}$query|page=$page"
+    }
+
+    /** Canonical identity used to suppress duplicate episode links across pagination pages. */
+    fun episodeIdentity(url: String): String = canonicalUrlKey(url, EPISODE_TRACKING_PARAMS)
+
+    fun seasonIdentity(url: String): String = canonicalUrlKey(url, setOf("epp"))
 
     fun parseEpisodes(html: String, pageUrl: String, seasonNumber: Int? = null): List<EpisodeItem> {
         val doc = Jsoup.parse(html, pageUrl)
@@ -290,7 +380,7 @@ internal object ShahiidAnimeParser {
                 season = seasonNumber,
                 dubbed = kind == ContentKind.EPISODE_DUBBED || rawName.contains("مدبلج", true),
             )
-            out.putIfAbsent(url.trimEnd('/').lowercase(), item)
+            out.putIfAbsent(episodeIdentity(url), item)
         }
         return out.values.sortedWith(compareBy<EpisodeItem> { it.number }.thenBy { it.url })
     }
@@ -444,6 +534,64 @@ internal object ShahiidAnimeParser {
             else -> -1
         }
     }
+
+    private fun archivePageNumber(uri: URI): Int? {
+        Regex("""(?i)/page/(\d+)/?$""").find(uri.path.orEmpty())
+            ?.groupValues?.getOrNull(1)?.toIntOrNull()?.let { return it }
+        return queryEntries(uri).firstOrNull { it.first.lowercase() in SEASON_ARCHIVE_PAGE_PARAMS }
+            ?.second?.toIntOrNull()
+    }
+
+    private fun seasonArchiveBasePath(path: String?): String {
+        val withoutPage = path.orEmpty().replace(Regex("""(?i)/page/\d+/?$"""), "/")
+        return withoutPage.trimEnd('/').lowercase().ifBlank { "/" }
+    }
+
+    private fun normalizedHost(uri: URI): String = uri.host.orEmpty().lowercase().removePrefix("www.")
+
+    private fun normalizedPath(uri: URI): String = uri.normalize().path.orEmpty()
+        .trimEnd('/').lowercase().ifBlank { "/" }
+
+    private fun queryEntries(uri: URI): List<Pair<String, String>> = uri.rawQuery.orEmpty()
+        .split('&')
+        .mapNotNull { part ->
+            if (part.isBlank()) return@mapNotNull null
+            val key = decodeQueryComponent(part.substringBefore('='))
+            if (key.isBlank()) return@mapNotNull null
+            key to decodeQueryComponent(part.substringAfter('=', ""))
+        }
+
+    private fun queryValue(uri: URI, key: String): String? = queryEntries(uri)
+        .firstOrNull { it.first.equals(key, ignoreCase = true) }
+        ?.second
+
+    private fun decodeQueryComponent(value: String): String = runCatching {
+        URLDecoder.decode(value, "UTF-8")
+    }.getOrDefault(value)
+
+    private fun appendQueryParameter(url: String, key: String, value: String): String {
+        val fragmentIndex = url.indexOf('#')
+        val target = if (fragmentIndex >= 0) url.substring(0, fragmentIndex) else url
+        val fragment = if (fragmentIndex >= 0) url.substring(fragmentIndex) else ""
+        val separator = if ('?' in target) "&" else "?"
+        return "$target$separator${URLEncoder.encode(key, "UTF-8")}=${URLEncoder.encode(value, "UTF-8")}$fragment"
+    }
+
+    private fun canonicalUrlKey(url: String, ignoredQueryParams: Set<String> = emptySet()): String = runCatching {
+        val uri = URI(url).normalize()
+        val query = queryEntries(uri)
+            .filterNot { (key, _) ->
+                val normalizedKey = key.lowercase()
+                normalizedKey in ignoredQueryParams || normalizedKey.startsWith("utm_")
+            }
+            .map { "${it.first.lowercase()}=${it.second.lowercase()}" }
+            .sorted()
+            .takeIf { it.isNotEmpty() }
+            ?.joinToString("&")
+            ?.let { "?$it" }
+            .orEmpty()
+        "${uri.scheme.orEmpty().lowercase()}://${normalizedHost(uri)}${normalizedPath(uri)}$query"
+    }.getOrDefault(url.trimEnd('/').lowercase())
 
     fun hasPlaybackServers(html: String): Boolean = parseServerButtons(html).isNotEmpty()
 
