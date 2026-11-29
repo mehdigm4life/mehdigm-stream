@@ -240,12 +240,19 @@ class CimaNowLiveE2ETest {
         assertTrue(parsedRecs[0].posterUrl!!.contains("%D9%83%D9%88%D9%81%D8%B1"))
 
         // 9. Read-only Android WebView gateway probe invariants
-        val probeDuringCd = CimaNowGatewaySolver.buildReadOnlyGatewayProbeJs(countdownElapsed = false, allowTurnstileTap = true)
+        val probeDuringCd = CimaNowGatewaySolver.buildReadOnlyGatewayProbeJs(countdownElapsed = false)
         assertTrue(probeDuringCd.contains("xqeqjp") && probeDuringCd.contains("OVL:"))
         assertTrue(probeDuringCd.contains("visualViewport"))
         assertTrue(probeDuringCd.contains("ERR:BROWSER") && probeDuringCd.contains("ERR:WAF"))
+        assertTrue(probeDuringCd.contains("ERR:CAPTCHA"))
+        assertTrue(probeDuringCd.contains("g-recaptcha-response") && probeDuringCd.contains("cf-turnstile-response"))
         assertTrue(probeDuringCd.contains("behavior: 'instant'"))
-        assertTrue(probeDuringCd.contains("if (false && !cd"))
+        assertTrue(probeDuringCd.contains("var timedReady = false && countdownDone"))
+        assertFalse(probeDuringCd.contains("removeAttribute('hidden')"))
+        val probeAfterCountdown = CimaNowGatewaySolver.buildReadOnlyGatewayProbeJs(countdownElapsed = true)
+        assertTrue(probeAfterCountdown.contains("var timedReady = true && countdownDone"))
+        assertFalse(probeAfterCountdown.contains("hAttr !== 'javascript:void(0);'"))
+        assertFalse(probeAfterCountdown.contains("return 'TS:'"))
     }
 
     @Test
@@ -299,6 +306,8 @@ class CimaNowLiveE2ETest {
         // 3. Dynamic gateway host navigation allowlist
         assertTrue(CimaNowGatewaySolver.isAllowedGatewayNavigation("https://rm.newgateway2027.online/2020/02/blog-post.html/", "rm.newgateway2027.online"))
         assertTrue(CimaNowGatewaySolver.isAllowedGatewayNavigation("https://sub.newgateway2027.online/get-link.php", "rm.newgateway2027.online"))
+        assertTrue(CimaNowGatewaySolver.isAllowedGatewayNavigation("https://www.freex2line.online/2026/01/blog-post.html", "rm.freex2line.online"))
+        assertFalse(CimaNowGatewaySolver.isAllowedGatewayNavigation("https://uk.rs-online.com/web/c/", "rm.freex2line.online"))
         assertFalse(CimaNowGatewaySolver.isAllowedGatewayNavigation("https://fugitivequilt.com/ad", "rm.newgateway2027.online"))
 
         // 4. `CS3IPlayer` Cronet HTTP/2 duplicate `referer`/`Referer` prevention (`mapOf("referer" to link.referer) + link.headers`)
@@ -311,14 +320,38 @@ class CimaNowLiveE2ETest {
     }
 
     @Test
+    fun testUserReportedSevenDogsWatchAndDownload(): Unit = runBlocking {
+        assumeTrue("Skipping live E2E test unless CIMANOW_LIVE_E2E=1", System.getenv("CIMANOW_LIVE_E2E") == "1")
+        verifyRequestedLiveLinks(
+            label = "Seven Dogs 2026",
+            itemUrl = "https://cimanow.cc/%d9%81%d9%8a%d9%84%d9%85-%d8%b3%d9%81%d9%86-%d8%af%d9%88%d8%ac%d8%b2-2026/",
+        )
+    }
+
+    @Test
+    fun testUserReportedDexterS02E05WatchAndDownload(): Unit = runBlocking {
+        assumeTrue("Skipping live E2E test unless CIMANOW_LIVE_E2E=1", System.getenv("CIMANOW_LIVE_E2E") == "1")
+        verifyRequestedLiveLinks(
+            label = "Dexter: Resurrection S02E05",
+            itemUrl = "https://cimanow.cc/%d9%85%d8%b3%d9%84%d8%b3%d9%84-dexter-resurrection-%d8%ac2-%d8%ad5-%d9%85%d8%aa%d8%b1%d8%ac%d9%85%d8%a9/",
+            season = 2,
+            episode = 5,
+        )
+    }
+
+    @Test
     fun testFullLiveEndToEndSuite(): Unit = runBlocking {
         // This runs the live site through the JVM/desktop Chromium fallback in CI. It verifies
         // catalog and extraction behavior, not the Android WebView or CloudStream plugin runtime.
         assumeTrue("Skipping live E2E test unless CIMANOW_LIVE_E2E=1", System.getenv("CIMANOW_LIVE_E2E") == "1")
 
         val api = CimaNow()
-        CimaNowExtractors.debugLogger = { println("    [E2E][Trace] $it") }
-        CimaNowCrypto.vaultDebugLogger = { println("    [E2E][VaultDbg] $it") }
+        val gatewayTrace = CopyOnWriteArrayList<String>()
+        CimaNowExtractors.debugLogger = {
+            gatewayTrace.add(it)
+            println("    [E2E][Trace] ${redactUrls(it)}")
+        }
+        CimaNowCrypto.vaultDebugLogger = { println("    [E2E][VaultDbg] ${redactUrls(it)}") }
 
         // ── 1. Verify Catalogs & Pagination ──────────────────────────────────
         val shelvesToCheck = listOf(
@@ -354,10 +387,11 @@ class CimaNowLiveE2ETest {
         assertNotNull("Expected MovieLoadResponse for The Beekeeper (2024)", bkLoad)
         val bkLinks = CopyOnWriteArrayList<ExtractorLink>()
         val okBk = api.loadLinks(bkLoad!!.dataUrl, false, {}, { bkLinks.add(it) })
+        if (!okBk) assumeNoManualGatewayAccess(gatewayTrace, "The Beekeeper")
         val bkProviders = bkLinks.map { it.source }.distinct()
         println("[E2E][Beekeeper 2024] ok=$okBk links=${bkLinks.size} providers=$bkProviders")
         for (lnk in bkLinks) {
-            println("  -> [${lnk.source}] ${lnk.name} q=${lnk.quality} type=${lnk.type} url=${lnk.url.take(100)}")
+            println("  -> [${lnk.source}] ${lnk.name} q=${lnk.quality} type=${lnk.type}")
         }
         assertTrue("Expected loadLinks=true on The Beekeeper (2024)", okBk)
         assertTrue("Expected >= 4 extracted links on The Beekeeper (2024), got ${bkLinks.size}", bkLinks.size >= 4)
@@ -379,10 +413,11 @@ class CimaNowLiveE2ETest {
         val movieLinks = CopyOnWriteArrayList<ExtractorLink>()
         val movieSubs = CopyOnWriteArrayList<SubtitleFile>()
         val okMovie = api.loadLinks(movieLoad.dataUrl, false, { movieSubs.add(it) }, { movieLinks.add(it) })
+        if (!okMovie) assumeNoManualGatewayAccess(gatewayTrace, "live movie")
         val movieProviders = movieLinks.map { it.source }.distinct()
         println("[E2E][LoadLinks Movie] ok=$okMovie links=${movieLinks.size} subs=${movieSubs.size} providers=$movieProviders")
         for (lnk in movieLinks) {
-            println("  -> [${lnk.source}] ${lnk.name} q=${lnk.quality} type=${lnk.type} url=${lnk.url.take(100)}")
+            println("  -> [${lnk.source}] ${lnk.name} q=${lnk.quality} type=${lnk.type}")
         }
         assertTrue("Expected loadLinks=true on live movie ${movieLoad.name}", okMovie)
         assertTrue("Expected >= 4 extracted links on live movie, got ${movieLinks.size}", movieLinks.size >= 4)
@@ -391,7 +426,7 @@ class CimaNowLiveE2ETest {
         var verifiedMovieProviders = 0
         for ((prov, group) in movieLinks.groupBy { it.source }) {
             val playable = group.any { probePlayableStream(it) }
-            println("  [MovieStreamProbe] provider=$prov playable=$playable sample=${group.first().url.take(90)}")
+            println("  [MovieStreamProbe] provider=$prov playable=$playable")
             if (playable) verifiedMovieProviders++
         }
         assertTrue("Expected >= 2 live playable movie providers returning 200/206 media, got $verifiedMovieProviders", verifiedMovieProviders >= 2)
@@ -415,10 +450,11 @@ class CimaNowLiveE2ETest {
         val sampleEp = lupinLoad.episodes.last()
         val epLinks = CopyOnWriteArrayList<ExtractorLink>()
         val okEp = api.loadLinks(sampleEp.data, false, {}, { epLinks.add(it) })
+        if (!okEp) assumeNoManualGatewayAccess(gatewayTrace, "Lupin episode")
         val epProviders = epLinks.map { it.source }.distinct()
         println("[E2E][LoadLinks Episode] ep='${sampleEp.name}' S${sampleEp.season}E${sampleEp.episode} ok=$okEp links=${epLinks.size} providers=$epProviders")
         for (lnk in epLinks) {
-            println("  -> [${lnk.source}] ${lnk.name} q=${lnk.quality} type=${lnk.type} url=${lnk.url.take(100)}")
+            println("  -> [${lnk.source}] ${lnk.name} q=${lnk.quality} type=${lnk.type}")
         }
         assertTrue("Expected loadLinks=true on series episode", okEp)
         assertTrue("Expected >= 2 extracted links on series episode, got ${epLinks.size}", epLinks.size >= 2)
@@ -438,6 +474,51 @@ class CimaNowLiveE2ETest {
         // gateway validation explicitly device-side instead of treating this desktop simulation as proof.
         Unit
     }
+
+    private suspend fun verifyRequestedLiveLinks(
+        label: String,
+        itemUrl: String,
+        season: Int? = null,
+        episode: Int? = null,
+    ) {
+        val api = CimaNow()
+        val gatewayTrace = CopyOnWriteArrayList<String>()
+        CimaNowExtractors.debugLogger = {
+            gatewayTrace.add(it)
+            println("    [E2E][$label][Trace] ${redactUrls(it)}")
+        }
+        CimaNowCrypto.vaultDebugLogger = { println("    [E2E][$label][VaultDbg] ${redactUrls(it)}") }
+
+        val loaded = api.load(itemUrl)
+        assertNotNull("Expected CimaNow load response for $label", loaded)
+        val linkData = when (val response = loaded!!) {
+            is MovieLoadResponse -> response.dataUrl
+            is TvSeriesLoadResponse -> response.episodes.firstOrNull {
+                (season == null || it.season == season) && (episode == null || it.episode == episode)
+            }?.data ?: itemUrl
+            else -> itemUrl
+        }
+
+        val links = CopyOnWriteArrayList<ExtractorLink>()
+        val ok = api.loadLinks(linkData, false, {}, { links.add(it) })
+        if (!ok) assumeNoManualGatewayAccess(gatewayTrace, label)
+        val providers = links.map { it.source }.distinct()
+        val playable = links.take(8).any { probePlayableStream(it) }
+        println("[E2E][$label] ok=$ok links=${links.size} providers=$providers playable=$playable")
+        assertTrue("Expected loadLinks=true for $label", ok)
+        assertTrue("Expected extracted watch/download links for $label", links.isNotEmpty())
+        assertTrue("Expected at least one live playable media response (200/206) for $label", playable)
+    }
+
+    private fun assumeNoManualGatewayAccess(trace: List<String>, label: String) {
+        val captchaPattern = Regex("manual-required:ERR:CAPTCHA", RegexOption.IGNORE_CASE)
+        val captchaMarker = trace.asSequence().mapNotNull { captchaPattern.find(it)?.value }.firstOrNull() ?: return
+        println("[E2E][$label] SKIPPED: an explicit CAPTCHA prompt blocked live media verification ($captchaMarker). No playback links were validated.")
+        assumeTrue("Skipping live media assertions because the gateway presented an explicit CAPTCHA prompt", false)
+    }
+
+    private fun redactUrls(message: String): String =
+        Regex("""https?://\S+""").replace(message, "<redacted-url>")
 
     private fun probePlayableStream(link: ExtractorLink): Boolean = runCatching {
         val rb = Request.Builder().url(link.url)
