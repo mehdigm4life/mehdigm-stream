@@ -82,9 +82,11 @@ jobs:
           build_file = Path("ShahiidAnime/build.gradle.kts")
           source = build_file.read_text(encoding="utf-8")
           old_status = "    status = 3\n"
-          if source.count(old_status) != 1:
-              raise SystemExit("Expected exactly one experimental plugin status")
-          source = source.replace(old_status, "    status = 1\n", 1)
+          stable_status = "    status = 1\n"
+          if source.count(old_status) == 1:
+              source = source.replace(old_status, stable_status, 1)
+          elif source.count(stable_status) != 1:
+              raise SystemExit("Expected exactly one experimental or stable plugin status")
           build_file.write_text(source, encoding="utf-8")
           PY
 
