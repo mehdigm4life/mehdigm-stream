@@ -5,6 +5,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeTrue
 import org.junit.Test
 
 class MySeedParserTest {
@@ -707,6 +708,14 @@ class MySeedParserTest {
                     .execute()
             } catch (error: Exception) {
                 throw AssertionError("Direct player gateway request failed: ${error.javaClass.simpleName}: ${error.message}. $reportPrefix")
+            }
+            if (gatewayResponse.statusCode() == 410 &&
+                gatewayResponse.body().contains("link expired", ignoreCase = true)
+            ) {
+                assumeTrue(
+                    "MySeed returned an expired link for the live Game of Thrones episode; this external source is unavailable.",
+                    false
+                )
             }
             val gatewayBase = gatewayResponse.url().toString()
             val mediaRedirect = gatewayResponse.header("Location")?.let { MySeedParser.resolvePlayerTarget(it, gatewayBase) }
