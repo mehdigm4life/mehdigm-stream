@@ -44,7 +44,24 @@ jobs:
         run: ./gradlew :AnimeDay:clean :AnimeDay:testDebugUnitTest :AnimeDay:make --no-daemon
 
       - name: Test StarDima
-        run: ./gradlew :StarDima:clean :StarDima:testDebugUnitTest --no-daemon
+        shell: bash
+        run: |
+          set +e
+          ./gradlew :StarDima:clean :StarDima:testDebugUnitTest --no-daemon --console=plain --stacktrace > "$RUNNER_TEMP/stardima-test.log" 2>&1
+          status=$?
+          if [ "$status" -eq 0 ]; then
+            cat "$RUNNER_TEMP/stardima-test.log"
+          else
+            summary=$(grep -Ei '(^e: |error:|exception|assertionerror|expected:|actual:|but was:|failed|failures|what went wrong|could not|execution failed|build failed|task .*failed)' "$RUNNER_TEMP/stardima-test.log" | tail -n 20 | tr '\n' ' ')
+            if [ -z "$summary" ]; then
+              summary=$(tail -n 20 "$RUNNER_TEMP/stardima-test.log" | tr '\n' ' ')
+            fi
+            summary=${summary//'%'/'%25'}
+            summary=${summary//$'\r'/'%0D'}
+            echo "::error title=StarDima test failure::$summary"
+            cat "$RUNNER_TEMP/stardima-test.log"
+          fi
+          exit "$status"
 
       - name: Build StarDima
         run: ./gradlew :StarDima:make --no-daemon
