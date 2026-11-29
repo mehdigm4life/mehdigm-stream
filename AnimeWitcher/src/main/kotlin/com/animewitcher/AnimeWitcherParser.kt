@@ -14,6 +14,8 @@ import java.net.URLEncoder
 import java.text.Normalizer
 import java.util.Locale
 
+internal enum class AnimeWitcherShowStatus { ONGOING, COMPLETED }
+
 internal data class AnimeWitcherCatalogItem(
     val id: String,
     val title: String,
@@ -24,6 +26,7 @@ internal data class AnimeWitcherCatalogItem(
     val tags: List<String>,
     val score: Double?,
     val dubbed: Boolean?,
+    val showStatus: AnimeWitcherShowStatus?,
 )
 
 internal data class AnimeWitcherVideoSource(
@@ -193,6 +196,10 @@ internal object AnimeWitcherParser {
             dubbedNode.isBoolean -> dubbedNode.asBoolean()
             else -> dubbedNode.asText().toBooleanStrictOrNull()
         }
+        val showStatus = parseShowStatus(details.get("state"))
+            ?: parseShowStatus(details.get("status"))
+            ?: parseShowStatus(fields.get("state"))
+            ?: parseShowStatus(fields.get("status"))
 
         return AnimeWitcherCatalogItem(
             id = id,
@@ -204,7 +211,21 @@ internal object AnimeWitcherParser {
             tags = tags,
             score = score,
             dubbed = dubbed,
+            showStatus = showStatus,
         )
+    }
+
+    private fun parseShowStatus(node: JsonNode?): AnimeWitcherShowStatus? {
+        val status = text(node)?.lowercase(Locale.ROOT) ?: return null
+        return when {
+            status.contains("مستمر") || status.contains("يعرض") ||
+                status.contains("ongoing") || status.contains("airing") || status.contains("returning") ->
+                AnimeWitcherShowStatus.ONGOING
+            status.contains("مكتمل") || status.contains("منتهي") || status.contains("انتهى") ||
+                status.contains("completed") || status.contains("finished") || status.contains("ended") ->
+                AnimeWitcherShowStatus.COMPLETED
+            else -> null
+        }
     }
 
     fun parseEpisodeDocument(document: JsonNode?, index: Int, seriesPoster: String? = null): AnimeWitcherEpisode? {

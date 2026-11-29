@@ -20,7 +20,10 @@ class AnimeWitcherParserTest {
                 "poster_uri": {"stringValue": "https://images.example/poster.jpg"},
                 "tags": {"arrayValue": {"values": [{"stringValue": "رعب"}, {"stringValue": "غموض"}]}},
                 "story": {"stringValue": "وصف تجريبي."},
-                "details": {"mapValue": {"fields": {"year": {"stringValue": "2026"}}}},
+                "details": {"mapValue": {"fields": {
+                  "year": {"stringValue": "2026"},
+                  "state": {"stringValue": "مكتمل"}
+                }}},
                 "rating": {"mapValue": {"fields": {"rate": {"stringValue": "8.5"}}}}
               }
             }
@@ -35,6 +38,7 @@ class AnimeWitcherParserTest {
         assertEquals("مسلسل", item?.rawType)
         assertEquals("https://images.example/poster.jpg", item?.posterUrl)
         assertEquals(2026, item?.year)
+        assertEquals(AnimeWitcherShowStatus.COMPLETED, item?.showStatus)
         assertEquals(8.5, item?.score!!, 0.001)
         assertEquals(listOf("رعب", "غموض"), item.tags)
     }
@@ -63,6 +67,47 @@ class AnimeWitcherParserTest {
         assertEquals(2025, item?.year)
         assertEquals(true, item?.dubbed)
         assertTrue(AnimeWitcherParser.isAnimeMovie(item?.rawType.orEmpty()))
+    }
+
+    @Test
+    fun mapsAlgoliaDetailsStateToCloudStreamShowStatus() {
+        val ongoing = AnimeWitcherParser.parseAlgoliaCatalogItem(
+            AnimeWitcherParser.parseJson(
+                """
+                {
+                  "objectID": "ongoing-anime",
+                  "name": "أنمي مستمر",
+                  "details": {"state": "مستمر"}
+                }
+                """.trimIndent(),
+            ),
+        )
+        val completed = AnimeWitcherParser.parseAlgoliaCatalogItem(
+            AnimeWitcherParser.parseJson(
+                """
+                {
+                  "objectID": "completed-anime",
+                  "name": "أنمي مكتمل",
+                  "details": {"state": "لم يتم بثه بعد", "status": "مكتمل"}
+                }
+                """.trimIndent(),
+            ),
+        )
+        val unknown = AnimeWitcherParser.parseAlgoliaCatalogItem(
+            AnimeWitcherParser.parseJson(
+                """
+                {
+                  "objectID": "unknown-anime",
+                  "name": "أنمي لم يُعرض",
+                  "details": {"state": "لم يتم بثه بعد"}
+                }
+                """.trimIndent(),
+            ),
+        )
+
+        assertEquals(AnimeWitcherShowStatus.ONGOING, ongoing?.showStatus)
+        assertEquals(AnimeWitcherShowStatus.COMPLETED, completed?.showStatus)
+        assertNull(unknown?.showStatus)
     }
 
     @Test
