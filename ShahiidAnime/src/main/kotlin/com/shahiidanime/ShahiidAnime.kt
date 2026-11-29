@@ -350,7 +350,7 @@ class ShahiidAnime : MainAPI() {
     ): LoadResponse = newAnimeLoadResponse(
         details.title.ifBlank { "Shahiid Anime" },
         url,
-        TvType.Anime,
+        if (details.isOva) TvType.OVA else TvType.Anime,
     ) {
         posterUrl = details.poster
         plot = details.plot

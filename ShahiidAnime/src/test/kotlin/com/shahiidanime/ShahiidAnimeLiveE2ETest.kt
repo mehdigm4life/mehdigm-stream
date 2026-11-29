@@ -3,6 +3,7 @@ package com.shahiidanime
 import com.lagradost.cloudstream3.AnimeLoadResponse
 import com.lagradost.cloudstream3.MovieLoadResponse
 import com.lagradost.cloudstream3.SubtitleFile
+import com.lagradost.cloudstream3.TvType
 import kotlinx.coroutines.runBlocking
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -60,6 +61,29 @@ class ShahiidAnimeLiveE2ETest {
             identities.toSet()
         }
         assertEquals("Starting from epp=2 or epp=3 should yield the same complete episode list", episodeSets[0], episodeSets[1])
+    }
+
+    @Test
+    fun attackOnTitanOvaSeasonPagesLoadEpisodesInsteadOfComingSoon(): Unit = runBlocking {
+        assumeTrue("Set SHAHIID_LIVE_E2E=1 to contact the real site", System.getenv("SHAHIID_LIVE_E2E") == "1")
+
+        val ovaSeasons = listOf(
+            "https://shahiid-anime.net/seasons/shingeki-no-kyojin-lost-girls/" to 3,
+            "https://shahiid-anime.net/seasons/%D8%AC%D9%85%D9%8A%D8%B9-%D8%A7%D9%84%D8%A3%D9%88%D9%81%D8%A7%D8%AA-shingeki-no-kyojin-ova-%D9%85%D8%AA%D8%B1%D8%AC%D9%85%D8%A9/" to 3,
+        )
+        val api = ShahiidAnime()
+        for ((url, expectedMinimum) in ovaSeasons) {
+            val anime = api.load(url) as? AnimeLoadResponse
+                ?: throw AssertionError("Expected AnimeLoadResponse for OVA season $url")
+            assertEquals("$url should be classified as an OVA", TvType.OVA, anime.type)
+            val episodes = anime.episodes.values.flatten()
+            assertTrue(
+                "$url should expose at least $expectedMinimum OVA episodes instead of Coming Soon; got ${episodes.size}",
+                episodes.size >= expectedMinimum,
+            )
+            val identities = episodes.map { ShahiidAnimeParser.episodeIdentity(it.data) }
+            assertEquals("$url should not repeat OVA episode URLs", identities.size, identities.toSet().size)
+        }
     }
 
     @Test

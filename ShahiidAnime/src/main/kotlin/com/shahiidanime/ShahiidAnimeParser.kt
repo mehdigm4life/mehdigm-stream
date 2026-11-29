@@ -64,6 +64,7 @@ internal object ShahiidAnimeParser {
         val year: Int?,
         val score: Double?,
         val tags: List<String>,
+        val isOva: Boolean,
     )
 
     private val latinTitle = Regex(
@@ -71,6 +72,9 @@ internal object ShahiidAnimeParser {
     )
     private val episodeNumber = Regex(
         """(?i)(?:الحلقة|حلقة|episode|ep\.?)[^0-9٠-٩۰-۹]{0,12}([0-9٠-٩۰-۹]+(?:[.,][0-9]+)?)"""
+    )
+    private val ovaEpisodeNumber = Regex(
+        """(?iu)(?:\b(?:ova|oad|special)\b|(?:الأوفات|أوفات|اوفات|الأوفا|أوفا|اوفا|الوفا|الوفات))[^0-9٠-٩۰-۹]{0,16}([0-9٠-٩۰-۹]+(?:[.,][0-9]+)?)"""
     )
     private val episodeSlugNumber = Regex(
         """(?i)(?:^|[-_/])(?:episode|ep)[-_]?([0-9٠-٩۰-۹]+(?:[.-][0-9]+)?)"""
@@ -175,7 +179,12 @@ internal object ShahiidAnimeParser {
             .map { it.text().trim() }
             .filter { it.isNotBlank() }
             .distinct()
-        return Details(title, poster, plot, year, score, tags)
+        val isOva = doc.select("a[href]").any { anchor ->
+            val link = absoluteUrl(pageUrl, anchor.attr("href")) ?: return@any false
+            val path = runCatching { URI(link).path.lowercase() }.getOrDefault("")
+            path.trimEnd('/').endsWith("/content-type/ova")
+        }
+        return Details(title, poster, plot, year, score, tags, isOva)
     }
 
     fun searchItems(html: String, pageUrl: String): List<SearchItem> {
@@ -388,11 +397,21 @@ internal object ShahiidAnimeParser {
     fun parseEpisodeNumber(label: String, url: String = ""): Float? {
         val normalizedLabel = normalizeDigits(Jsoup.parse(label).text())
         episodeNumber.find(normalizedLabel)?.groupValues?.getOrNull(1)?.replace(',', '.')?.toFloatOrNull()?.let { return it }
+        val isEpisodeUrl = url.isBlank() || contentKind(url) == ContentKind.EPISODE_SUBBED ||
+            contentKind(url) == ContentKind.EPISODE_DUBBED
+        if (isEpisodeUrl) {
+            ovaEpisodeNumber.find(normalizedLabel)?.groupValues?.getOrNull(1)
+                ?.replace(',', '.')?.toFloatOrNull()?.let { return it }
+        }
         val decoded = normalizeDigits(runCatching { URLDecoder.decode(url, "UTF-8") }.getOrDefault(url))
         val slug = decoded.substringBefore('?').substringBefore('#')
         val explicitSlug = episodeSlugNumber.find(slug)?.groupValues?.getOrNull(1)
             ?.replace('-', '.')?.toFloatOrNull()
         if (explicitSlug != null) return explicitSlug
+        if (isEpisodeUrl) {
+            ovaEpisodeNumber.find(slug)?.groupValues?.getOrNull(1)
+                ?.replace(',', '.')?.toFloatOrNull()?.let { return it }
+        }
         return null
     }
 
