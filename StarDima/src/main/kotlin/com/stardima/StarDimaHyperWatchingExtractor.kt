@@ -205,7 +205,7 @@ class StarDimaHyperWatchingExtractor : ExtractorApi() {
         }
     }
 
-    private fun emitDirect(
+    private suspend fun emitDirect(
         url: String,
         label: String,
         referer: String,
