@@ -18,6 +18,82 @@ class Anime3rbParserTest {
     }
 
     @Test
+    fun mergesSetCookieUpdatesWithoutDroppingUnchangedCookies() {
+        assertEquals(
+            "cf_clearance=keep; anmy_aarb_session=new; XSRF-TOKEN=token",
+            Anime3rbParser.mergeCookieHeader(
+                "cf_clearance=keep; anmy_aarb_session=old",
+                "anmy_aarb_session=new; Path=/; HttpOnly, XSRF-TOKEN=token; Path=/",
+            ),
+        )
+        assertEquals("cf_clearance=keep", Anime3rbParser.mergeCookieHeader("cf_clearance=keep", null))
+    }
+
+    @Test
+    fun playbackRequestsUseAQueryFreeRefererAndDoNotLeakAnime3rbCookiesToVid3rb() {
+        val playerUrl = "https://video.vid3rb.com/player/episode-9?token=secret&expires=100"
+        assertEquals("https://video.vid3rb.com/player/episode-9", Anime3rbParser.safeReferer(playerUrl))
+
+        val videoHeaders = Anime3rbParser.mediaRequestHeaders(
+            "https://video.vid3rb.com/video/episode-9?token=secret&expires=100",
+            playerUrl,
+            "Test Agent",
+            "anmy_aarb_session=private",
+        )
+        assertEquals("Test Agent", videoHeaders["User-Agent"])
+        assertEquals("https://video.vid3rb.com/player/episode-9", videoHeaders["Referer"])
+        assertEquals("https://video.vid3rb.com", videoHeaders["Origin"])
+        assertFalse(videoHeaders.containsKey("Cookie"))
+
+        val siteHeaders = Anime3rbParser.mediaRequestHeaders(
+            "https://anime3rb.com/video/episode-9.mp4",
+            "https://anime3rb.com/episode/demo/9",
+            "Test Agent",
+            "anmy_aarb_session=private",
+        )
+        assertEquals("anmy_aarb_session=private", siteHeaders["Cookie"])
+    }
+
+    @Test
+    fun rejectsDownloadAndContentPagesAsPlayerPagesButKeepsVid3rbPlayer() {
+        assertTrue(Anime3rbParser.isPlayerPageCandidate("https://video.vid3rb.com/player/episode-9?token=x"))
+        assertTrue(Anime3rbParser.isPlayerPageCandidate("https://anime3rb.com/embed/episode-9?signature=x"))
+        assertFalse(Anime3rbParser.isPlayerPageCandidate("https://anime3rb.com/download/file?signature=x"))
+        assertFalse(Anime3rbParser.isPlayerPageCandidate("https://anime3rb.com/episode/demo/9"))
+        assertFalse(Anime3rbParser.isPlayerPageCandidate("https://video.vid3rb.com/video/episode-9?token=x"))
+        assertTrue(Anime3rbParser.isDirectMediaUrl("https://video.vid3rb.com/video/episode-9?token=x&expires=100"))
+        assertFalse(Anime3rbParser.isDirectMediaUrl("https://video.vid3rb.com/video/episode-9"))
+        assertTrue(Anime3rbParser.isDownloadUrl("https://anime3rb.com/download/file?signature=x"))
+    }
+
+    @Test
+    fun parsesCurrentAnime3rbSeriesAndMovieRouteShapes() {
+        val seriesUrl = "https://anime3rb.com/titles/tensei-kizoku-kantei-skill-de-nariagaru-3rd-season"
+        val seriesDoc = Jsoup.parse(
+            """
+            <h1>Tensei Kizoku, Kantei Skill de Nariagaru 3rd Season (مسلسل)</h1>
+            <a class="video-card" href="/episode/tensei-kizoku-kantei-skill-de-nariagaru-3rd-season/10">الحلقة 10</a>
+            <a class="video-card" href="/episode/tensei-kizoku-kantei-skill-de-nariagaru-3rd-season/9">الحلقة 9</a>
+            """.trimIndent(),
+            seriesUrl,
+        )
+        val seriesEpisodes = Anime3rbParser.parseEpisodes(seriesDoc, seriesUrl)
+        assertEquals(listOf(9, 10), seriesEpisodes.map { it.number })
+        assertFalse(Anime3rbParser.isMovie("Tensei Kizoku, Kantei Skill de Nariagaru 3rd Season", "مسلسل", seriesUrl))
+
+        val movieUrl = "https://anime3rb.com/titles/mononoke-movie-3-hebigami"
+        val movieDoc = Jsoup.parse(
+            """
+            <h1>Mononoke Movie 3: Hebigami (فيلم)</h1>
+            <a class="video-card" href="/episode/mononoke-movie-3-hebigami/1">الحلقة 1</a>
+            """.trimIndent(),
+            movieUrl,
+        )
+        assertEquals(1, Anime3rbParser.parseEpisodes(movieDoc, movieUrl).single().number)
+        assertTrue(Anime3rbParser.isMovie("Mononoke Movie 3: Hebigami", "فيلم", movieUrl))
+    }
+
+    @Test
     fun normalizesAndValidatesAbsoluteUrls() {
         assertEquals(
             "https://anime3rb.com/episode/one?x=1&y=2",
