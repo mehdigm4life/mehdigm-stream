@@ -78,7 +78,7 @@ class MySeed : MainAPI() {
         val playbackState: MySeedWatchPlaybackState
     )
 
-    override var name = "MySeed (ماي سيد)"
+    override var name = "ماي سيد (MySeed)"
     override var mainUrl = BASE_URL
     override var lang = "ar"
 
