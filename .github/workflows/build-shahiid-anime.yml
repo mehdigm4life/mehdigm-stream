@@ -39,9 +39,40 @@ jobs:
         env:
           SHAHIID_LIVE_E2E: '1'
         run: |
+          set -o pipefail
           chmod +x gradlew
           echo "sdk.dir=$ANDROID_HOME" > local.properties
-          ./gradlew :ShahiidAnime:clean :ShahiidAnime:testDebugUnitTest --no-daemon --console=plain --stacktrace
+          ./gradlew :ShahiidAnime:clean :ShahiidAnime:testDebugUnitTest --no-daemon --console=plain --stacktrace 2>&1 | tee "$RUNNER_TEMP/shahiid-anime-gradle.log"
+
+      - name: Publish Gradle failure diagnostics
+        if: failure()
+        run: |
+          python3 - <<'PY'
+          import re
+          from pathlib import Path
+          import os
+          import xml.etree.ElementTree as ET
+
+          log_path = Path(os.environ["RUNNER_TEMP"]) / "shahiid-anime-gradle.log"
+          lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines() if log_path.exists() else []
+          pattern = re.compile(r"(?i)(FAILURE:|WHAT WENT WRONG|EXECUTION FAILED|COULD NOT|ERROR:|^e: |EXCEPTION|ASSERTIONERROR|THERE WERE FAILING TESTS|FAILED|CAUSED BY:|EXPECTED:|ACTUAL:)")
+          diagnostics = [line for line in lines if pattern.search(line)]
+          details = []
+          for report in Path("ShahiidAnime/build/test-results/testDebugUnitTest").glob("TEST-*.xml"):
+              try:
+                  root = ET.parse(report).getroot()
+              except ET.ParseError:
+                  continue
+              for case in root.iter("testcase"):
+                  for failure in list(case.findall("failure")) + list(case.findall("error")):
+                      details.append(f"{case.attrib.get('name', 'unknown test')}: {failure.attrib.get('message', '').strip()}")
+          summary = "\n".join(diagnostics[-80:] + details[-30:]) or "No compiler or JUnit diagnostic lines were captured."
+          summary = summary[-9000:]
+          with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8") as output:
+              output.write("## ShahiidAnime Gradle failure diagnostics" + chr(10) * 2 + "```text" + chr(10) + summary + chr(10) + "```" + chr(10))
+          escaped = summary.replace("%", "%25").replace(chr(13), "%0D").replace(chr(10), "%0A")
+          print(f"::error title=ShahiidAnime Gradle diagnostics::{escaped}")
+          PY
 
       - name: Mark the plugin stable after all live checks pass
         run: |
