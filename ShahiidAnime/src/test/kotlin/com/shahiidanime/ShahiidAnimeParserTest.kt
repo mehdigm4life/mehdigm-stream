@@ -93,6 +93,35 @@ class ShahiidAnimeParserTest {
     }
 
     @Test
+    fun `OVA episode links parse Arabic and English OVA numbering`() {
+        val episodeHtml = """
+            <a href="/episodes/%D8%A7%D9%84%D9%87%D8%AC%D9%88%D9%85-%D8%A7%D9%84%D8%B9%D9%85%D8%A7%D9%84%D9%82%D8%A9-%D8%A7%D9%84%D8%A3%D9%88%D9%81%D8%A7-1-shingeki-no-kyojin-lost-girls-ova/">
+              الهجوم العمالقة الأوفا 1 Shingeki no Kyojin: Lost Girls Ova مترجمة اون لاين
+            </a>
+            <a href="/episodes/%D8%A7%D9%84%D9%87%D8%AC%D9%88%D9%85-%D8%A7%D9%84%D8%B9%D9%85%D8%A7%D9%84%D9%82%D8%A9-%D8%A7%D9%84%D8%A3%D9%88%D9%81%D8%A7-2-%D8%A7%D9%84%D8%AB%D8%A7%D9%86%D9%8A%D8%A9-shingeki-no-kyojin-lost-girls-ova/">
+              الهجوم العمالقة الأوفا 2 الثانية Shingeki no Kyojin: Lost Girls Ova مترجمة اون لاين
+            </a>
+            <a href="/episodes/%D8%A7%D9%84%D9%87%D8%AC%D9%88%D9%85-%D8%A7%D9%84%D8%B9%D9%85%D8%A7%D9%84%D9%82%D8%A9-%D8%A7%D9%84%D8%A3%D9%88%D9%81%D8%A7-3-shingeki-no-kyojin-lost-girls-ova/">
+              الهجوم العمالقة الأوفا 3 الثالثة Shingeki no Kyojin: Lost Girls Ova مترجمة اون لاين
+            </a>
+            <a href="/episodes/kenichi-ova-6/">Kenichi OVA 6 مترجمة اون لاين</a>
+        """.trimIndent()
+
+        val episodes = ShahiidAnimeParser.parseEpisodes(episodeHtml, base, seasonNumber = 1)
+        assertEquals(listOf(1f, 2f, 3f, 6f), episodes.map { it.number })
+        assertEquals("الحلقة 2", episodes[1].name)
+        assertEquals(1, episodes[1].season)
+        assertEquals(2f, ShahiidAnimeParser.parseEpisodeNumber(
+            "الهجوم العمالقة الأوفا 2 الثانية Shingeki no Kyojin: Lost Girls Ova",
+            "https://shahiid-anime.net/episodes/lost-girls-ova-2/",
+        ))
+        assertNull(ShahiidAnimeParser.parseEpisodeNumber(
+            "اوفات Shingeki no Kyojin OVA مترجم",
+            "https://shahiid-anime.net/seasons/shingeki-no-kyojin-ova/",
+        ))
+    }
+
+    @Test
     fun `season episode pagination follows epp links through page 1000 without loops`() {
         val pageUrl = "${base}seasons/naruto-shippuuden/?epp=2"
         val html = """
@@ -240,5 +269,25 @@ class ShahiidAnimeParserTest {
         assertEquals("https://shahiid-anime.net/wp-content/uploads/150638l.jpg", details.poster)
         assertEquals(2025, details.year)
         assertNotNull(details.plot)
+        assertFalse(details.isOva)
+    }
+
+    @Test
+    fun `season metadata recognizes the site's OVA content-type link`() {
+        val html = """
+            <html><head>
+              <meta property="og:title" content="اوفات Shingeki no Kyojin: Lost Girls مترجم">
+              <meta property="og:image" content="/wp-content/uploads/lost-girls.jpg">
+            </head><body>
+              <h1>اوفات Shingeki no Kyojin: Lost Girls مترجم</h1>
+              <a href="/content-type/ova/">OVA</a>
+            </body></html>
+        """.trimIndent()
+        val details = ShahiidAnimeParser.parseDetails(
+            html,
+            "https://shahiid-anime.net/seasons/shingeki-no-kyojin-lost-girls/",
+        )
+        assertEquals("Shingeki no Kyojin: Lost Girls", details.title)
+        assertTrue(details.isOva)
     }
 }
