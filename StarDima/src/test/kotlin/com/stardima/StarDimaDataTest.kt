@@ -18,10 +18,10 @@ class StarDimaDataTest {
               "watch_url":"https://v2.hyperwatching.com/watch/demo123",
               "download_url":"https://v2.hyperwatching.com/download/demo123",
               "servers":[
-                {"label":"Uqload","type":"mp4","url":"https://strema.top/embed2/?id=https%3A%2F%2Fuqload.vc%2Fembed-demo.html"},
-                {"label":"Lulustream","type":"mp4","url":"https://lulustream.com/e/lulu-demo"},
+                {"label":"Uqload","type":"mp4","url":"https://iimag.top/embed2/?id=https%3A%2F%2Fuqload.vc%2Fembed-demo.html"},
+                {"label":"Lulustream","type":"mp4","url":"https://iimag.top/embed2/?id=https%3A%2F%2Flulustream.com%2Fe%2Flulu-demo"},
                 {"label":"Savefiles","type":"mp4","url":"https://savefiles.com/e/save-demo"},
-                {"label":"Mixdrop","type":"mp4","url":"https://mixdrop.top/e/mix-demo"},
+                {"label":"Mixdrop","type":"mp4","url":"https://iimag.top/embed2/?id=https%3A%2F%2Fmixdrop.top%2Fe%2Fmix-demo"},
                 {"label":"Streamhg","type":"mp4","url":"https://hgcloud.to/e/hg-demo"},
                 {"label":"Backup","type":"backup","url":"https://stardima.worldnow.top/movie/sample.mkv?token=x"}
               ]
@@ -60,6 +60,24 @@ class StarDimaDataTest {
         val sources = StarDimaData.collectSources(payload)
         assertEquals(1, sources.size)
         assertEquals("Mirror A", sources.single().label)
+    }
+
+    @Test
+    fun unwrapsIimagAndLegacyStremaProviderWrappers() {
+        val uqload = "https://uqload.vc/embed-demo.html"
+
+        assertEquals(
+            uqload,
+            StarDimaData.unwrapSourceWrapper(
+                "https://iimag.top/embed2/?id=https%3A%2F%2Fuqload.vc%2Fembed-demo.html",
+            ),
+        )
+        assertEquals(
+            uqload,
+            StarDimaData.unwrapSourceWrapper(
+                "https://strema.top/embed2/?id=https%3A%2F%2Fuqload.vc%2Fembed-demo.html",
+            ),
+        )
     }
 
     @Test

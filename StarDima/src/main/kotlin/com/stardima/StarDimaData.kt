@@ -31,6 +31,7 @@ internal object StarDimaData {
         "data", "video", "episode", "source", "payload", "result", "props",
         "servers", "sources", "links", "streams", "qualities", "attachments",
     )
+    private val sourceWrapperHosts = setOf("strema.top", "iimag.top")
     private val urlFields = listOf(
         "watch_url",
         "url_watch",
@@ -70,7 +71,7 @@ internal object StarDimaData {
             qualityText: String?,
             headers: Map<String, String>,
         ) {
-            val url = unwrapStrema(normalizeUrl(rawUrl.orEmpty())) ?: return
+            val url = unwrapSourceWrapper(normalizeUrl(rawUrl.orEmpty())) ?: return
             if (!isHttpUrl(url)) return
             val key = dedupeKey(url)
             if (key !in result) {
@@ -185,8 +186,8 @@ internal object StarDimaData {
         }
     }
 
-    /** Unwraps StarDima's `strema.top/embed2/?id=<real embed>` indirection. */
-    fun unwrapStrema(rawUrl: String): String? {
+    /** Unwraps StarDima's `iimag.top` and legacy `strema.top` embed2 source links. */
+    fun unwrapSourceWrapper(rawUrl: String): String? {
         var current = normalizeUrl(rawUrl)
         repeat(3) {
             val uri = try {
@@ -195,9 +196,10 @@ internal object StarDimaData {
                 return current.takeIf { isHttpUrl(it) }
             }
             val host = uri.host?.lowercase(Locale.ROOT).orEmpty()
-            if (!(host == "strema.top" || host.endsWith(".strema.top")) ||
-                !uri.path.orEmpty().startsWith("/embed", ignoreCase = true)
-            ) {
+            val isSourceWrapper = sourceWrapperHosts.any { wrapperHost ->
+                host == wrapperHost || host.endsWith(".$wrapperHost")
+            }
+            if (!isSourceWrapper || !uri.path.orEmpty().startsWith("/embed", ignoreCase = true)) {
                 return current.takeIf { isHttpUrl(it) }
             }
             val next = listOf("id", "url", "src")
