@@ -32,13 +32,19 @@ jobs:
           java-version: '17'
           cache: 'gradle'
 
-      - name: Configure Android SDK and build plugins
+      - name: Configure Android SDK
         run: |
           chmod +x gradlew
           echo "sdk.dir=$ANDROID_HOME" > local.properties
-          ./gradlew :CimaCloud:clean :CimaCloud:testDebugUnitTest :CimaCloud:make --no-daemon
-          ./gradlew :AnimeDay:clean :AnimeDay:testDebugUnitTest :AnimeDay:make --no-daemon
-          ./gradlew :StarDima:clean :StarDima:testDebugUnitTest :StarDima:make --no-daemon
+
+      - name: Test and build CimaCloud
+        run: ./gradlew :CimaCloud:clean :CimaCloud:testDebugUnitTest :CimaCloud:make --no-daemon
+
+      - name: Test and build AnimeDay
+        run: ./gradlew :AnimeDay:clean :AnimeDay:testDebugUnitTest :AnimeDay:make --no-daemon
+
+      - name: Test and build StarDima
+        run: ./gradlew :StarDima:clean :StarDima:testDebugUnitTest :StarDima:make --no-daemon
 
       - name: Copy artifacts and sync plugins.json fileSize
         run: |
