@@ -101,7 +101,6 @@ class AnimeWitcher : MainAPI() {
                 this.plot = item.plot
                 this.year = item.year
                 this.tags = item.tags
-                this.showStatus = item.showStatus
             }
         }
 
