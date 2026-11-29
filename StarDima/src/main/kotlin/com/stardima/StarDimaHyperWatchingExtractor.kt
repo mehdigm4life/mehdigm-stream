@@ -184,7 +184,7 @@ class StarDimaHyperWatchingExtractor : ExtractorApi() {
         callback: (ExtractorLink) -> Unit,
         seen: MutableSet<String> = HashSet(),
     ) {
-        val url = StarDimaData.unwrapStrema(rawUrl) ?: rawUrl.trim()
+        val url = StarDimaData.unwrapSourceWrapper(rawUrl) ?: rawUrl.trim()
         if (!url.startsWith("http", true) || !seen.add(StarDimaData.dedupeKey(url))) return
         val parsed = runCatching { URI(url) }.getOrNull()
         val host = parsed?.host?.lowercase().orEmpty()

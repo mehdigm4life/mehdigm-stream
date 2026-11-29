@@ -1,6 +1,6 @@
 import org.gradle.api.tasks.bundling.Zip
 
-version = 17
+version = 18
 
 android {
     namespace = "com.stardima"
