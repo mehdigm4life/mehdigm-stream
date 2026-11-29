@@ -245,7 +245,10 @@ class CimaNowLiveE2ETest {
         assertTrue(probeDuringCd.contains("visualViewport"))
         assertTrue(probeDuringCd.contains("ERR:BROWSER") && probeDuringCd.contains("ERR:WAF"))
         assertTrue(probeDuringCd.contains("behavior: 'instant'"))
-        assertTrue(probeDuringCd.contains("if (false && !cd"))
+        assertTrue(probeDuringCd.contains("if (false && countdownDone"))
+        val probeAfterCountdown = CimaNowGatewaySolver.buildReadOnlyGatewayProbeJs(countdownElapsed = true, allowTurnstileTap = false)
+        assertTrue(probeAfterCountdown.contains("if (true && countdownDone"))
+        assertFalse(probeAfterCountdown.contains("hAttr !== 'javascript:void(0);'"))
     }
 
     @Test

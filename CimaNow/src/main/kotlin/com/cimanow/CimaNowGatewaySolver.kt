@@ -962,6 +962,11 @@ object CimaNowGatewaySolver {
                     var cd = document.getElementById('countdown');
                     var hAttr = btn ? String(btn.getAttribute('href') || '') : '';
                     var hProp = btn ? String(btn.href || '') : '';
+                    var countdownText = cd ? String(cd.innerText || cd.textContent || '').trim() : '';
+                    var countdownNumbers = countdownText.match(/[0-9]+/g) || [];
+                    var countdownDone = !cd || cd.offsetWidth <= 0 || cd.offsetHeight <= 0 ||
+                        (countdownNumbers.length === 0 && $forceFlag) ||
+                        (countdownNumbers.length > 0 && countdownNumbers.every(function(n) { return Number(n) === 0; }));
                     if (btn) {
                         if (hAttr.indexOf('http') === 0 && hAttr.indexOf('/watching/') !== -1 && hAttr.indexOf('token=') !== -1) {
                             return 'URL:' + hAttr;
@@ -971,12 +976,14 @@ object CimaNowGatewaySolver {
                         }
                         var isReadyHref = (hAttr === '#watch-ready') ||
                             (hProp.slice(-12) === '#watch-ready') ||
-                            ($forceFlag && hAttr && hAttr !== '#' && hAttr !== 'javascript:void(0);' && hAttr.indexOf('blog-post_75') === -1);
+                            ($forceFlag && countdownDone && hAttr.indexOf('blog-post_75') === -1);
                         if (isReadyHref) {
                             var cs = getComputedStyle(btn);
-                            if ($forceFlag && !cd && (btn.hidden || cs.display === 'none')) {
+                            if ($forceFlag && countdownDone && (btn.hidden || cs.display === 'none' || cs.visibility === 'hidden')) {
                                 btn.removeAttribute('hidden');
                                 btn.style.setProperty('display', 'inline-block', 'important');
+                                btn.style.setProperty('visibility', 'visible', 'important');
+                                btn.style.setProperty('opacity', '1', 'important');
                             }
                             // Dismiss full-screen popunder overlays (`#xqeqjp`, `#xqeqjp1`, z-index 99999999)
                             // BEFORE tapping `#downloadbtn`, including when Turnstile auto-passes invisibly!
@@ -1078,7 +1085,7 @@ object CimaNowGatewaySolver {
                             }
                         }
                     }
-                    return btn ? 'WAIT:HASBTN' : 'WAIT';
+                    return btn ? ('WAIT:HASBTN:CD=' + String(countdownText).slice(0, 24) + ':DONE=' + countdownDone) : 'WAIT';
                 } catch(e) {}
                 return 'WAIT';
             })();
@@ -1698,12 +1705,20 @@ object CimaNowGatewaySolver {
                                     var ih = Math.round(window.innerHeight || 915);
                                     var btn = document.getElementById('downloadbtn');
                                     var h = btn ? String(btn.getAttribute('href') || '') : '';
+                                    var cd = document.getElementById('countdown');
+                                    var countdownText = cd ? String(cd.innerText || cd.textContent || '').trim() : '';
+                                    var countdownNumbers = countdownText.match(/[0-9]+/g) || [];
+                                    var countdownDone = !cd || cd.offsetWidth <= 0 || cd.offsetHeight <= 0 ||
+                                        (countdownNumbers.length === 0 && ${'$'}{allowBtnForce}) ||
+                                        (countdownNumbers.length > 0 && countdownNumbers.every(function(n) { return Number(n) === 0; }));
                                     if (btn) {
                                         if (h.indexOf('http') === 0 && h.indexOf('/watching/') !== -1 && h.indexOf('token=') !== -1) return 'URL:' + h;
-                                        if (h === '#watch-ready' || (${'$'}{allowBtnForce} && h && h !== '#' && h !== 'javascript:void(0);' && h.indexOf('blog-post_75') === -1)) {
-                                            if (${'$'}{allowBtnForce} && (btn.hidden || getComputedStyle(btn).display === 'none')) {
+                                        if (h === '#watch-ready' || (${'$'}{allowBtnForce} && countdownDone && h.indexOf('blog-post_75') === -1)) {
+                                            if (${'$'}{allowBtnForce} && countdownDone && (btn.hidden || getComputedStyle(btn).display === 'none' || getComputedStyle(btn).visibility === 'hidden')) {
                                                 btn.removeAttribute('hidden');
                                                 btn.style.setProperty('display', 'inline-block', 'important');
+                                                btn.style.setProperty('visibility', 'visible', 'important');
+                                                btn.style.setProperty('opacity', '1', 'important');
                                             }
                                             try { btn.scrollIntoView({behavior:'instant', block:'center', inline:'center'}); } catch(e) {}
                                             var br = btn.getBoundingClientRect();
@@ -1743,7 +1758,7 @@ object CimaNowGatewaySolver {
                                             }
                                         }
                                     }
-                                    return 'WAIT:btn=' + (!!btn) + ',h=' + h;
+                                    return 'WAIT:btn=' + (!!btn) + ',h=' + h + ',cd=' + String(countdownText).slice(0, 24) + ',done=' + countdownDone;
                                 } catch(e) { return 'ERR:' + e.message; }
                             })()`,
                             returnByValue: true
