@@ -43,8 +43,11 @@ jobs:
       - name: Test and build AnimeDay
         run: ./gradlew :AnimeDay:clean :AnimeDay:testDebugUnitTest :AnimeDay:make --no-daemon
 
-      - name: Test and build StarDima
-        run: ./gradlew :StarDima:clean :StarDima:testDebugUnitTest :StarDima:make --no-daemon
+      - name: Test StarDima
+        run: ./gradlew :StarDima:clean :StarDima:testDebugUnitTest --no-daemon
+
+      - name: Build StarDima
+        run: ./gradlew :StarDima:make --no-daemon
 
       - name: Copy artifacts and sync plugins.json fileSize
         run: |
