@@ -875,6 +875,10 @@ object CimaNowGatewaySolver {
                         firstBtnSeenMs = SystemClock.uptimeMillis()
                         logInfo("Attempt #$attempt Stage B #downloadbtn detected at ${elapsedMs}ms (wv=${webViewRef?.width}x${webViewRef?.height})")
                     }
+                    if (firstBtnSeenMs > 0L && nowMs - firstBtnSeenMs >= 12_000L && probeResult.startsWith("WAIT:HASBTN")) {
+                        revealGatewayForManualInteraction("watch button remained unavailable after countdown")
+                        continue
+                    }
 
                     when {
                         probeResult.startsWith("URL:") -> {
@@ -979,13 +983,23 @@ object CimaNowGatewaySolver {
                     if (!captchaTokenReady && window.grecaptcha && typeof window.grecaptcha.getResponse === 'function') {
                         try { captchaTokenReady = String(window.grecaptcha.getResponse() || '').length > 20; } catch(e0) {}
                     }
-                    var captchaWidget = document.querySelector(
+                    var captchaNodes = document.querySelectorAll(
                         'iframe[src*="captcha"],iframe[src*="recaptcha"],iframe[src*="challenges.cloudflare.com"],' +
                         '.g-recaptcha,.h-captcha,.cf-turnstile'
                     );
-                    var captchaPrompt = bodyLower.indexOf('captcha') !== -1 ||
-                        bodyLower.indexOf('verify you are human') !== -1 ||
-                        bodyText.indexOf('حل الكابتشا') !== -1;
+                    var captchaWidget = false;
+                    for (var ci = 0; ci < captchaNodes.length; ci++) {
+                        var cn = captchaNodes[ci];
+                        var cns = getComputedStyle(cn);
+                        var cnr = cn.getBoundingClientRect();
+                        if (cns.display !== 'none' && cns.visibility !== 'hidden' && Number(cns.opacity || 1) > 0 && cnr.width >= 40 && cnr.height >= 25) {
+                            captchaWidget = true;
+                            break;
+                        }
+                    }
+                    var captchaPrompt = bodyLower.indexOf('solve the captcha') !== -1 ||
+                        (bodyLower.indexOf('please solve') !== -1 && bodyLower.indexOf('captcha') !== -1) ||
+                        bodyText.indexOf('الرجاء حل الكابتشا') !== -1 || bodyText.indexOf('حل الكابتشا') !== -1;
                     var explicitReady = hAttr === '#watch-ready' || hProp.slice(-12) === '#watch-ready';
                     if ((captchaPrompt || captchaWidget) && !captchaTokenReady && !explicitReady) return 'ERR:CAPTCHA';
 
@@ -1058,6 +1072,10 @@ object CimaNowGatewaySolver {
                             try { scrollCenter(btn); } catch(e2) {}
                             var br = btn.getBoundingClientRect();
                             if (br.width > 4 && br.height > 4) {
+                                var hit = document.elementFromPoint(Math.round(br.left + br.width / 2), Math.round(br.top + br.height / 2));
+                                if (hit && hit !== btn && !btn.contains(hit)) {
+                                    return 'OVL:' + Math.round(vw / 2) + ',' + Math.round(vh / 2) + ',' + vw + ',' + vh + ':HASBTN';
+                                }
                                 var bvx = Math.round(br.left + br.width / 2 - vox);
                                 var bvy = Math.round(br.top + br.height / 2 - voy);
                                 if (bvx >= 2 && bvx <= vw - 2 && bvy >= 2 && bvy <= vh - 2) {
@@ -1693,9 +1711,12 @@ object CimaNowGatewaySolver {
                                     var r = b ? b.getBoundingClientRect() : null;
                                     var cr = c ? c.getBoundingClientRect() : null;
                                     var tokenFields = Array.from(document.querySelectorAll('textarea[name="g-recaptcha-response"],input[name="g-recaptcha-response"],textarea[name="h-captcha-response"],input[name="h-captcha-response"],textarea[name="cf-turnstile-response"],input[name="cf-turnstile-response"]')).map(function(x){ return x.name + ':' + String(x.value || '').length; });
-                                    var frames = Array.from(document.querySelectorAll('iframe')).slice(0,6).map(function(f){ var fr=f.getBoundingClientRect(); return {route:route(f.src),title:String(f.title || '').slice(0,40),rect:[Math.round(fr.x),Math.round(fr.y),Math.round(fr.width),Math.round(fr.height)]}; });
+                                    var captchaSelector = 'iframe[src*="captcha"],iframe[src*="recaptcha"],iframe[src*="challenges.cloudflare.com"],.g-recaptcha,.h-captcha,.cf-turnstile';
+                                    var captchaElements = Array.from(document.querySelectorAll(captchaSelector)).slice(0,12).map(function(e){ var er=e.getBoundingClientRect(), ec=getComputedStyle(e); return {tag:e.tagName,id:String(e.id || '').slice(0,32),className:String(e.className || '').slice(0,64),route:route(e.src || ''),display:ec.display,visibility:ec.visibility,opacity:ec.opacity,rect:[Math.round(er.x),Math.round(er.y),Math.round(er.width),Math.round(er.height)]}; });
+                                    var frames = Array.from(document.querySelectorAll('iframe')).slice(0,12).map(function(f){ var fr=f.getBoundingClientRect(); return {route:route(f.src),title:String(f.title || '').slice(0,40),rect:[Math.round(fr.x),Math.round(fr.y),Math.round(fr.width),Math.round(fr.height)]}; });
                                     var body = String(document.body && document.body.innerText || '').replace(/\\s+/g,' ').slice(0,160);
-                                    return JSON.stringify({loc:route(location.href),title:String(document.title || '').slice(0,64),body:body,captchaPrompt:body.indexOf('الكابتشا') !== -1 || body.toLowerCase().indexOf('captcha') !== -1,tokenFields:tokenFields,frames:frames,button:b ? {text:String(b.innerText || b.textContent || '').trim().slice(0,24),href:href.indexOf('javascript:') === 0 ? 'javascript' : route(href),display:cs.display,visibility:cs.visibility,pointerEvents:cs.pointerEvents,rect:r ? [Math.round(r.x),Math.round(r.y),Math.round(r.width),Math.round(r.height)] : null,clickHandler:!!b.onclick || !!b.getAttribute('onclick')} : null,countdown:c ? {text:String(c.innerText || c.textContent || '').trim().slice(0,24),display:getComputedStyle(c).display,rect:cr ? [Math.round(cr.x),Math.round(cr.y),Math.round(cr.width),Math.round(cr.height)] : null} : null});
+                                    var captchaPrompt = body.toLowerCase().indexOf('solve the captcha') !== -1 || (body.toLowerCase().indexOf('please solve') !== -1 && body.toLowerCase().indexOf('captcha') !== -1) || body.indexOf('حل الكابتشا') !== -1;
+                                    return JSON.stringify({loc:route(location.href),title:String(document.title || '').slice(0,64),body:body,captchaPrompt:captchaPrompt,tokenFields:tokenFields,captchaElements:captchaElements,frames:frames,button:b ? {text:String(b.innerText || b.textContent || '').trim().slice(0,24),href:href.indexOf('javascript:') === 0 ? 'javascript' : route(href),display:cs.display,visibility:cs.visibility,pointerEvents:cs.pointerEvents,rect:r ? [Math.round(r.x),Math.round(r.y),Math.round(r.width),Math.round(r.height)] : null,clickHandler:!!b.onclick || !!b.getAttribute('onclick')} : null,countdown:c ? {text:String(c.innerText || c.textContent || '').trim().slice(0,24),display:getComputedStyle(c).display,rect:cr ? [Math.round(cr.x),Math.round(cr.y),Math.round(cr.width),Math.round(cr.height)] : null} : null});
                                 } catch(e) { return 'stateError:' + e.message; }
                             })()`,
                             returnByValue: true
@@ -1769,9 +1790,14 @@ object CimaNowGatewaySolver {
                                     var captchaTokenReady = false;
                                     for (var ri = 0; ri < responseNodes.length; ri++) if (String(responseNodes[ri].value || '').length > 20) { captchaTokenReady = true; break; }
                                     if (!captchaTokenReady && window.grecaptcha && typeof window.grecaptcha.getResponse === 'function') { try { captchaTokenReady = String(window.grecaptcha.getResponse() || '').length > 20; } catch(e1) {} }
-                                    var captchaWidget = document.querySelector('iframe[src*="captcha"],iframe[src*="recaptcha"],iframe[src*="challenges.cloudflare.com"],.g-recaptcha,.h-captcha,.cf-turnstile');
+                                    var captchaNodes = document.querySelectorAll('iframe[src*="captcha"],iframe[src*="recaptcha"],iframe[src*="challenges.cloudflare.com"],.g-recaptcha,.h-captcha,.cf-turnstile');
+                                    var captchaWidget = false;
+                                    for (var ci = 0; ci < captchaNodes.length; ci++) {
+                                        var cn = captchaNodes[ci], cns = getComputedStyle(cn), cnr = cn.getBoundingClientRect();
+                                        if (cns.display !== 'none' && cns.visibility !== 'hidden' && Number(cns.opacity || 1) > 0 && cnr.width >= 40 && cnr.height >= 25) { captchaWidget = true; break; }
+                                    }
                                     var lowerBody = bodyText.toLowerCase();
-                                    var captchaPrompt = lowerBody.indexOf('captcha') !== -1 || bodyText.indexOf('حل الكابتشا') !== -1;
+                                    var captchaPrompt = lowerBody.indexOf('solve the captcha') !== -1 || (lowerBody.indexOf('please solve') !== -1 && lowerBody.indexOf('captcha') !== -1) || bodyText.indexOf('الرجاء حل الكابتشا') !== -1 || bodyText.indexOf('حل الكابتشا') !== -1;
                                     if ((captchaPrompt || captchaWidget) && !captchaTokenReady && h !== '#watch-ready') return 'ERR:CAPTCHA';
                                     var iw = Math.round(window.innerWidth || 412);
                                     var ih = Math.round(window.innerHeight || 915);
@@ -1792,7 +1818,11 @@ object CimaNowGatewaySolver {
                                         if (overlay) return 'OVL:' + Math.round(iw / 2) + ',' + Math.round(ih / 2);
                                         try { btn.scrollIntoView({behavior:'instant', block:'center', inline:'center'}); } catch(e2) {}
                                         var br = btn.getBoundingClientRect();
-                                        if (br.width > 4 && br.height > 4) return 'BTN:' + Math.round(br.left + br.width/2) + ',' + Math.round(br.top + br.height/2);
+                                        if (br.width > 4 && br.height > 4) {
+                                            var hit = document.elementFromPoint(Math.round(br.left + br.width/2), Math.round(br.top + br.height/2));
+                                            if (hit && hit !== btn && !btn.contains(hit)) return 'OVL:' + Math.round(iw / 2) + ',' + Math.round(ih / 2);
+                                            return 'BTN:' + Math.round(br.left + br.width/2) + ',' + Math.round(br.top + br.height/2);
+                                        }
                                     }
                                     return 'WAIT:btn=' + (!!btn) + ',h=' + h + ',cd=' + String(countdownText).slice(0,24) + ',done=' + countdownDone + ',loc=' + locRoute;
                                 } catch(e) { return 'ERR:' + e.message; }
@@ -1805,6 +1835,10 @@ object CimaNowGatewaySolver {
                         }
                         if (ms % 6000 === 0) {
                             diag.push(ms + ':' + pv + ':state=' + await readPageState());
+                        }
+                        if (firstBtnMs > 0 && ms - firstBtnMs >= 12000 && pv.startsWith('WAIT:')) {
+                            diag.push(ms + ':manual-required:button-not-ready:' + pv + ':state=' + await readPageState());
+                            return cleanup({ url: '', diag });
                         }
                         if (pv.startsWith('URL:')) {
                             return cleanup({ url: pv.slice(4), diag });

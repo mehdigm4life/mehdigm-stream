@@ -346,7 +346,11 @@ class CimaNowLiveE2ETest {
         assumeTrue("Skipping live E2E test unless CIMANOW_LIVE_E2E=1", System.getenv("CIMANOW_LIVE_E2E") == "1")
 
         val api = CimaNow()
-        CimaNowExtractors.debugLogger = { println("    [E2E][Trace] ${redactUrls(it)}") }
+        val gatewayTrace = CopyOnWriteArrayList<String>()
+        CimaNowExtractors.debugLogger = {
+            gatewayTrace.add(it)
+            println("    [E2E][Trace] ${redactUrls(it)}")
+        }
         CimaNowCrypto.vaultDebugLogger = { println("    [E2E][VaultDbg] ${redactUrls(it)}") }
 
         // ── 1. Verify Catalogs & Pagination ──────────────────────────────────
@@ -383,6 +387,7 @@ class CimaNowLiveE2ETest {
         assertNotNull("Expected MovieLoadResponse for The Beekeeper (2024)", bkLoad)
         val bkLinks = CopyOnWriteArrayList<ExtractorLink>()
         val okBk = api.loadLinks(bkLoad!!.dataUrl, false, {}, { bkLinks.add(it) })
+        if (!okBk) assumeNoManualGatewayAccess(gatewayTrace, "The Beekeeper")
         val bkProviders = bkLinks.map { it.source }.distinct()
         println("[E2E][Beekeeper 2024] ok=$okBk links=${bkLinks.size} providers=$bkProviders")
         for (lnk in bkLinks) {
@@ -408,6 +413,7 @@ class CimaNowLiveE2ETest {
         val movieLinks = CopyOnWriteArrayList<ExtractorLink>()
         val movieSubs = CopyOnWriteArrayList<SubtitleFile>()
         val okMovie = api.loadLinks(movieLoad.dataUrl, false, { movieSubs.add(it) }, { movieLinks.add(it) })
+        if (!okMovie) assumeNoManualGatewayAccess(gatewayTrace, "live movie")
         val movieProviders = movieLinks.map { it.source }.distinct()
         println("[E2E][LoadLinks Movie] ok=$okMovie links=${movieLinks.size} subs=${movieSubs.size} providers=$movieProviders")
         for (lnk in movieLinks) {
@@ -444,6 +450,7 @@ class CimaNowLiveE2ETest {
         val sampleEp = lupinLoad.episodes.last()
         val epLinks = CopyOnWriteArrayList<ExtractorLink>()
         val okEp = api.loadLinks(sampleEp.data, false, {}, { epLinks.add(it) })
+        if (!okEp) assumeNoManualGatewayAccess(gatewayTrace, "Lupin episode")
         val epProviders = epLinks.map { it.source }.distinct()
         println("[E2E][LoadLinks Episode] ep='${sampleEp.name}' S${sampleEp.season}E${sampleEp.episode} ok=$okEp links=${epLinks.size} providers=$epProviders")
         for (lnk in epLinks) {
@@ -475,7 +482,11 @@ class CimaNowLiveE2ETest {
         episode: Int? = null,
     ) {
         val api = CimaNow()
-        CimaNowExtractors.debugLogger = { println("    [E2E][$label][Trace] ${redactUrls(it)}") }
+        val gatewayTrace = CopyOnWriteArrayList<String>()
+        CimaNowExtractors.debugLogger = {
+            gatewayTrace.add(it)
+            println("    [E2E][$label][Trace] ${redactUrls(it)}")
+        }
         CimaNowCrypto.vaultDebugLogger = { println("    [E2E][$label][VaultDbg] ${redactUrls(it)}") }
 
         val loaded = api.load(itemUrl)
@@ -490,12 +501,22 @@ class CimaNowLiveE2ETest {
 
         val links = CopyOnWriteArrayList<ExtractorLink>()
         val ok = api.loadLinks(linkData, false, {}, { links.add(it) })
+        if (!ok) assumeNoManualGatewayAccess(gatewayTrace, label)
         val providers = links.map { it.source }.distinct()
         val playable = links.take(8).any { probePlayableStream(it) }
         println("[E2E][$label] ok=$ok links=${links.size} providers=$providers playable=$playable")
         assertTrue("Expected loadLinks=true for $label", ok)
         assertTrue("Expected extracted watch/download links for $label", links.isNotEmpty())
         assertTrue("Expected at least one live playable media response (200/206) for $label", playable)
+    }
+
+    private fun assumeNoManualGatewayAccess(trace: List<String>, label: String) {
+        val reason = trace.firstOrNull {
+            it.contains("manual-required", ignoreCase = true) ||
+                it.contains("requires manual interaction", ignoreCase = true)
+        } ?: return
+        println("[E2E][$label] SKIPPED: the gateway requires human verification; watch/download playback was not tested. ${redactUrls(reason)}")
+        assumeTrue("Skipping live media assertions because the gateway requires a human CAPTCHA/interaction", false)
     }
 
     private fun redactUrls(message: String): String =
