@@ -1,7 +1,7 @@
 import org.gradle.api.artifacts.ExternalModuleDependency
 import org.gradle.api.artifacts.FileCollectionDependency
 
-version = 1
+version = 2
 
 cloudstream {
     description = "شاهد أنمي — تصفح وبحث ومشاهدة وتحميل الأنمي المترجم والمدبلج والأفلام من Shahiid Anime."

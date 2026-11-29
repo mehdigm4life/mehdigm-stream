@@ -36,6 +36,7 @@ import kotlinx.coroutines.sync.withPermit
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import java.net.URLEncoder
+import java.util.ArrayDeque
 
 class ShahiidAnime : MainAPI() {
     override var mainUrl = "https://shahiid-anime.net"
@@ -175,7 +176,7 @@ class ShahiidAnime : MainAPI() {
             ShahiidAnimeParser.ContentKind.SEASON_SUBBED,
             ShahiidAnimeParser.ContentKind.SEASON_DUBBED -> {
                 val seasonNumber = ShahiidAnimeParser.parseSeasonNumber("${details.title} ${parsed.finalUrl}") ?: 1
-                val episodes = ShahiidAnimeParser.parseEpisodes(parsed.document.html(), parsed.finalUrl, seasonNumber)
+                val episodes = collectSeasonEpisodes(parsed, seasonNumber, Semaphore(PAGE_FETCH_CONCURRENCY))
                 buildAnime(details, parsed.finalUrl, episodes)
             }
             ShahiidAnimeParser.ContentKind.SERIES_SUBBED,
@@ -203,33 +204,127 @@ class ShahiidAnime : MainAPI() {
         parsed: ParsedPage,
         details: ShahiidAnimeParser.Details,
     ): LoadResponse {
-        val seasonPages = ShahiidAnimeParser.parseSeasonLinks(parsed.document.html(), parsed.finalUrl)
+        val seasonPages = collectSeasonLinks(parsed)
         val allEpisodes = LinkedHashMap<String, ShahiidAnimeParser.EpisodeItem>()
+        val requestSemaphore = Semaphore(PAGE_FETCH_CONCURRENCY)
 
         if (seasonPages.isNotEmpty()) {
-            val selectedSeasons = seasonPages.take(MAX_SEASON_PAGES)
-            val semaphore = Semaphore(4)
-            val seasonDocs = coroutineScope {
-                selectedSeasons.map { season ->
+            val seasonSemaphore = Semaphore(PAGE_FETCH_CONCURRENCY)
+            val seasonEpisodes = coroutineScope {
+                seasonPages.mapIndexed { index, season ->
                     async {
-                        semaphore.withPermit { season to fetchPage(season.url, parsed.finalUrl) }
+                        seasonSemaphore.withPermit {
+                            val seasonPage = requestSemaphore.withPermit {
+                                fetchPage(season.url, parsed.finalUrl)
+                            }
+                            if (seasonPage == null) emptyList()
+                            else collectSeasonEpisodes(
+                                seasonPage,
+                                season.number ?: (index + 1),
+                                requestSemaphore,
+                            )
+                        }
                     }
                 }.awaitAll()
             }
-            seasonDocs.forEachIndexed { index, (season, seasonPage) ->
-                seasonPage ?: return@forEachIndexed
-                val seasonNumber = season.number ?: (index + 1)
-                ShahiidAnimeParser.parseEpisodes(seasonPage.document.html(), seasonPage.finalUrl, seasonNumber)
-                    .forEach { item -> allEpisodes.putIfAbsent(item.url.trimEnd('/').lowercase(), item) }
+            seasonEpisodes.flatten().forEach { item ->
+                allEpisodes.putIfAbsent(ShahiidAnimeParser.episodeIdentity(item.url), item)
             }
         }
 
         if (allEpisodes.isEmpty()) {
-            ShahiidAnimeParser.parseEpisodes(parsed.document.html(), parsed.finalUrl)
-                .forEach { item -> allEpisodes.putIfAbsent(item.url.trimEnd('/').lowercase(), item) }
+            collectSeasonEpisodes(parsed, null, requestSemaphore).forEach { item ->
+                allEpisodes.putIfAbsent(ShahiidAnimeParser.episodeIdentity(item.url), item)
+            }
         }
 
         return buildAnime(details, parsed.finalUrl, allEpisodes.values.toList())
+    }
+
+    /** Walk every linked season-card archive page, not only the first `?serie=` response. */
+    private suspend fun collectSeasonLinks(initialPage: ParsedPage): List<ShahiidAnimeParser.SeasonItem> {
+        val pending = ArrayDeque<Pair<String, ParsedPage?>>()
+        val visited = LinkedHashSet<String>()
+        val seasons = LinkedHashMap<String, ShahiidAnimeParser.SeasonItem>()
+        pending.addLast(initialPage.finalUrl to initialPage)
+        visited.add(ShahiidAnimeParser.seasonArchivePageKey(initialPage.finalUrl))
+        val requestSemaphore = Semaphore(PAGE_FETCH_CONCURRENCY)
+
+        while (pending.isNotEmpty()) {
+            val batch = buildList {
+                repeat(minOf(PAGE_FETCH_CONCURRENCY, pending.size)) {
+                    add(pending.removeFirst())
+                }
+            }
+            val loadedPages = loadPageBatch(batch, initialPage.finalUrl, requestSemaphore)
+            for ((_, page) in loadedPages) {
+                if (page == null) continue
+                val html = page.document.html()
+
+                ShahiidAnimeParser.parseSeasonLinks(html, page.finalUrl).forEach { season ->
+                    seasons.putIfAbsent(ShahiidAnimeParser.seasonIdentity(season.url), season)
+                }
+
+                for (nextUrl in ShahiidAnimeParser.parseSeasonArchivePageLinks(html, page.finalUrl)) {
+                    val key = ShahiidAnimeParser.seasonArchivePageKey(nextUrl)
+                    if (key in visited || visited.size >= MAX_SEASON_ARCHIVE_PAGES) continue
+                    visited.add(key)
+                    pending.addLast(nextUrl to null)
+                }
+            }
+        }
+        return seasons.values.toList()
+    }
+
+    /** Walks `?epp=` pages from the starting page while keeping each episode URL only once. */
+    private suspend fun collectSeasonEpisodes(
+        initialPage: ParsedPage,
+        seasonNumber: Int?,
+        requestSemaphore: Semaphore,
+    ): List<ShahiidAnimeParser.EpisodeItem> {
+        val pending = ArrayDeque<Pair<String, ParsedPage?>>()
+        val visited = LinkedHashSet<String>()
+        val episodes = LinkedHashMap<String, ShahiidAnimeParser.EpisodeItem>()
+        pending.addLast(initialPage.finalUrl to initialPage)
+        visited.add(ShahiidAnimeParser.episodePageKey(initialPage.finalUrl))
+
+        while (pending.isNotEmpty()) {
+            val batch = buildList {
+                repeat(minOf(PAGE_FETCH_CONCURRENCY, pending.size)) {
+                    add(pending.removeFirst())
+                }
+            }
+            val loadedPages = loadPageBatch(batch, initialPage.finalUrl, requestSemaphore)
+            for ((_, page) in loadedPages) {
+                if (page == null) continue
+                val html = page.document.html()
+
+                ShahiidAnimeParser.parseEpisodes(html, page.finalUrl, seasonNumber).forEach { episode ->
+                    episodes.putIfAbsent(ShahiidAnimeParser.episodeIdentity(episode.url), episode)
+                }
+
+                for (nextUrl in ShahiidAnimeParser.parseEpisodePageLinks(html, page.finalUrl)) {
+                    val key = ShahiidAnimeParser.episodePageKey(nextUrl)
+                    if (key in visited || visited.size >= MAX_EPISODE_PAGES) continue
+                    visited.add(key)
+                    pending.addLast(nextUrl to null)
+                }
+            }
+        }
+        return episodes.values.toList()
+    }
+
+    private suspend fun loadPageBatch(
+        batch: List<Pair<String, ParsedPage?>>,
+        referer: String,
+        requestSemaphore: Semaphore,
+    ): List<Pair<String, ParsedPage?>> = coroutineScope {
+        batch.map { (url, cachedPage) ->
+            async {
+                val page = cachedPage ?: requestSemaphore.withPermit { fetchPage(url, referer) }
+                url to page
+            }
+        }.awaitAll()
     }
 
     private suspend fun buildMovie(
@@ -261,7 +356,7 @@ class ShahiidAnime : MainAPI() {
         plot = details.plot
         year = details.year
         tags = details.tags
-        val episodes = rawEpisodes.distinctBy { it.url.trimEnd('/').lowercase() }
+        val episodes = rawEpisodes.distinctBy { ShahiidAnimeParser.episodeIdentity(it.url) }
             .sortedWith(compareBy<ShahiidAnimeParser.EpisodeItem> { it.season ?: 0 }.thenBy { it.number })
             .map { item ->
                 newEpisode(item.url) {
@@ -271,9 +366,11 @@ class ShahiidAnime : MainAPI() {
                     posterUrl = details.poster
                 }
             }
-        val dubbedUrls = rawEpisodes.filter { it.dubbed }.map { it.url.trimEnd('/').lowercase() }.toSet()
-        addEpisodes(DubStatus.Subbed, episodes.filterNot { it.data.trimEnd('/').lowercase() in dubbedUrls })
-        addEpisodes(DubStatus.Dubbed, episodes.filter { it.data.trimEnd('/').lowercase() in dubbedUrls })
+        val dubbedUrls = rawEpisodes.filter { it.dubbed }
+            .map { ShahiidAnimeParser.episodeIdentity(it.url) }
+            .toSet()
+        addEpisodes(DubStatus.Subbed, episodes.filterNot { ShahiidAnimeParser.episodeIdentity(it.data) in dubbedUrls })
+        addEpisodes(DubStatus.Dubbed, episodes.filter { ShahiidAnimeParser.episodeIdentity(it.data) in dubbedUrls })
     }
 
     private suspend fun fallbackLoad(
@@ -471,7 +568,9 @@ class ShahiidAnime : MainAPI() {
 
     companion object {
         private const val TAG = "ShahiidAnime"
-        private const val MAX_SEASON_PAGES = 40
+        private const val PAGE_FETCH_CONCURRENCY = 4
+        private const val MAX_SEASON_ARCHIVE_PAGES = 1000
+        private const val MAX_EPISODE_PAGES = 1000
         private const val MAX_DOWNLOAD_PAGES = 3
     }
 }

@@ -93,6 +93,73 @@ class ShahiidAnimeParserTest {
     }
 
     @Test
+    fun `season episode pagination follows epp links through page 1000 without loops`() {
+        val pageUrl = "${base}seasons/naruto-shippuuden/?epp=2"
+        val html = """
+            <nav class="pagination">
+              <a href="?epp=1">1</a>
+              <a href="?epp=3">3</a>
+              <a href="?epp=3&amp;utm_source=duplicate">3 again</a>
+              <a href="?epp=1000">1000</a>
+              <a href="?epp=1001">outside supported range</a>
+              <a href="?epp=0">invalid page</a>
+              <a href="/seasons/another-anime/?epp=4">different season</a>
+              <a href="/episodes/naruto-shippuuden-ep-8/">episode link</a>
+              <a href="https://example.com/seasons/naruto-shippuuden/?epp=5">external</a>
+            </nav>
+        """.trimIndent()
+
+        val links = ShahiidAnimeParser.parseEpisodePageLinks(html, pageUrl)
+        assertEquals(
+            listOf(
+                "${base}seasons/naruto-shippuuden/?epp=1",
+                "${base}seasons/naruto-shippuuden/?epp=3",
+                "${base}seasons/naruto-shippuuden/?epp=1000",
+            ),
+            links,
+        )
+        assertEquals(
+            ShahiidAnimeParser.episodePageKey("${base}seasons/naruto-shippuuden/"),
+            ShahiidAnimeParser.episodePageKey("${base}seasons/naruto-shippuuden/?epp=1"),
+        )
+        assertEquals(
+            ShahiidAnimeParser.episodeIdentity("${base}episodes/naruto-ep-8/"),
+            ShahiidAnimeParser.episodeIdentity("https://www.shahiid-anime.net/episodes/naruto-ep-8"),
+        )
+    }
+
+    @Test
+    fun `season archive pagination collects same anime pages and canonicalizes page one`() {
+        val archiveUrl = "${base}seasons/?serie=37481"
+        val html = """
+            <nav class="pagination">
+              <a href="?serie=37481&amp;paged=2">2</a>
+              <a href="/seasons/page/3/?serie=37481">3</a>
+              <a href="?serie=37481&amp;paged=3">3 again</a>
+              <a href="/seasons/page/4/">4, preserve the anime filter</a>
+              <a href="/seasons/page/1000/?serie=37481">1000</a>
+              <a href="/seasons/page/1001/?serie=37481">outside supported range</a>
+              <a href="?serie=99999&amp;paged=2">different anime archive</a>
+              <a href="/seasons/shingeki-no-kyojin-the-final-season-part-3/">season card</a>
+            </nav>
+        """.trimIndent()
+
+        assertEquals(
+            listOf(
+                "${base}seasons/?serie=37481&paged=2",
+                "${base}seasons/page/3/?serie=37481",
+                "${base}seasons/page/4/?serie=37481",
+                "${base}seasons/page/1000/?serie=37481",
+            ),
+            ShahiidAnimeParser.parseSeasonArchivePageLinks(html, archiveUrl),
+        )
+        assertEquals(
+            ShahiidAnimeParser.seasonArchivePageKey(archiveUrl),
+            ShahiidAnimeParser.seasonArchivePageKey("${archiveUrl}&paged=1"),
+        )
+    }
+
+    @Test
     fun `episode and season numbers parse Arabic and English forms`() {
         assertEquals(8f, ShahiidAnimeParser.parseEpisodeNumber("الحلقة ٨ مترجمة", ""))
         assertEquals(8f, ShahiidAnimeParser.parseEpisodeNumber("", "https://shahiid-anime.net/episodes/dragon-ball-ep-8/"))

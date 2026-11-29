@@ -1,11 +1,13 @@
 package com.shahiidanime
 
+import com.lagradost.cloudstream3.AnimeLoadResponse
 import com.lagradost.cloudstream3.MovieLoadResponse
 import com.lagradost.cloudstream3.SubtitleFile
 import kotlinx.coroutines.runBlocking
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okio.Buffer
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
@@ -36,6 +38,68 @@ class ShahiidAnimeLiveE2ETest {
         val movieLoad = api.load(movieUrl)
         assertTrue("Chainsaw Man Movie: Reze-hen should load as a movie", movieLoad is MovieLoadResponse)
         verifyWatchAndDownload(api, movieUrl, "Chainsaw Man Movie: Reze-hen")
+    }
+
+    @Test
+    fun narutoShippuudenPagesTwoAndThreeLoadAllFiveHundredUniqueEpisodes(): Unit = runBlocking {
+        assumeTrue("Set SHAHIID_LIVE_E2E=1 to contact the real site", System.getenv("SHAHIID_LIVE_E2E") == "1")
+
+        val seasonPath = "seasons/%D8%AC%D9%85%D9%8A%D8%B9-%D8%AD%D9%84%D9%82%D8%A7%D8%AA-%D9%86%D8%A7%D8%B1%D9%88%D8%AA%D9%88-%D8%B4%D9%8A%D8%A8%D9%88%D8%AF%D9%86-%D9%85%D8%AA%D8%B1%D8%AC%D9%85-%D9%85%D8%B4%D8%A7%D9%87%D8%AF%D8%A9/"
+        val urls = listOf("$seasonPath?epp=2", "$seasonPath?epp=3")
+            .map { "https://shahiid-anime.net/$it" }
+        val api = ShahiidAnime()
+        val episodeSets = urls.map { url ->
+            val anime = api.load(url) as? AnimeLoadResponse
+                ?: throw AssertionError("Expected AnimeLoadResponse for $url")
+            val episodes = anime.episodes.values.flatten()
+            assertTrue("$url should expose all 500 Naruto Shippuuden episodes; got ${episodes.size}", episodes.size >= 500)
+
+            val identities = episodes.map { ShahiidAnimeParser.episodeIdentity(it.data) }
+            assertEquals("$url should not repeat episode URLs", identities.size, identities.toSet().size)
+            assertTrue("$url should include episode 500", episodes.any { it.episode == 500 })
+            identities.toSet()
+        }
+        assertEquals("Starting from epp=2 or epp=3 should yield the same complete episode list", episodeSets[0], episodeSets[1])
+    }
+
+    @Test
+    fun attackOnTitanArchiveLoadsSeasonCardsAndTheFinalSeasonPage(): Unit = runBlocking {
+        assumeTrue("Set SHAHIID_LIVE_E2E=1 to contact the real site", System.getenv("SHAHIID_LIVE_E2E") == "1")
+
+        val archiveUrl = "https://shahiid-anime.net/seasons/?serie=37481"
+        val archiveHtml = fetchLivePage(archiveUrl)
+        val seasons = ShahiidAnimeParser.parseSeasonLinks(archiveHtml, archiveUrl)
+        assertTrue("Attack on Titan archive should expose all nine season cards; got ${seasons.size}", seasons.size >= 9)
+        val finalSeason = seasons.firstOrNull { it.url.contains("the-final-season-part-3", true) }
+        assertNotNull("Attack on Titan archive should include The Final Season Part 3", finalSeason)
+
+        val api = ShahiidAnime()
+        val series = api.load(archiveUrl) as? AnimeLoadResponse
+            ?: throw AssertionError("Expected AnimeLoadResponse for the Attack on Titan season archive")
+        val episodes = series.episodes.values.flatten()
+        assertTrue("Attack on Titan archive should load episode links from its season cards", episodes.isNotEmpty())
+        val identities = episodes.map { ShahiidAnimeParser.episodeIdentity(it.data) }
+        assertEquals("Attack on Titan series should not repeat episode URLs", identities.size, identities.toSet().size)
+
+        val finalUrl = requireNotNull(finalSeason).url
+        val finalLoad = api.load(finalUrl) as? AnimeLoadResponse
+            ?: throw AssertionError("Expected AnimeLoadResponse for Attack on Titan's final season: $finalUrl")
+        val finalEpisodes = finalLoad.episodes.values.flatten()
+        val finalIdentities = finalEpisodes.map { ShahiidAnimeParser.episodeIdentity(it.data) }
+        assertEquals("The final-season page should not repeat episodes", finalIdentities.size, finalIdentities.toSet().size)
+    }
+
+    private fun fetchLivePage(url: String): String {
+        val request = Request.Builder()
+            .url(url)
+            .get()
+            .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36")
+            .header("Accept-Language", "ar,en-US;q=0.9,en;q=0.8")
+            .build()
+        return client.newCall(request).execute().use { response ->
+            assertTrue("Live page request failed for $url: HTTP ${response.code}", response.isSuccessful)
+            response.body?.string() ?: throw AssertionError("Empty response body for $url")
+        }
     }
 
     private suspend fun verifyWatchAndDownload(api: ShahiidAnime, url: String, label: String) {
