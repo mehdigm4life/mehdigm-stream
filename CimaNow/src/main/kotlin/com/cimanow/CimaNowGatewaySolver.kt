@@ -598,9 +598,9 @@ object CimaNowGatewaySolver {
                     }
                 }
 
-                // Zero-leak single-surface popup sink: disposes any prior popup first so sequential
-                // `#xqeqjp` -> `#xqeqjp1` -> `#downloadbtn` popups NEVER return false or leak `resultMsg`,
-                // while keeping at most ONE unattached `LAYER_TYPE_NONE` WebView alive at any instant.
+                // Blogger gateways may open the next countdown page in a new window. Forward
+                // allowed gateway destinations into the active WebView so the same countdown/button
+                // flow can continue; only unrelated external popunders are swallowed.
                 wv.webChromeClient = object : WebChromeClient() {
                     override fun onCreateWindow(
                         view: WebView?,
@@ -620,41 +620,70 @@ object CimaNowGatewaySolver {
                         }
                         popupWv.webViewClient = object : WebViewClient() {
                             private var handled = false
-                            private fun interceptPopup(u: String?): Boolean {
+                            private fun interceptPopup(url: String?): Boolean {
                                 if (handled) return true
-                                handled = true
-                                val minted = normalizeMintedWatchingUrl(u)
+                                val target = url?.trim().orEmpty()
+                                if (target.isEmpty() || target == "about:blank") return false
+
+                                val minted = normalizeMintedWatchingUrl(target)
                                 if (minted != null) {
+                                    handled = true
                                     logInfo("Attempt #$attempt captured watching URL via popup!")
                                     if (!deferred.isCompleted) deferred.complete(minted)
-                                } else if (!u.isNullOrBlank() && u != "about:blank") {
-                                    logInfo("Attempt #$attempt swallowed popunder: ${hostOnly(u)}")
-                                }
-                                runCatching { popupWv.stopLoading() }
-                                mainHandler.postDelayed({
-                                    if (popupWebViews.remove(popupWv)) {
-                                        runCatching { popupWv.destroy() }
+                                } else if (target.startsWith("http", ignoreCase = true) &&
+                                    isAllowedGatewayNavigation(target, gatewayHost)
+                                ) {
+                                    handled = true
+                                    val route = runCatching {
+                                        val uri = URI(CimaNowNetwork.encodeUrl(target))
+                                        "${uri.host}${uri.path}"
+                                    }.getOrDefault(hostOnly(target))
+                                    logInfo("Attempt #$attempt following gateway popup -> ${route.take(120)}")
+                                    val referer = wv.url?.takeIf { it.startsWith("http") } ?: itemUrl
+                                    mainHandler.post {
+                                        if (!deferred.isCompleted) {
+                                            runCatching {
+                                                wv.loadUrl(
+                                                    CimaNowNetwork.encodeUrl(target),
+                                                    mapOf("Referer" to CimaNowNetwork.encodeUrl(referer)),
+                                                )
+                                            }
+                                        }
                                     }
-                                }, 120L)
+                                } else if (target.startsWith("http", ignoreCase = true)) {
+                                    handled = true
+                                    logInfo("Attempt #$attempt blocked external popup -> ${hostOnly(target)}")
+                                } else {
+                                    return false
+                                }
+
+                                if (handled) {
+                                    runCatching { popupWv.stopLoading() }
+                                    mainHandler.postDelayed({
+                                        if (popupWebViews.remove(popupWv)) {
+                                            runCatching { popupWv.destroy() }
+                                        }
+                                    }, 120L)
+                                }
                                 return true
                             }
 
-                            override fun shouldOverrideUrlLoading(v: WebView?, req: WebResourceRequest?): Boolean =
-                                interceptPopup(req?.url?.toString())
+                            override fun shouldOverrideUrlLoading(v: WebView?, req: WebResourceRequest?): Boolean {
+                                if (req != null && !req.isForMainFrame) return false
+                                return interceptPopup(req?.url?.toString())
+                            }
 
                             @Suppress("DEPRECATION")
                             override fun shouldOverrideUrlLoading(v: WebView?, url: String?): Boolean =
                                 interceptPopup(url)
 
                             override fun onPageStarted(v: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
-                                if (!url.isNullOrBlank() && url != "about:blank") {
-                                    interceptPopup(url)
-                                }
+                                interceptPopup(url)
                             }
                         }
                         transport.webView = popupWv
                         resultMsg.sendToTarget()
-                        // Guarantee teardown even if popup stays on about:blank
+                        // Let an about:blank popup receive its first scripted location before teardown.
                         mainHandler.postDelayed({
                             if (popupWebViews.remove(popupWv)) {
                                 runCatching {
@@ -662,7 +691,7 @@ object CimaNowGatewaySolver {
                                     popupWv.destroy()
                                 }
                             }
-                        }, 450L)
+                        }, 3_000L)
                         return true
                     }
                 }
@@ -1656,7 +1685,14 @@ object CimaNowGatewaySolver {
                     let minted = '';
                     const diag = [];
                     const targetRoutes = new Map();
+                    const followedPopupIds = new Set();
                     const routeOnly = raw => { try { const u = new URL(raw); return u.host + u.pathname; } catch(e) { return String(raw).slice(0, 96); } };
+                    const isAllowedGatewayPage = raw => {
+                        try {
+                            const host = new URL(raw).hostname.toLowerCase();
+                            return host.includes('freex2line.') || host === 'cimanow.cc' || host.endsWith('.cimanow.cc') || host === 'href.li' || host.endsWith('.href.li');
+                        } catch(e) { return false; }
+                    };
                     ws.onmessage = ev => {
                         const m = JSON.parse(ev.data);
                         if (m.id && pending.has(m.id)) { pending.get(m.id)(m); pending.delete(m.id); }
@@ -1676,7 +1712,7 @@ object CimaNowGatewaySolver {
                     await send('Page.enable');
                     await send('Network.enable');
                     await send('Page.navigate', { url: shineUrl, referrer: refererUrl });
-                    let lastTsClick = 0, lastOvlClick = 0, lastBtnClick = 0, firstBtnMs = 0;
+                    let lastTsClick = 0, lastOvlClick = 0, lastBtnClick = 0, firstBtnMs = 0, lastMainPageRoute = '';
                     const tap = async (x, y) => {
                         await send('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', clickCount: 1 });
                         await new Promise(r => setTimeout(r, 60));
@@ -1688,12 +1724,26 @@ object CimaNowGatewaySolver {
                             const rb = await send('Network.getResponseBody', { requestId: getLinkReqId });
                             if (rb && rb.result && rb.result.body) {
                                 const txt = rb.result.base64Encoded ? Buffer.from(rb.result.body, 'base64').toString('utf8') : rb.result.body;
-                                diag.push('glBody=' + txt.slice(0, 120));
+                                const bodyHint = txt.trim().startsWith('http')
+                                    ? routeOnly(txt.trim())
+                                    : txt.replace(/https?:\/\/\S+/gi, '<url>').replace(/token=[^&\s"'<>]+/gi, 'token=<redacted>').replace(/\s+/g, ' ').slice(0, 120);
+                                diag.push('glBody(len=' + txt.length + ')=' + bodyHint);
                                 try { const j = JSON.parse(txt); if (j && j.url) minted = j.url; } catch(e) { if (txt.trim().startsWith('http')) minted = txt.trim(); }
                             }
                         }
                         try {
                             const liveTargets = await getJson('http://127.0.0.1:' + port + '/json');
+                            const mainTarget = (liveTargets || []).find(target => target.id === t.id);
+                            const mainUrl = mainTarget && mainTarget.url ? mainTarget.url : '';
+                            const mainRoute = mainUrl ? routeOnly(mainUrl) : '';
+                            if (mainRoute && mainRoute !== lastMainPageRoute) {
+                                lastMainPageRoute = mainRoute;
+                                firstBtnMs = 0;
+                                lastBtnClick = 0;
+                                lastOvlClick = 0;
+                                lastTsClick = 0;
+                                diag.push('main:' + mainRoute);
+                            }
                             for (const target of liveTargets || []) {
                                 if (target.type !== 'page') continue;
                                 const targetUrl = target.url || '';
@@ -1703,6 +1753,13 @@ object CimaNowGatewaySolver {
                                     if (targetRoutes.get(target.id) !== route) {
                                         targetRoutes.set(target.id, route);
                                         diag.push('popup:' + route);
+                                    }
+                                    if (!minted && isAllowedGatewayPage(targetUrl) && !followedPopupIds.has(target.id)) {
+                                        followedPopupIds.add(target.id);
+                                        diag.push('followPopup:' + route);
+                                        const referrer = mainUrl && mainUrl.startsWith('http') ? mainUrl : refererUrl;
+                                        await send('Page.navigate', { url: targetUrl, referrer });
+                                        lastMainPageRoute = '';
                                     }
                                 }
                             }
@@ -1796,10 +1853,13 @@ object CimaNowGatewaySolver {
                                         var loc = '';
                                         try { var u = new URL(String(location.href || '')); loc = u.host + u.pathname; } catch(e0) {}
                                         var href = b ? String(b.getAttribute('href') || '') : '';
+                                        var hrefRoute = '';
+                                        try { var hu = new URL(href, location.href); hrefRoute = hu.host + hu.pathname; } catch(e1) {}
                                         var cs = b ? getComputedStyle(b) : null;
                                         var r = b ? b.getBoundingClientRect() : null;
+                                        var cr = c ? c.getBoundingClientRect() : null;
                                         var kind = href.indexOf('javascript:') === 0 ? 'javascript' : (href === '#' ? 'hash' : (href.indexOf('/watching/') !== -1 ? 'watching' : (href ? 'other' : 'empty')));
-                                        return JSON.stringify({loc:loc, button:b ? {tag:b.tagName, text:String(b.innerText || b.textContent || '').trim().slice(0,20), href:kind, disabled:!!b.disabled, display:cs.display, visibility:cs.visibility, pointerEvents:cs.pointerEvents, opacity:cs.opacity, rect:r ? [Math.round(r.x),Math.round(r.y),Math.round(r.width),Math.round(r.height)] : null, clickHandler:!!b.onclick || !!b.getAttribute('onclick')} : null, countdown:c ? {text:String(c.innerText || c.textContent || '').trim().slice(0,24), display:getComputedStyle(c).display} : null});
+                                        return JSON.stringify({loc:loc, title:String(document.title || '').slice(0,64), body:String(document.body && document.body.innerText || '').replace(/\s+/g,' ').slice(0,120), button:b ? {tag:b.tagName, text:String(b.innerText || b.textContent || '').trim().slice(0,20), href:kind, hrefRoute:hrefRoute, disabled:!!b.disabled, display:cs.display, visibility:cs.visibility, pointerEvents:cs.pointerEvents, opacity:cs.opacity, rect:r ? [Math.round(r.x),Math.round(r.y),Math.round(r.width),Math.round(r.height)] : null, clickHandler:!!b.onclick || !!b.getAttribute('onclick')} : null, countdown:c ? {text:String(c.innerText || c.textContent || '').trim().slice(0,24), display:getComputedStyle(c).display, rect:cr ? [Math.round(cr.x),Math.round(cr.y),Math.round(cr.width),Math.round(cr.height)] : null} : null});
                                     } catch(e) { return 'stateError'; }
                                 })()`,
                                 returnByValue: true
@@ -1812,16 +1872,16 @@ object CimaNowGatewaySolver {
                         } else if (pv.startsWith('OVL:') && ms - lastOvlClick >= 500) {
                             lastOvlClick = ms;
                             const [ox, oy] = pv.slice(4).replace(':HASBTN', '').split(',').map(Number);
-                            if (ox > 0 && oy > 0) await tap(ox, oy);
+                            if (ox > 0 && oy > 0) { diag.push('tap:overlay@' + ox + ',' + oy); await tap(ox, oy); }
                         } else if (pv.startsWith('BTN:') && ms - lastBtnClick >= 600) {
                             lastBtnClick = ms;
                             const [bx, by] = pv.slice(4).split(',').map(Number);
-                            if (bx > 0 && by > 0) await tap(bx, by);
+                            if (bx > 0 && by > 0) { diag.push('tap:button@' + bx + ',' + by); await tap(bx, by); }
                         } else if (pv.startsWith('TS:') && ms - lastTsClick >= 3500) {
                             lastTsClick = ms;
                             const clean = pv.slice(3).replace(':HASBTN', '');
                             const [tx, ty] = clean.split(',').map(Number);
-                            if (tx > 0 && ty > 0) await tap(tx, ty);
+                            if (tx > 0 && ty > 0) { diag.push('tap:turnstile@' + tx + ',' + ty); await tap(tx, ty); }
                         }
                     }
                     cleanup({ url: minted, diag });
@@ -1842,7 +1902,14 @@ object CimaNowGatewaySolver {
                 val obj = CimaNowCrypto.safeJsonObject(jsonText)
                 val minted = normalizeMintedWatchingUrl(obj?.optString("url"))
                 if (minted == null) {
-                    CimaNowExtractors.debugLogger?.invoke("gwCli miss json=${jsonText.take(260)}")
+                    val diag = obj?.optJSONArray("diag")
+                        ?.let { values -> (0 until values.length()).map { values.optString(it) } }
+                        ?.takeLast(16)
+                        ?.joinToString(" | ")
+                        ?.take(7_000)
+                        ?: "unavailable (outputLength=${jsonText.length})"
+                    val processStatus = if (finished) "exit=${runCatching { p.exitValue() }.getOrDefault(-1)}" else "timeout"
+                    CimaNowExtractors.debugLogger?.invoke("gwCli miss $processStatus diag=$diag")
                 }
                 minted
             } catch (_: Throwable) {
