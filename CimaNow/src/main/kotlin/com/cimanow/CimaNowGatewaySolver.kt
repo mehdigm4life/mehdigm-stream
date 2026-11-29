@@ -20,6 +20,7 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.FrameLayout
+import android.widget.Toast
 import com.lagradost.cloudstream3.CommonActivity
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -58,15 +59,15 @@ import kotlin.coroutines.resume
  * not a claim of successful validation on a physical CloudStream device. The JVM/desktop CI path is
  * likewise not an Android WebView or CloudStream runtime test.
  *
- * The solver also manages Cloudflare cookies, `X-Requested-With` suppression, popup redirects, the
- * real 10-second countdown, overlay dismissal, and a V8 `/watching/` fallback when OkHttp+Rhino cannot
- * decode the page's video iframe/download links.
+ * The solver also manages the gateway session and `X-Requested-With` suppression, follows allowed
+ * popup destinations, waits for the site's countdown, and reveals the page for manual CAPTCHA/overlay
+ * interaction. A V8 `/watching/` fallback handles pages OkHttp+Rhino cannot decode.
  */
 object CimaNowGatewaySolver {
 
     private const val TAG = "CimaNowGW"
     private const val TOKEN_TTL_MS = 15 * 60 * 1000L
-    private const val ATTEMPT_1_TIMEOUT_MS = 36_000L
+    private const val ATTEMPT_1_TIMEOUT_MS = 60_000L
     private const val ATTEMPT_2_TIMEOUT_MS = 28_000L
     private const val WATCHING_WV_TIMEOUT_MS = 18_000L
 
@@ -88,8 +89,11 @@ object CimaNowGatewaySolver {
         @Volatile
         var allowSyntheticTouch: Boolean = false
 
+        @Volatile
+        var allowUserTouch: Boolean = false
+
         override fun dispatchTouchEvent(ev: MotionEvent?): Boolean {
-            if (!allowSyntheticTouch) return false
+            if (!allowSyntheticTouch && !allowUserTouch) return false
             return super.dispatchTouchEvent(ev)
         }
     }
@@ -437,6 +441,7 @@ object CimaNowGatewaySolver {
 
             val previousPreferredUa = CimaNowNetwork.preferredUserAgent
             val activeActivity = if (Build.VERSION.SDK_INT > 0) CimaNowNetwork.resolveActivity() else null
+            var manualGatewayInteractionRequested = false
             val minted = if (Build.VERSION.SDK_INT > 0 && activeActivity != null) {
                 // Attempt #1 preserves the stock WebView identity and any existing gateway session.
                 mintViaAndroidWebView(
@@ -445,7 +450,10 @@ object CimaNowGatewaySolver {
                     timeoutMs = ATTEMPT_1_TIMEOUT_MS,
                     attempt = 1,
                     useNativeDefaultUa = true,
-                ) ?: run {
+                    onManualVerificationRequired = { manualGatewayInteractionRequested = true },
+                ) ?: if (manualGatewayInteractionRequested) {
+                    null
+                } else {
                     // Prior gateway diagnostics rejected Android/WebView identity variants. Retry
                     // with a desktop UA, matching Sec-CH-UA metadata when available, and a document-
                     // start shim for WebView-only `window.chrome` / `Notification` markers.
@@ -456,11 +464,11 @@ object CimaNowGatewaySolver {
                         timeoutMs = ATTEMPT_2_TIMEOUT_MS,
                         attempt = 2,
                         useNativeDefaultUa = false,
+                        onManualVerificationRequired = { manualGatewayInteractionRequested = true },
                     )
                 }
             } else if (Build.VERSION.SDK_INT == 0) {
                 mintViaHeadlessChromiumCli(cleanShine, itemUrl)
-                    ?: mintViaHeadlessChromiumCli(cleanShine, itemUrl)
             } else {
                 logWarn("Active Activity is null (SDK=${Build.VERSION.SDK_INT}, commonAct=${CommonActivity.activity != null})")
                 null
@@ -485,6 +493,7 @@ object CimaNowGatewaySolver {
         timeoutMs: Long,
         attempt: Int,
         useNativeDefaultUa: Boolean,
+        onManualVerificationRequired: () -> Unit,
     ): String? {
         val activity = CimaNowNetwork.resolveActivity() ?: return null
         if (activity.isFinishing || activity.isDestroyed) return null
@@ -786,13 +795,38 @@ object CimaNowGatewaySolver {
             withTimeoutOrNull(timeoutMs) {
                 val startedMs = SystemClock.uptimeMillis()
                 var firstBtnSeenMs = 0L
-                var lastTsTapMs = 0L
-                var lastOvlTapMs = 0L
-                var lastBtnTapMs = 0L
-                var tsTapCount = 0
                 var btnTapCount = 0
+                var manualInteractionVisible = false
+                var activePageKey = ""
 
-                // Let initial /loadon/ -> href.li -> /redirectingfree/ -> /blog-post.html/ load cleanly
+                suspend fun revealGatewayForManualInteraction(reason: String) {
+                    if (manualInteractionVisible) return
+                    manualInteractionVisible = true
+                    onManualVerificationRequired()
+                    logWarn("Attempt #$attempt gateway requires manual interaction ($reason); showing the gateway page")
+                    withContext(Dispatchers.Main) {
+                        containerRef?.let { container ->
+                            container.alpha = 1f
+                            container.allowUserTouch = true
+                            container.isClickable = true
+                            container.bringToFront()
+                        }
+                        webViewRef?.let { webView ->
+                            webView.isFocusable = true
+                            webView.isFocusableInTouchMode = true
+                            webView.isClickable = true
+                            webView.requestFocus()
+                            webView.bringToFront()
+                        }
+                        Toast.makeText(
+                            activity,
+                            "CimaNow: أكمل اختبار التحقق ثم اضغط «مشاهدة» للمتابعة.",
+                            Toast.LENGTH_LONG,
+                        ).show()
+                    }
+                }
+
+                // Allow the initial /loadon/ -> redirect -> blog-post page to settle.
                 delay(2_600L)
 
                 while (!deferred.isCompleted) {
@@ -801,27 +835,35 @@ object CimaNowGatewaySolver {
 
                     val nowMs = SystemClock.uptimeMillis()
                     val elapsedMs = nowMs - startedMs
-                    // Once blog-post.html (#downloadbtn) mounts, leave Stage B & invisible Turnstile
-                    // completely undisturbed for 6.2s while the 10-second countdown runs.
-                    if (firstBtnSeenMs > 0L && nowMs - firstBtnSeenMs < 6_200L) continue
-
-                    val allowBtnForce = firstBtnSeenMs > 0L && (nowMs - firstBtnSeenMs >= 12_500L)
-                    val allowTsTap = if (firstBtnSeenMs == 0L) {
-                        elapsedMs >= 6_500L
-                    } else {
-                        nowMs - firstBtnSeenMs >= 8_200L
-                    }
-
                     val probeResult = withContext(Dispatchers.Main) {
-                        val wv = webViewRef ?: return@withContext ""
-                        normalizeMintedWatchingUrl(wv.url)?.let { cur ->
+                        val currentWebView = webViewRef ?: return@withContext ""
+                        val currentUrl = currentWebView.url.orEmpty()
+                        val pageKey = "${System.identityHashCode(currentWebView)}|${currentUrl.substringBefore('#')}"
+                        if (pageKey != activePageKey) {
+                            activePageKey = pageKey
+                            firstBtnSeenMs = 0L
+                            btnTapCount = 0
+                            val route = runCatching {
+                                val uri = URI(CimaNowNetwork.encodeUrl(currentUrl))
+                                "${uri.host}${uri.path}"
+                            }.getOrDefault(hostOnly(currentUrl))
+                            logInfo("Attempt #$attempt active gateway page -> ${route.take(120)}")
+                        }
+                        normalizeMintedWatchingUrl(currentUrl)?.let { cur ->
                             if (!deferred.isCompleted) deferred.complete(cur)
                             return@withContext "DONE"
                         }
-                        evalJsSuspend(wv, buildReadOnlyGatewayProbeJs(allowBtnForce, allowTsTap))
+                        val allowBtnClick = firstBtnSeenMs > 0L &&
+                            SystemClock.uptimeMillis() - firstBtnSeenMs >= 10_000L
+                        evalJsSuspend(currentWebView, buildReadOnlyGatewayProbeJs(allowBtnClick))
                     }
 
                     if (deferred.isCompleted || probeResult == "DONE") break
+
+                    if (probeResult == "ERR:CAPTCHA" || probeResult.startsWith("OVL:")) {
+                        revealGatewayForManualInteraction(probeResult.substringBefore(':'))
+                        continue
+                    }
 
                     if (probeResult == "ERR:WAF" || probeResult == "ERR:BROWSER" || probeResult == "ERR:ADBLOCK") {
                         logWarn("Attempt #$attempt gateway rejected page ($probeResult) at ${elapsedMs}ms")
@@ -844,37 +886,13 @@ object CimaNowGatewaySolver {
                         }
                         probeResult.startsWith("BTN:") -> {
                             if (firstBtnSeenMs == 0L) firstBtnSeenMs = nowMs
-                            if (nowMs - lastBtnTapMs >= 520L) {
-                                lastBtnTapMs = nowMs
+                            val countdownPassed = nowMs - firstBtnSeenMs >= 10_000L
+                            if (!manualInteractionVisible && btnTapCount == 0 && countdownPassed) {
                                 val target = parseCssTapTarget(probeResult.removePrefix("BTN:"))
                                 if (target != null) {
                                     btnTapCount++
-                                    logInfo("Attempt #$attempt tap #downloadbtn #$btnTapCount css=(${target.cssX.toInt()},${target.cssY.toInt()}) vp=${target.viewportW.toInt()}x${target.viewportH.toInt()}")
+                                    logInfo("Attempt #$attempt tapping the visible watch button once css=(${target.cssX.toInt()},${target.cssY.toInt()}) vp=${target.viewportW.toInt()}x${target.viewportH.toInt()}")
                                     dispatchTrustedTap(containerRef, webViewRef, target)
-                                }
-                            }
-                        }
-                        probeResult.startsWith("OVL:") -> {
-                            // Clear full-screen #xqeqjp / #xqeqjp1 overlay quickly so Turnstile checkbox can receive taps
-                            val payload = probeResult.removePrefix("OVL:").removeSuffix(":HASBTN")
-                            if (nowMs - lastOvlTapMs >= 480L) {
-                                lastOvlTapMs = nowMs
-                                parseCssTapTarget(payload)?.let { target ->
-                                    logInfo("Attempt #$attempt dismissing #xqeqjp overlay css=(${target.cssX.toInt()},${target.cssY.toInt()})")
-                                    dispatchTrustedTap(containerRef, webViewRef, target)
-                                }
-                            }
-                        }
-                        probeResult.startsWith("TS:") -> {
-                            val payload = probeResult.removePrefix("TS:").removeSuffix(":HASBTN")
-                            if (nowMs - lastTsTapMs >= 3_200L) {
-                                lastTsTapMs = nowMs
-                                val sides = payload.split('|')
-                                val chosen = sides.getOrNull(tsTapCount % sides.size)?.let { parseCssTapTarget(it) }
-                                tsTapCount++
-                                if (chosen != null) {
-                                    logInfo("Attempt #$attempt tap Turnstile #$tsTapCount css=(${chosen.cssX.toInt()},${chosen.cssY.toInt()}) vp=${chosen.viewportW.toInt()}x${chosen.viewportH.toInt()}")
-                                    dispatchTrustedTap(containerRef, webViewRef, chosen)
                                 }
                             }
                         }
@@ -925,9 +943,8 @@ object CimaNowGatewaySolver {
         }
     }
 
-    internal fun buildReadOnlyGatewayProbeJs(countdownElapsed: Boolean, allowTurnstileTap: Boolean): String {
-        val forceFlag = if (countdownElapsed) "true" else "false"
-        val tsTapFlag = if (allowTurnstileTap) "true" else "false"
+    internal fun buildReadOnlyGatewayProbeJs(countdownElapsed: Boolean): String {
+        val countdownElapsedFlag = if (countdownElapsed) "true" else "false"
         return """
             (function(){
                 try {
@@ -941,6 +958,36 @@ object CimaNowGatewaySolver {
                             return 'URL:' + awh;
                         }
                     }
+
+                    var btn = document.getElementById('downloadbtn');
+                    var cd = document.getElementById('countdown');
+                    var hAttr = btn ? String(btn.getAttribute('href') || '') : '';
+                    var hProp = btn ? String(btn.href || '') : '';
+                    if (hAttr.indexOf('/watching/') !== -1 && hAttr.indexOf('token=') !== -1) return 'URL:' + hAttr;
+                    if (hProp.indexOf('/watching/') !== -1 && hProp.indexOf('token=') !== -1) return 'URL:' + hProp;
+                    var bodyText = String((document.body && document.body.innerText) || '');
+                    var bodyLower = bodyText.toLowerCase();
+                    var responseNodes = document.querySelectorAll(
+                        'textarea[name="g-recaptcha-response"],input[name="g-recaptcha-response"],' +
+                        'textarea[name="h-captcha-response"],input[name="h-captcha-response"],' +
+                        'textarea[name="cf-turnstile-response"],input[name="cf-turnstile-response"]'
+                    );
+                    var captchaTokenReady = false;
+                    for (var ri = 0; ri < responseNodes.length; ri++) {
+                        if (String(responseNodes[ri].value || '').length > 20) { captchaTokenReady = true; break; }
+                    }
+                    if (!captchaTokenReady && window.grecaptcha && typeof window.grecaptcha.getResponse === 'function') {
+                        try { captchaTokenReady = String(window.grecaptcha.getResponse() || '').length > 20; } catch(e0) {}
+                    }
+                    var captchaWidget = document.querySelector(
+                        'iframe[src*="captcha"],iframe[src*="recaptcha"],iframe[src*="challenges.cloudflare.com"],' +
+                        '.g-recaptcha,.h-captcha,.cf-turnstile'
+                    );
+                    var captchaPrompt = bodyLower.indexOf('captcha') !== -1 ||
+                        bodyLower.indexOf('verify you are human') !== -1 ||
+                        bodyText.indexOf('حل الكابتشا') !== -1;
+                    var explicitReady = hAttr === '#watch-ready' || hProp.slice(-12) === '#watch-ready';
+                    if ((captchaPrompt || captchaWidget) && !captchaTokenReady && !explicitReady) return 'ERR:CAPTCHA';
 
                     var vv = window.visualViewport;
                     var vw = Math.round((vv && vv.width > 0) ? vv.width : ((document.documentElement && document.documentElement.clientWidth) || window.innerWidth || 0));
@@ -987,15 +1034,12 @@ object CimaNowGatewaySolver {
                         return false;
                     }
 
-                    var btn = document.getElementById('downloadbtn');
-                    var cd = document.getElementById('countdown');
-                    var hAttr = btn ? String(btn.getAttribute('href') || '') : '';
-                    var hProp = btn ? String(btn.href || '') : '';
                     var countdownText = cd ? String(cd.innerText || cd.textContent || '').trim() : '';
                     var countdownNumbers = countdownText.match(/[0-9]+/g) || [];
                     var countdownDone = !cd || cd.offsetWidth <= 0 || cd.offsetHeight <= 0 ||
-                        (countdownNumbers.length === 0 && $forceFlag) ||
                         (countdownNumbers.length > 0 && countdownNumbers.every(function(n) { return Number(n) === 0; }));
+                    var timedReady = ${countdownElapsedFlag} && countdownDone;
+
                     if (btn) {
                         if (hAttr.indexOf('http') === 0 && hAttr.indexOf('/watching/') !== -1 && hAttr.indexOf('token=') !== -1) {
                             return 'URL:' + hAttr;
@@ -1003,117 +1047,36 @@ object CimaNowGatewaySolver {
                         if (hProp.indexOf('http') === 0 && hProp.indexOf('/watching/') !== -1 && hProp.indexOf('token=') !== -1) {
                             return 'URL:' + hProp;
                         }
-                        var isReadyHref = (hAttr === '#watch-ready') ||
-                            (hProp.slice(-12) === '#watch-ready') ||
-                            ($forceFlag && countdownDone && hAttr.indexOf('blog-post_75') === -1);
-                        if (isReadyHref) {
+                        if (explicitReady || (timedReady && hAttr.indexOf('blog-post_75') === -1)) {
                             var cs = getComputedStyle(btn);
-                            if ($forceFlag && countdownDone && (btn.hidden || cs.display === 'none' || cs.visibility === 'hidden')) {
-                                btn.removeAttribute('hidden');
-                                btn.style.setProperty('display', 'inline-block', 'important');
-                                btn.style.setProperty('visibility', 'visible', 'important');
-                                btn.style.setProperty('opacity', '1', 'important');
+                            if (btn.hidden || cs.display === 'none' || cs.visibility === 'hidden' || cs.pointerEvents === 'none') {
+                                return 'WAIT:HASBTN:CD=' + String(countdownText).slice(0, 24) + ':DONE=' + countdownDone + ':HIDDEN';
                             }
-                            // Dismiss full-screen popunder overlays (`#xqeqjp`, `#xqeqjp1`, z-index 99999999)
-                            // BEFORE tapping `#downloadbtn`, including when Turnstile auto-passes invisibly!
                             if (hasActiveOverlay() && vw > 40 && vh > 40) {
                                 return 'OVL:' + Math.round(vw / 2) + ',' + Math.round(vh / 2) + ',' + vw + ',' + vh + ':HASBTN';
                             }
+                            try { scrollCenter(btn); } catch(e2) {}
                             var br = btn.getBoundingClientRect();
                             if (br.width > 4 && br.height > 4) {
                                 var bvx = Math.round(br.left + br.width / 2 - vox);
                                 var bvy = Math.round(br.top + br.height / 2 - voy);
-                                if (bvy < 6 || bvy > vh - 6 || bvx < 4 || bvx > vw - 4) {
-                                    scrollCenter(btn);
-                                    br = btn.getBoundingClientRect();
-                                    bvx = Math.round(br.left + br.width / 2 - vox);
-                                    bvy = Math.round(br.top + br.height / 2 - voy);
-                                }
                                 if (bvx >= 2 && bvx <= vw - 2 && bvy >= 2 && bvy <= vh - 2) {
                                     return 'BTN:' + bvx + ',' + bvy + ',' + vw + ',' + vh;
                                 }
-                                return 'SCROLL:HASBTN';
                             }
                         }
                     } else {
-                        var btxt = String((document.body && document.body.innerText) || '');
-                        if (btxt.indexOf('unable to access freex2line') !== -1 || btxt.indexOf('Sorry, you have been blocked') !== -1) {
+                        if (bodyLower.indexOf('unable to access freex2line') !== -1 || bodyLower.indexOf('sorry, you have been blocked') !== -1) {
                             return 'ERR:WAF';
                         }
-                        if (btxt.indexOf('استخدم متصفح اخر') !== -1 || btxt.indexOf('متصفح آخر') !== -1) {
+                        if (bodyText.indexOf('استخدم متصفح اخر') !== -1 || bodyText.indexOf('متصفح آخر') !== -1) {
                             return 'ERR:BROWSER';
                         }
-                        if (btxt.indexOf('منع الإعلانات') !== -1 || btxt.indexOf('منع الاعلانات') !== -1) {
+                        if (bodyText.indexOf('منع الإعلانات') !== -1 || bodyText.indexOf('منع الاعلانات') !== -1) {
                             return 'ERR:ADBLOCK';
                         }
                     }
 
-                    if ($tsTapFlag && hAttr !== '#watch-ready') {
-                        var inp = document.querySelector('input[name="cf-turnstile-response"]');
-                        var tokReady = inp && inp.value && inp.value.length > 20;
-                        if (!tokReady) {
-                            var box = null;
-                            var ifr = document.querySelector('iframe[src*="challenges.cloudflare.com"]');
-                            if (ifr) {
-                                var ir = ifr.getBoundingClientRect();
-                                if (ir.width >= 40 && ir.height >= 25 && ir.height <= 160) box = ifr;
-                            }
-                            if (!box) {
-                                var hosts = document.querySelectorAll('.cf-turnstile, [data-sitekey], #challenge-stage > div, html > body > div:nth-of-type(1) > div > div:nth-of-type(2) > div');
-                                for (var ci = 0; ci < hosts.length && !box; ci++) {
-                                    var hEl = hosts[ci];
-                                    var sub = hEl.querySelectorAll('div, iframe');
-                                    for (var si = 0; si < sub.length; si++) {
-                                        var sr = sub[si].getBoundingClientRect();
-                                        if (sr.width >= 180 && sr.width <= 340 && sr.height >= 40 && sr.height <= 100) {
-                                            box = sub[si];
-                                            break;
-                                        }
-                                    }
-                                    if (!box) {
-                                        var r0 = hEl.getBoundingClientRect();
-                                        if (r0.width >= 40 && r0.height >= 25 && r0.height <= 160) box = hEl;
-                                    }
-                                }
-                            }
-                            if (!box && inp) {
-                                var p = inp.parentElement;
-                                while (p && p !== document.body) {
-                                    var pr = p.getBoundingClientRect();
-                                    if (pr.width >= 180 && pr.height >= 40 && pr.height <= 140) { box = p; break; }
-                                    p = p.parentElement;
-                                }
-                            }
-                            if (box) {
-                                if (hasActiveOverlay() && vw > 40 && vh > 40) {
-                                    return 'OVL:' + Math.round(vw / 2) + ',' + Math.round(vh / 2) + ',' + vw + ',' + vh + (btn ? ':HASBTN' : '');
-                                }
-                                var tr = box.getBoundingClientRect();
-                                var tvy = Math.round(tr.top + tr.height / 2 - voy);
-                                if (tvy < 6 || tvy > vh - 6) {
-                                    scrollCenter(box);
-                                    tr = box.getBoundingClientRect();
-                                    tvy = Math.round(tr.top + tr.height / 2 - voy);
-                                }
-                                if (tr.width >= 40 && tr.height >= 25 && tvy >= 2 && tvy <= vh - 2) {
-                                    var tl = tr.left - vox;
-                                    var trRight = tr.right - vox;
-                                    var pts = [];
-                                    if (tr.width <= 340) {
-                                        pts.push(Math.round(tl + 28) + ',' + tvy + ',' + vw + ',' + vh);
-                                        pts.push(Math.round(trRight - 28) + ',' + tvy + ',' + vw + ',' + vh);
-                                    } else {
-                                        var mid = (tl + trRight) / 2;
-                                        pts.push(Math.round(mid - 122) + ',' + tvy + ',' + vw + ',' + vh);
-                                        pts.push(Math.round(mid + 122) + ',' + tvy + ',' + vw + ',' + vh);
-                                        pts.push(Math.round(tl + 28) + ',' + tvy + ',' + vw + ',' + vh);
-                                        pts.push(Math.round(trRight - 28) + ',' + tvy + ',' + vw + ',' + vh);
-                                    }
-                                    return 'TS:' + pts.join('|') + (btn ? ':HASBTN' : '');
-                                }
-                            }
-                        }
-                    }
                     return btn ? ('WAIT:HASBTN:CD=' + String(countdownText).slice(0, 24) + ':DONE=' + countdownDone) : 'WAIT';
                 } catch(e) {}
                 return 'WAIT';
@@ -1712,11 +1675,32 @@ object CimaNowGatewaySolver {
                     await send('Page.enable');
                     await send('Network.enable');
                     await send('Page.navigate', { url: shineUrl, referrer: refererUrl });
-                    let lastTsClick = 0, lastOvlClick = 0, lastBtnClick = 0, firstBtnMs = 0, lastMainPageRoute = '';
+                    let firstBtnMs = 0, lastMainPageRoute = '', buttonClickDone = false;
                     const tap = async (x, y) => {
                         await send('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', clickCount: 1 });
                         await new Promise(r => setTimeout(r, 60));
                         await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', clickCount: 1 });
+                    };
+                    const readPageState = async () => {
+                        const state = await send('Runtime.evaluate', {
+                            expression: `(function(){
+                                try {
+                                    var route = function(raw){ try { var u = new URL(raw, location.href); return u.host + u.pathname; } catch(e) { return ''; } };
+                                    var b = document.getElementById('downloadbtn');
+                                    var c = document.getElementById('countdown');
+                                    var href = b ? String(b.getAttribute('href') || '') : '';
+                                    var cs = b ? getComputedStyle(b) : null;
+                                    var r = b ? b.getBoundingClientRect() : null;
+                                    var cr = c ? c.getBoundingClientRect() : null;
+                                    var tokenFields = Array.from(document.querySelectorAll('textarea[name="g-recaptcha-response"],input[name="g-recaptcha-response"],textarea[name="h-captcha-response"],input[name="h-captcha-response"],textarea[name="cf-turnstile-response"],input[name="cf-turnstile-response"]')).map(function(x){ return x.name + ':' + String(x.value || '').length; });
+                                    var frames = Array.from(document.querySelectorAll('iframe')).slice(0,6).map(function(f){ var fr=f.getBoundingClientRect(); return {route:route(f.src),title:String(f.title || '').slice(0,40),rect:[Math.round(fr.x),Math.round(fr.y),Math.round(fr.width),Math.round(fr.height)]}; });
+                                    var body = String(document.body && document.body.innerText || '').replace(/\\s+/g,' ').slice(0,160);
+                                    return JSON.stringify({loc:route(location.href),title:String(document.title || '').slice(0,64),body:body,captchaPrompt:body.indexOf('الكابتشا') !== -1 || body.toLowerCase().indexOf('captcha') !== -1,tokenFields:tokenFields,frames:frames,button:b ? {text:String(b.innerText || b.textContent || '').trim().slice(0,24),href:href.indexOf('javascript:') === 0 ? 'javascript' : route(href),display:cs.display,visibility:cs.visibility,pointerEvents:cs.pointerEvents,rect:r ? [Math.round(r.x),Math.round(r.y),Math.round(r.width),Math.round(r.height)] : null,clickHandler:!!b.onclick || !!b.getAttribute('onclick')} : null,countdown:c ? {text:String(c.innerText || c.textContent || '').trim().slice(0,24),display:getComputedStyle(c).display,rect:cr ? [Math.round(cr.x),Math.round(cr.y),Math.round(cr.width),Math.round(cr.height)] : null} : null});
+                                } catch(e) { return 'stateError:' + e.message; }
+                            })()`,
+                            returnByValue: true
+                        });
+                        return (state && state.result && state.result.result && state.result.result.value) ? String(state.result.result.value) : '';
                     };
                     for (let ms = 0; ms < 34000; ms += 500) {
                         await new Promise(r => setTimeout(r, 500));
@@ -1739,9 +1723,7 @@ object CimaNowGatewaySolver {
                             if (mainRoute && mainRoute !== lastMainPageRoute) {
                                 lastMainPageRoute = mainRoute;
                                 firstBtnMs = 0;
-                                lastBtnClick = 0;
-                                lastOvlClick = 0;
-                                lastTsClick = 0;
+                                buttonClickDone = false;
                                 diag.push('main:' + mainRoute);
                             }
                             for (const target of liveTargets || []) {
@@ -1768,9 +1750,7 @@ object CimaNowGatewaySolver {
                             return cleanup({ url: minted, diag });
                         }
                         if (ms < 4500) continue;
-                        if (firstBtnMs > 0 && ms - firstBtnMs < 6500) continue;
-                        const allowBtnForce = firstBtnMs > 0 && (ms - firstBtnMs >= 12000);
-                        const allowTsTap = firstBtnMs === 0 ? (ms >= 6000) : (ms - firstBtnMs >= 8500);
+                        const allowBtnClick = firstBtnMs > 0 && (ms - firstBtnMs >= 10000);
                         const probe = await send('Runtime.evaluate', {
                             expression: `(function(){
                                 try {
@@ -1778,110 +1758,63 @@ object CimaNowGatewaySolver {
                                     if (loc.indexOf('/watching/') !== -1 && loc.indexOf('token=') !== -1) return 'URL:' + loc;
                                     var locRoute = '';
                                     try { var locUrl = new URL(loc); locRoute = locUrl.host + locUrl.pathname; } catch(e0) {}
-                                    var iw = Math.round(window.innerWidth || 412);
-                                    var ih = Math.round(window.innerHeight || 915);
                                     var btn = document.getElementById('downloadbtn');
                                     var h = btn ? String(btn.getAttribute('href') || '') : '';
+                                    var hProp = btn ? String(btn.href || '') : '';
+                                    if (h.indexOf('/watching/') !== -1 && h.indexOf('token=') !== -1) return 'URL:' + h;
+                                    if (hProp.indexOf('/watching/') !== -1 && hProp.indexOf('token=') !== -1) return 'URL:' + hProp;
                                     var cd = document.getElementById('countdown');
+                                    var bodyText = String(document.body && document.body.innerText || '');
+                                    var responseNodes = document.querySelectorAll('textarea[name="g-recaptcha-response"],input[name="g-recaptcha-response"],textarea[name="h-captcha-response"],input[name="h-captcha-response"],textarea[name="cf-turnstile-response"],input[name="cf-turnstile-response"]');
+                                    var captchaTokenReady = false;
+                                    for (var ri = 0; ri < responseNodes.length; ri++) if (String(responseNodes[ri].value || '').length > 20) { captchaTokenReady = true; break; }
+                                    if (!captchaTokenReady && window.grecaptcha && typeof window.grecaptcha.getResponse === 'function') { try { captchaTokenReady = String(window.grecaptcha.getResponse() || '').length > 20; } catch(e1) {} }
+                                    var captchaWidget = document.querySelector('iframe[src*="captcha"],iframe[src*="recaptcha"],iframe[src*="challenges.cloudflare.com"],.g-recaptcha,.h-captcha,.cf-turnstile');
+                                    var lowerBody = bodyText.toLowerCase();
+                                    var captchaPrompt = lowerBody.indexOf('captcha') !== -1 || bodyText.indexOf('حل الكابتشا') !== -1;
+                                    if ((captchaPrompt || captchaWidget) && !captchaTokenReady && h !== '#watch-ready') return 'ERR:CAPTCHA';
+                                    var iw = Math.round(window.innerWidth || 412);
+                                    var ih = Math.round(window.innerHeight || 915);
                                     var countdownText = cd ? String(cd.innerText || cd.textContent || '').trim() : '';
                                     var countdownNumbers = countdownText.match(/[0-9]+/g) || [];
                                     var countdownDone = !cd || cd.offsetWidth <= 0 || cd.offsetHeight <= 0 ||
-                                        (countdownNumbers.length === 0 && ${'$'}{allowBtnForce}) ||
                                         (countdownNumbers.length > 0 && countdownNumbers.every(function(n) { return Number(n) === 0; }));
-                                    if (btn) {
-                                        if (h.indexOf('http') === 0 && h.indexOf('/watching/') !== -1 && h.indexOf('token=') !== -1) return 'URL:' + h;
-                                        if (h === '#watch-ready' || (${'$'}{allowBtnForce} && countdownDone && h.indexOf('blog-post_75') === -1)) {
-                                            if (${'$'}{allowBtnForce} && countdownDone && (btn.hidden || getComputedStyle(btn).display === 'none' || getComputedStyle(btn).visibility === 'hidden')) {
-                                                btn.removeAttribute('hidden');
-                                                btn.style.setProperty('display', 'inline-block', 'important');
-                                                btn.style.setProperty('visibility', 'visible', 'important');
-                                                btn.style.setProperty('opacity', '1', 'important');
-                                            }
-                                            try { btn.scrollIntoView({behavior:'instant', block:'center', inline:'center'}); } catch(e) {}
-                                            var br = btn.getBoundingClientRect();
-                                            if (br.width > 4 && br.height > 4) return 'BTN:' + Math.round(br.left + br.width/2) + ',' + Math.round(br.top + br.height/2);
+                                    var explicitReady = h === '#watch-ready' || hProp.slice(-12) === '#watch-ready';
+                                    if (btn && (explicitReady || (${'$'}{allowBtnClick} && countdownDone && h.indexOf('blog-post_75') === -1))) {
+                                        var cs = getComputedStyle(btn);
+                                        if (btn.hidden || cs.display === 'none' || cs.visibility === 'hidden' || cs.pointerEvents === 'none') return 'WAIT:btn=hidden,cd=' + String(countdownText).slice(0,24) + ',done=' + countdownDone + ',loc=' + locRoute;
+                                        var overlay = null;
+                                        var overlayIds = ['xqeqjp','xqeqjp1','xqeqjp2'];
+                                        for (var oi = 0; oi < overlayIds.length; oi++) {
+                                            var el = document.getElementById(overlayIds[oi]);
+                                            if (el && el.offsetWidth > 20 && el.offsetHeight > 20 && getComputedStyle(el).display !== 'none' && getComputedStyle(el).visibility !== 'hidden' && getComputedStyle(el).pointerEvents !== 'none') { overlay = el; break; }
                                         }
+                                        if (overlay) return 'OVL:' + Math.round(iw / 2) + ',' + Math.round(ih / 2);
+                                        try { btn.scrollIntoView({behavior:'instant', block:'center', inline:'center'}); } catch(e2) {}
+                                        var br = btn.getBoundingClientRect();
+                                        if (br.width > 4 && br.height > 4) return 'BTN:' + Math.round(br.left + br.width/2) + ',' + Math.round(br.top + br.height/2);
                                     }
-                                    if (${'$'}{allowTsTap} && h !== '#watch-ready') {
-                                        var sels = [
-                                            '.cf-turnstile',
-                                            '[data-sitekey]',
-                                            '#challenge-stage > div',
-                                            'html > body > div:nth-of-type(1) > div > div:nth-of-type(2) > div',
-                                            'iframe[src*="challenges.cloudflare.com"]'
-                                        ];
-                                        var box = null;
-                                        for (var i = 0; i < sels.length; i++) {
-                                            var el = document.querySelector(sels[i]);
-                                            if (el) {
-                                                var r0 = el.getBoundingClientRect();
-                                                if (r0.width >= 40 && r0.height >= 25 && r0.height <= 160) { box = el; break; }
-                                            }
-                                        }
-                                        if (box) {
-                                            var ovl1 = document.getElementById('xqeqjp');
-                                            var ovl2 = document.getElementById('xqeqjp1');
-                                            var activeOvl = (ovl1 && ovl1.offsetWidth > 10 && getComputedStyle(ovl1).display !== 'none') ? ovl1
-                                                : ((ovl2 && ovl2.offsetWidth > 10 && getComputedStyle(ovl2).display !== 'none') ? ovl2 : null);
-                                            if (activeOvl) {
-                                                return 'OVL:' + Math.round(iw / 2) + ',' + Math.round(ih / 2) + (btn ? ':HASBTN' : '');
-                                            }
-                                            try { box.scrollIntoView({behavior:'instant', block:'center', inline:'center'}); } catch(e) {}
-                                            var tr = box.getBoundingClientRect();
-                                            if (tr.width >= 40 && tr.height >= 25 && tr.top >= 0 && tr.left >= 0) {
-                                                var cy = Math.round(tr.top + tr.height/2);
-                                                var tx = Math.round(tr.left + 28);
-                                                return 'TS:' + tx + ',' + cy + (btn ? ':HASBTN' : '');
-                                            }
-                                        }
-                                    }
-                                    return 'WAIT:btn=' + (!!btn) + ',h=' + h + ',cd=' + String(countdownText).slice(0, 24) + ',done=' + countdownDone + ',loc=' + locRoute;
+                                    return 'WAIT:btn=' + (!!btn) + ',h=' + h + ',cd=' + String(countdownText).slice(0,24) + ',done=' + countdownDone + ',loc=' + locRoute;
                                 } catch(e) { return 'ERR:' + e.message; }
                             })()`,
                             returnByValue: true
                         });
                         const pv = (probe && probe.result && probe.result.result && probe.result.result.value) ? String(probe.result.result.value) : '';
-                        if (!firstBtnMs && (pv.includes('btn=true') || pv.includes(':HASBTN') || pv.startsWith('BTN:'))) {
+                        if (!firstBtnMs && (pv.includes('btn=true') || pv.startsWith('BTN:'))) {
                             firstBtnMs = ms;
                         }
                         if (ms % 6000 === 0) {
-                            const state = await send('Runtime.evaluate', {
-                                expression: `(function(){
-                                    try {
-                                        var b = document.getElementById('downloadbtn');
-                                        var c = document.getElementById('countdown');
-                                        var loc = '';
-                                        try { var u = new URL(String(location.href || '')); loc = u.host + u.pathname; } catch(e0) {}
-                                        var href = b ? String(b.getAttribute('href') || '') : '';
-                                        var hrefRoute = '';
-                                        try { var hu = new URL(href, location.href); hrefRoute = hu.host + hu.pathname; } catch(e1) {}
-                                        var cs = b ? getComputedStyle(b) : null;
-                                        var r = b ? b.getBoundingClientRect() : null;
-                                        var cr = c ? c.getBoundingClientRect() : null;
-                                        var kind = href.indexOf('javascript:') === 0 ? 'javascript' : (href === '#' ? 'hash' : (href.indexOf('/watching/') !== -1 ? 'watching' : (href ? 'other' : 'empty')));
-                                        return JSON.stringify({loc:loc, title:String(document.title || '').slice(0,64), body:String(document.body && document.body.innerText || '').replace(/\s+/g,' ').slice(0,120), button:b ? {tag:b.tagName, text:String(b.innerText || b.textContent || '').trim().slice(0,20), href:kind, hrefRoute:hrefRoute, disabled:!!b.disabled, display:cs.display, visibility:cs.visibility, pointerEvents:cs.pointerEvents, opacity:cs.opacity, rect:r ? [Math.round(r.x),Math.round(r.y),Math.round(r.width),Math.round(r.height)] : null, clickHandler:!!b.onclick || !!b.getAttribute('onclick')} : null, countdown:c ? {text:String(c.innerText || c.textContent || '').trim().slice(0,24), display:getComputedStyle(c).display, rect:cr ? [Math.round(cr.x),Math.round(cr.y),Math.round(cr.width),Math.round(cr.height)] : null} : null});
-                                    } catch(e) { return 'stateError'; }
-                                })()`,
-                                returnByValue: true
-                            });
-                            const stateValue = (state && state.result && state.result.result && state.result.result.value) ? String(state.result.result.value) : '';
-                            diag.push(ms + ':' + pv + ':state=' + stateValue);
+                            diag.push(ms + ':' + pv + ':state=' + await readPageState());
                         }
                         if (pv.startsWith('URL:')) {
                             return cleanup({ url: pv.slice(4), diag });
-                        } else if (pv.startsWith('OVL:') && ms - lastOvlClick >= 500) {
-                            lastOvlClick = ms;
-                            const [ox, oy] = pv.slice(4).replace(':HASBTN', '').split(',').map(Number);
-                            if (ox > 0 && oy > 0) { diag.push('tap:overlay@' + ox + ',' + oy); await tap(ox, oy); }
-                        } else if (pv.startsWith('BTN:') && ms - lastBtnClick >= 600) {
-                            lastBtnClick = ms;
+                        } else if (pv === 'ERR:CAPTCHA' || pv.startsWith('OVL:') || pv.startsWith('ERR:')) {
+                            diag.push(ms + ':manual-required:' + pv + ':state=' + await readPageState());
+                            return cleanup({ url: '', diag });
+                        } else if (pv.startsWith('BTN:') && !buttonClickDone) {
+                            buttonClickDone = true;
                             const [bx, by] = pv.slice(4).split(',').map(Number);
-                            if (bx > 0 && by > 0) { diag.push('tap:button@' + bx + ',' + by); await tap(bx, by); }
-                        } else if (pv.startsWith('TS:') && ms - lastTsClick >= 3500) {
-                            lastTsClick = ms;
-                            const clean = pv.slice(3).replace(':HASBTN', '');
-                            const [tx, ty] = clean.split(',').map(Number);
-                            if (tx > 0 && ty > 0) { diag.push('tap:turnstile@' + tx + ',' + ty); await tap(tx, ty); }
+                            if (bx > 0 && by > 0) { diag.push('tap:button-once@' + bx + ',' + by); await tap(bx, by); }
                         }
                     }
                     cleanup({ url: minted, diag });

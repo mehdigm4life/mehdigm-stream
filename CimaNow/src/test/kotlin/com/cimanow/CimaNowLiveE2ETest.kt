@@ -240,15 +240,19 @@ class CimaNowLiveE2ETest {
         assertTrue(parsedRecs[0].posterUrl!!.contains("%D9%83%D9%88%D9%81%D8%B1"))
 
         // 9. Read-only Android WebView gateway probe invariants
-        val probeDuringCd = CimaNowGatewaySolver.buildReadOnlyGatewayProbeJs(countdownElapsed = false, allowTurnstileTap = true)
+        val probeDuringCd = CimaNowGatewaySolver.buildReadOnlyGatewayProbeJs(countdownElapsed = false)
         assertTrue(probeDuringCd.contains("xqeqjp") && probeDuringCd.contains("OVL:"))
         assertTrue(probeDuringCd.contains("visualViewport"))
         assertTrue(probeDuringCd.contains("ERR:BROWSER") && probeDuringCd.contains("ERR:WAF"))
+        assertTrue(probeDuringCd.contains("ERR:CAPTCHA"))
+        assertTrue(probeDuringCd.contains("g-recaptcha-response") && probeDuringCd.contains("cf-turnstile-response"))
         assertTrue(probeDuringCd.contains("behavior: 'instant'"))
-        assertTrue(probeDuringCd.contains("if (false && countdownDone"))
-        val probeAfterCountdown = CimaNowGatewaySolver.buildReadOnlyGatewayProbeJs(countdownElapsed = true, allowTurnstileTap = false)
-        assertTrue(probeAfterCountdown.contains("if (true && countdownDone"))
+        assertTrue(probeDuringCd.contains("var timedReady = false && countdownDone"))
+        assertFalse(probeDuringCd.contains("removeAttribute('hidden')"))
+        val probeAfterCountdown = CimaNowGatewaySolver.buildReadOnlyGatewayProbeJs(countdownElapsed = true)
+        assertTrue(probeAfterCountdown.contains("var timedReady = true && countdownDone"))
         assertFalse(probeAfterCountdown.contains("hAttr !== 'javascript:void(0);'"))
+        assertFalse(probeAfterCountdown.contains("return 'TS:'"))
     }
 
     @Test
@@ -302,6 +306,8 @@ class CimaNowLiveE2ETest {
         // 3. Dynamic gateway host navigation allowlist
         assertTrue(CimaNowGatewaySolver.isAllowedGatewayNavigation("https://rm.newgateway2027.online/2020/02/blog-post.html/", "rm.newgateway2027.online"))
         assertTrue(CimaNowGatewaySolver.isAllowedGatewayNavigation("https://sub.newgateway2027.online/get-link.php", "rm.newgateway2027.online"))
+        assertTrue(CimaNowGatewaySolver.isAllowedGatewayNavigation("https://www.freex2line.online/2026/01/blog-post.html", "rm.freex2line.online"))
+        assertFalse(CimaNowGatewaySolver.isAllowedGatewayNavigation("https://uk.rs-online.com/web/c/", "rm.freex2line.online"))
         assertFalse(CimaNowGatewaySolver.isAllowedGatewayNavigation("https://fugitivequilt.com/ad", "rm.newgateway2027.online"))
 
         // 4. `CS3IPlayer` Cronet HTTP/2 duplicate `referer`/`Referer` prevention (`mapOf("referer" to link.referer) + link.headers`)
