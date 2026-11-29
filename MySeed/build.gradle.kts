@@ -1,4 +1,4 @@
-version = 6
+version = 7
 
 cloudstream {
     description = "MySeed — بحث وتصفح ومشاهدة وتحميل الأفلام والمسلسلات والحلقات."
