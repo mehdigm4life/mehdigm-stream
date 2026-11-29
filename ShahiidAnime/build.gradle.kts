@@ -44,4 +44,6 @@ dependencies {
         }
     }
     testImplementation("junit:junit:4.13.2")
+    testImplementation("dev.whyoleg.cryptography:cryptography-core:0.5.0")
+    testImplementation("dev.whyoleg.cryptography:cryptography-provider-jdk:0.5.0")
 }
