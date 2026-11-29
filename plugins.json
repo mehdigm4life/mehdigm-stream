@@ -540,5 +540,26 @@
         "url": "https://github.com/mehdigm4life/mehdigm-stream/raw/refs/heads/main/build/AnimeWitcher.cs3",
         "name": "أنمي ويتشر (Anime Witcher)",
         "description": "Anime Witcher — تصفح وابحث عن الأنمي، واستعرض الحلقات ومصادر التشغيل المتاحة."
+    },
+    {
+        "iconUrl": "https://shahiid-anime.net/wp-content/uploads/150638l.jpg",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/mehdigm4life/mehdigm-stream",
+        "fileSize": 82494,
+        "status": 1,
+        "language": "ar",
+        "authors": [
+            "mehdigm4life"
+        ],
+        "tvTypes": [
+            "Anime",
+            "AnimeMovie",
+            "OVA"
+        ],
+        "version": 1,
+        "internalName": "ShahiidAnime",
+        "url": "https://github.com/mehdigm4life/mehdigm-stream/raw/refs/heads/main/build/ShahiidAnime.cs3",
+        "name": "شاهد أنمي (ShahiidAnime)",
+        "description": "شاهد أنمي — البحث والتصفح ومشاهدة وتحميل الأنمي المترجم والمدبلج والأفلام."
     }
 ]
