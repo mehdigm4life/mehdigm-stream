@@ -1654,6 +1654,8 @@ object CimaNowGatewaySolver {
                     let getLinkDone = false;
                     let minted = '';
                     const diag = [];
+                    const targetRoutes = new Map();
+                    const routeOnly = raw => { try { const u = new URL(raw); return u.host + u.pathname; } catch(e) { return String(raw).slice(0, 96); } };
                     ws.onmessage = ev => {
                         const m = JSON.parse(ev.data);
                         if (m.id && pending.has(m.id)) { pending.get(m.id)(m); pending.delete(m.id); }
@@ -1689,6 +1691,21 @@ object CimaNowGatewaySolver {
                                 try { const j = JSON.parse(txt); if (j && j.url) minted = j.url; } catch(e) { if (txt.trim().startsWith('http')) minted = txt.trim(); }
                             }
                         }
+                        try {
+                            const liveTargets = await getJson('http://127.0.0.1:' + port + '/json');
+                            for (const target of liveTargets || []) {
+                                if (target.type !== 'page') continue;
+                                const targetUrl = target.url || '';
+                                if (targetUrl.includes('/watching/') && targetUrl.includes('token=')) minted = targetUrl;
+                                if (target.id !== t.id && targetUrl && targetUrl !== 'about:blank') {
+                                    const route = routeOnly(targetUrl);
+                                    if (targetRoutes.get(target.id) !== route) {
+                                        targetRoutes.set(target.id, route);
+                                        diag.push('popup:' + route);
+                                    }
+                                }
+                            }
+                        } catch(e) {}
                         if (minted) {
                             return cleanup({ url: minted, diag });
                         }
@@ -1701,6 +1718,8 @@ object CimaNowGatewaySolver {
                                 try {
                                     var loc = String(location.href || '');
                                     if (loc.indexOf('/watching/') !== -1 && loc.indexOf('token=') !== -1) return 'URL:' + loc;
+                                    var locRoute = '';
+                                    try { var locUrl = new URL(loc); locRoute = locUrl.host + locUrl.pathname; } catch(e0) {}
                                     var iw = Math.round(window.innerWidth || 412);
                                     var ih = Math.round(window.innerHeight || 915);
                                     var btn = document.getElementById('downloadbtn');
@@ -1758,7 +1777,7 @@ object CimaNowGatewaySolver {
                                             }
                                         }
                                     }
-                                    return 'WAIT:btn=' + (!!btn) + ',h=' + h + ',cd=' + String(countdownText).slice(0, 24) + ',done=' + countdownDone;
+                                    return 'WAIT:btn=' + (!!btn) + ',h=' + h + ',cd=' + String(countdownText).slice(0, 24) + ',done=' + countdownDone + ',loc=' + locRoute;
                                 } catch(e) { return 'ERR:' + e.message; }
                             })()`,
                             returnByValue: true
