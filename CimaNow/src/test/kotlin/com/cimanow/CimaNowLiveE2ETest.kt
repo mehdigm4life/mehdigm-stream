@@ -511,12 +511,10 @@ class CimaNowLiveE2ETest {
     }
 
     private fun assumeNoManualGatewayAccess(trace: List<String>, label: String) {
-        val reason = trace.firstOrNull {
-            it.contains("manual-required", ignoreCase = true) ||
-                it.contains("requires manual interaction", ignoreCase = true)
-        } ?: return
-        println("[E2E][$label] SKIPPED: the gateway requires human verification; watch/download playback was not tested. ${redactUrls(reason)}")
-        assumeTrue("Skipping live media assertions because the gateway requires a human CAPTCHA/interaction", false)
+        val captchaPattern = Regex("manual-required:ERR:CAPTCHA", RegexOption.IGNORE_CASE)
+        val captchaMarker = trace.asSequence().mapNotNull { captchaPattern.find(it)?.value }.firstOrNull() ?: return
+        println("[E2E][$label] SKIPPED: an explicit CAPTCHA prompt blocked live media verification ($captchaMarker). No playback links were validated.")
+        assumeTrue("Skipping live media assertions because the gateway presented an explicit CAPTCHA prompt", false)
     }
 
     private fun redactUrls(message: String): String =

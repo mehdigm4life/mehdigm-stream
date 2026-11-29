@@ -1837,7 +1837,7 @@ object CimaNowGatewaySolver {
                             diag.push(ms + ':' + pv + ':state=' + await readPageState());
                         }
                         if (firstBtnMs > 0 && ms - firstBtnMs >= 12000 && pv.startsWith('WAIT:')) {
-                            diag.push(ms + ':manual-required:button-not-ready:' + pv + ':state=' + await readPageState());
+                            diag.push(ms + ':gateway-not-ready:button-not-ready:' + pv + ':state=' + await readPageState());
                             return cleanup({ url: '', diag });
                         }
                         if (pv.startsWith('URL:')) {
