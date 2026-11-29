@@ -9,7 +9,7 @@ cloudstream {
     language = "ar"
 
     // CI promotes this listing only after live playback and download smoke tests pass.
-    status = 3
+    status = 1
 
     tvTypes = listOf("Anime", "AnimeMovie", "OVA")
     iconUrl = "https://shahiid-anime.net/wp-content/uploads/150638l.jpg"
