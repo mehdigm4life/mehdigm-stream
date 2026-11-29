@@ -9,6 +9,7 @@ class StarDimaPlugin : Plugin() {
     override fun load(context: Context) {
         CfxSolver.attach(context)
 
+        registerExtractorAPI(StarDimaHyperWatchingExtractor())
         registerExtractorAPI(StarDimaLuluStreamExtractor())
         registerExtractorAPI(StarDimaLuluvdoExtractor())
         registerExtractorAPI(SaveFilesExtractor())

@@ -1,6 +1,14 @@
 import org.gradle.api.tasks.bundling.Zip
 
-version = 15
+version = 17
+
+android {
+    namespace = "com.stardima"
+
+    testOptions {
+        unitTests.isReturnDefaultValues = true
+    }
+}
 
 cloudstream {
     description = "StarDima — ستارديما | أفلام ومسلسلات وكرتون مدبلج ومترجم."
@@ -24,4 +32,10 @@ tasks.named<Zip>("make") {
     from("src/main/assets/native") {
         into("native")
     }
+}
+
+dependencies {
+    val testImplementation by configurations
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303")
 }

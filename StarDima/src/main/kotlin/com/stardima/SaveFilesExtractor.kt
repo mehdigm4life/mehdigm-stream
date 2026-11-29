@@ -78,26 +78,52 @@ class SaveFilesExtractor : ExtractorApi() {
             return false
         }
 
-        val m3u8 = M3U8_RE.find(dlText)?.groupValues?.get(1) ?: return false
-        val generated = M3u8Helper.generateM3u8(name, m3u8, embedUrl, headers = m3u8Headers(embedUrl))
-        if (generated.isNotEmpty()) {
-            generated.forEach { callback(it) }
-            return true
+        val mediaUrls = MEDIA_RE.findAll(dlText)
+            .map { it.groupValues[1].replace("\\/", "/").replace("&amp;", "&") }
+            .distinct()
+            .toList()
+        if (mediaUrls.isEmpty()) return false
+
+        var emitted = false
+        for (mediaUrl in mediaUrls) {
+            if (mediaUrl.contains(".m3u8", true)) {
+                val generated = try {
+                    M3u8Helper.generateM3u8(name, mediaUrl, embedUrl, headers = m3u8Headers(embedUrl))
+                } catch (_: Exception) {
+                    emptyList()
+                }
+                if (generated.isNotEmpty()) {
+                    generated.forEach { callback(it) }
+                } else {
+                    // Fallback for gated HLS CDNs when OkHttp cannot validate the master.
+                    callback(
+                        ExtractorLink(
+                            source = mediaUrl,
+                            name = name,
+                            url = mediaUrl,
+                            referer = embedUrl,
+                            quality = -1,
+                            headers = m3u8Headers(embedUrl),
+                            type = ExtractorLinkType.M3U8,
+                        ),
+                    )
+                }
+            } else {
+                callback(
+                    ExtractorLink(
+                        source = name,
+                        name = "$name [Download]",
+                        url = mediaUrl,
+                        referer = embedUrl,
+                        quality = -1,
+                        headers = m3u8Headers(embedUrl),
+                        type = ExtractorLinkType.VIDEO,
+                    ),
+                )
+            }
+            emitted = true
         }
-        // Fallback: emit without the OkHttp-based M3u8Helper validation so the
-        // player (Cronet, browser-like TLS) can fetch gated HLS CDNs itself.
-        callback(
-            ExtractorLink(
-                source = m3u8,
-                name = name,
-                url = m3u8,
-                referer = embedUrl,
-                quality = -1,
-                headers = m3u8Headers(embedUrl),
-                type = ExtractorLinkType.M3U8
-            )
-        )
-        return true
+        return emitted
     }
 
     private fun baseHeaders(cookie: String?): Map<String, String> =
@@ -117,8 +143,11 @@ class SaveFilesExtractor : ExtractorApi() {
     companion object {
         private const val TAG = "StarDimaSaveFiles"
         private const val BROWSER_UA =
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 
-        private val M3U8_RE = Regex("""file:\s*["']([^"']+\.m3u8[^"']*)["']""")
+        private val MEDIA_RE = Regex(
+            """["']?(?:file|src|url)["']?\s*:\s*["']([^"']+\.(?:m3u8|mp4|mkv)(?:\?[^"']*)?)["']""",
+            RegexOption.IGNORE_CASE,
+        )
     }
 }
