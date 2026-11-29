@@ -207,7 +207,7 @@
         "iconUrl": "https://stardima.app/logo.png",
         "apiVersion": 1,
         "repositoryUrl": "https://github.com/mehdigm4life/mehdigm-stream",
-        "fileSize": 4198101,
+        "fileSize": 4226984,
         "status": 1,
         "language": "ar",
         "authors": [
@@ -220,7 +220,7 @@
             "Cartoon",
             "AnimeMovie"
         ],
-        "version": 16,
+        "version": 17,
         "internalName": "StarDima",
         "url": "https://github.com/mehdigm4life/mehdigm-stream/raw/refs/heads/main/build/StarDima.cs3",
         "name": "ستارديما (StarDima)",

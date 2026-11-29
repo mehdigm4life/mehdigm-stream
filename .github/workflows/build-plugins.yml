@@ -6,6 +6,12 @@ on:
     paths:
       - 'CimaCloud/**'
       - 'AnimeDay/**'
+      - 'StarDima/**'
+      - 'plugins.json'
+      - 'build.gradle.kts'
+      - 'settings.gradle.kts'
+      - 'gradle.properties'
+      - '.github/workflows/build-plugins.yml'
 
 permissions:
   contents: write
@@ -26,17 +32,44 @@ jobs:
           java-version: '17'
           cache: 'gradle'
 
-      - name: Configure Android SDK and build plugins
+      - name: Configure Android SDK
         run: |
           chmod +x gradlew
           echo "sdk.dir=$ANDROID_HOME" > local.properties
-          ./gradlew :CimaCloud:clean :CimaCloud:testDebugUnitTest :CimaCloud:make --no-daemon
-          ./gradlew :AnimeDay:clean :AnimeDay:testDebugUnitTest :AnimeDay:make --no-daemon
+
+      - name: Test and build CimaCloud
+        run: ./gradlew :CimaCloud:clean :CimaCloud:testDebugUnitTest :CimaCloud:make --no-daemon
+
+      - name: Test and build AnimeDay
+        run: ./gradlew :AnimeDay:clean :AnimeDay:testDebugUnitTest :AnimeDay:make --no-daemon
+
+      - name: Test StarDima
+        shell: bash
+        run: |
+          set +e
+          ./gradlew :StarDima:clean :StarDima:testDebugUnitTest --no-daemon --console=plain --stacktrace > "$RUNNER_TEMP/stardima-test.log" 2>&1
+          status=$?
+          if [ "$status" -eq 0 ]; then
+            cat "$RUNNER_TEMP/stardima-test.log"
+          else
+            summary=$(grep -Ei '(^e: |error:|exception|assertionerror|expected:|actual:|but was:|failed|failures|what went wrong|could not|execution failed|build failed|task .*failed)' "$RUNNER_TEMP/stardima-test.log" | tail -n 20 | tr '\n' ' ')
+            if [ -z "$summary" ]; then
+              summary=$(tail -n 20 "$RUNNER_TEMP/stardima-test.log" | tr '\n' ' ')
+            fi
+            summary=${summary//'%'/'%25'}
+            summary=${summary//$'\r'/'%0D'}
+            echo "::error title=StarDima test failure::$summary"
+            cat "$RUNNER_TEMP/stardima-test.log"
+          fi
+          exit "$status"
+
+      - name: Build StarDima
+        run: ./gradlew :StarDima:make --no-daemon
 
       - name: Copy artifacts and sync plugins.json fileSize
         run: |
           mkdir -p build
-          for module in CimaCloud AnimeDay; do
+          for module in CimaCloud AnimeDay StarDima; do
             if [ -f "$module/build/$module.cs3" ]; then
               cp -f "$module/build/$module.cs3" "build/$module.cs3"
             else
@@ -49,7 +82,7 @@ jobs:
           with open("plugins.json", "r", encoding="utf-8") as fh:
               txt = fh.read()
           new_txt = txt
-          for mod in ("CimaCloud", "AnimeDay"):
+          for mod in ("CimaCloud", "AnimeDay", "StarDima"):
               p = f"build/{mod}.cs3"
               if not os.path.exists(p):
                   continue
@@ -69,9 +102,9 @@ jobs:
         run: |
           git config --local user.email "github-actions[bot]@users.noreply.github.com"
           git config --local user.name "github-actions[bot]"
-          git add -f build/CimaCloud.cs3 build/AnimeDay.cs3 plugins.json
+          git add -f build/CimaCloud.cs3 build/AnimeDay.cs3 build/StarDima.cs3 plugins.json
           if ! git diff --cached --quiet; then
-            git commit -m "🤖 Build plugins (CimaCloud, AnimeDay) [skip ci]"
+            git commit -m "🤖 Build plugins (CimaCloud, AnimeDay, StarDima) [skip ci]"
             git pull --rebase origin "$GITHUB_REF_NAME" || true
             git push
           fi
