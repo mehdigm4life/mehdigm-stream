@@ -1611,6 +1611,7 @@ object CimaNowGatewaySolver {
                 const args = [
                     '--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage',
                     '--no-first-run', '--no-default-browser-check', '--disable-gpu',
+                    '--disable-popup-blocking', // Match Android WebView's javaScriptCanOpenWindowsAutomatically=true.
                     '--user-data-dir=' + profDir,
                     '--disable-blink-features=AutomationControlled',
                     '--window-size=412,915',
@@ -1786,7 +1787,26 @@ object CimaNowGatewaySolver {
                         if (!firstBtnMs && (pv.includes('btn=true') || pv.includes(':HASBTN') || pv.startsWith('BTN:'))) {
                             firstBtnMs = ms;
                         }
-                        if (ms % 6000 === 0) diag.push(ms + ':' + pv);
+                        if (ms % 6000 === 0) {
+                            const state = await send('Runtime.evaluate', {
+                                expression: `(function(){
+                                    try {
+                                        var b = document.getElementById('downloadbtn');
+                                        var c = document.getElementById('countdown');
+                                        var loc = '';
+                                        try { var u = new URL(String(location.href || '')); loc = u.host + u.pathname; } catch(e0) {}
+                                        var href = b ? String(b.getAttribute('href') || '') : '';
+                                        var cs = b ? getComputedStyle(b) : null;
+                                        var r = b ? b.getBoundingClientRect() : null;
+                                        var kind = href.indexOf('javascript:') === 0 ? 'javascript' : (href === '#' ? 'hash' : (href.indexOf('/watching/') !== -1 ? 'watching' : (href ? 'other' : 'empty')));
+                                        return JSON.stringify({loc:loc, button:b ? {tag:b.tagName, text:String(b.innerText || b.textContent || '').trim().slice(0,20), href:kind, disabled:!!b.disabled, display:cs.display, visibility:cs.visibility, pointerEvents:cs.pointerEvents, opacity:cs.opacity, rect:r ? [Math.round(r.x),Math.round(r.y),Math.round(r.width),Math.round(r.height)] : null, clickHandler:!!b.onclick || !!b.getAttribute('onclick')} : null, countdown:c ? {text:String(c.innerText || c.textContent || '').trim().slice(0,24), display:getComputedStyle(c).display} : null});
+                                    } catch(e) { return 'stateError'; }
+                                })()`,
+                                returnByValue: true
+                            });
+                            const stateValue = (state && state.result && state.result.result && state.result.result.value) ? String(state.result.result.value) : '';
+                            diag.push(ms + ':' + pv + ':state=' + stateValue);
+                        }
                         if (pv.startsWith('URL:')) {
                             return cleanup({ url: pv.slice(4), diag });
                         } else if (pv.startsWith('OVL:') && ms - lastOvlClick >= 500) {
