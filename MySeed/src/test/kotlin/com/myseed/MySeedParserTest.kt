@@ -1,5 +1,6 @@
 package com.myseed
 
+import org.json.JSONObject
 import org.jsoup.Jsoup
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -575,6 +576,57 @@ class MySeedParserTest {
     }
 
     @Test
+    fun watchQualitySelectorsAndAjaxServerListsStayBoundToTheirActualQuality() {
+        val watchUrl = "$base/film-alpha-2026/watch/"
+        val document = Jsoup.parse(
+            """
+            <script>
+              const myseedPlayer = { psot_id: 9274, csrf__token: "csrf-quality-token" };
+            </script>
+            <div class="watch-quality-selector">
+              <button data-quality="480">480p</button>
+              <button data-quality="720">720p</button>
+              <button data-quality="1080">1080p</button>
+            </div>
+            <ul class="servers__list">
+              <li data-server="0" data-post="9274" data-qu="480">سيرفر ماي سيد المباشر</li>
+            </ul>
+            <section class="download-quality" data-quality="360">
+              <h3>تحميل 360p</h3>
+            </section>
+            """.trimIndent(),
+            watchUrl
+        )
+
+        val state = MySeedParser.parseWatchPlaybackState(document, watchUrl)
+
+        assertEquals(listOf(480, 720, 1080), state.availableQualities)
+        assertEquals(
+            mapOf("post_id" to "9274", "quality" to "1080", "csrf_token" to "csrf-quality-token"),
+            MySeedParser.qualityServersRequestData(1080, state)
+        )
+
+        val qualityHtml = """
+            <ul class="servers__list">
+              <li data-server="0" data-post="9274" data-qu="720" data-server-name="سيرفر ماي سيد المباشر"
+                  data-link="$base/vids.php?t=player-token-720"></li>
+              <li data-server="1" data-post="9274" data-qu="720" data-server-name="سيرفر 1"></li>
+              <li data-server="2" data-post="9274" data-qu="480" data-server-name="سيرفر 2"></li>
+            </ul>
+        """.trimIndent()
+        val choices = MySeedParser.parseWatchQualityServerChoices(qualityHtml, watchUrl, 720)
+
+        assertEquals(listOf("0", "1"), choices.map { it.serverId })
+        assertTrue(choices.all { it.quality == 720 && it.postId == "9274" })
+        assertTrue(choices.first().isDirectServer)
+        assertEquals("https://m.myseed.tv/vids.php?t=player-token-720", choices.first().url)
+        assertEquals(
+            mapOf("post_id" to "9274", "quality" to "720", "server" to "1", "csrf_token" to "csrf-quality-token"),
+            MySeedParser.watchServerRequestData(choices.last(), state)
+        )
+    }
+
+    @Test
     fun directMediaParserInfersQualityFromUnlabeledMediaUrls() {
         val gatewayUrl = "https://d.myseed.tv/player-gateway.php?id=quality-test"
         val html = """
@@ -830,6 +882,125 @@ class MySeedParserTest {
         assertEquals("Live page should expose its four selectable watch providers.\n$report", 4, visibleProviders.size)
         assertEquals("Live page should yield exactly four distinct valid provider targets.\n$report", 4, recognizedTargets.map { it.url }.distinct().size)
         assertTrue("Parser returned an invalid internal player route.\n$report", options.filter { MySeedParser.isInternalPlayerUrl(it.url) }.all { MySeedParser.isMySeedPlayerTarget(it.url) })
+    }
+
+    @Test
+    fun liveMovieAndSeriesExposeQualitySpecificWatchAndDownloadServers() {
+        val userAgent = "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+        val samples = listOf(
+            Triple(
+                "$base/%d9%81%d9%8a%d9%84%d9%85-7-%d8%af%d9%88%d8%ac%d8%b2-2026/",
+                "7 دوجز",
+                "فيلم"
+            ),
+            Triple(
+                "$base/%d9%85%d8%b3%d9%84%d8%b3%d9%84-%d8%b9%d9%86%d8%a8%d8%b1-%d8%a7%d9%84%d9%85%d9%88%d8%aa-s1-eps1/",
+                "عنبر الموت",
+                "مسلسل"
+            )
+        )
+
+        for ((contentUrl, expectedTitle, kind) in samples) {
+            val watchUrl = "$contentUrl/watch/"
+            val downloadUrl = "$contentUrl/download/"
+            val session = Jsoup.newSession()
+            val watchResponse = try {
+                session.newRequest(watchUrl)
+                    .userAgent(userAgent)
+                    .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+                    .header("Accept-Language", "ar,en-US;q=0.9,en;q=0.8")
+                    .referrer("$base/")
+                    .timeout(45_000)
+                    .ignoreHttpErrors(true)
+                    .execute()
+            } catch (error: Exception) {
+                throw AssertionError("Live MySeed $kind watch page request failed: ${error.javaClass.simpleName}: ${error.message}")
+            }
+            val watchDocument = watchResponse.parse()
+            val state = MySeedParser.parseWatchPlaybackState(watchDocument, watchUrl)
+            val reportPrefix = "kind=$kind status=${watchResponse.statusCode()} title=${watchDocument.title()} qualities=${state.availableQualities} postIdPresent=${state.postId != null} csrfPresent=${state.csrfToken != null}"
+            assertTrue("Live MySeed $kind watch page was unavailable. $reportPrefix", watchResponse.statusCode() in 200..299)
+            assertTrue("Live MySeed $kind page title did not match the selected content. $reportPrefix", watchDocument.title().contains(expectedTitle, ignoreCase = true))
+            assertTrue("Watch page did not expose 480p, 720p, and 1080p choices. $reportPrefix", state.availableQualities.containsAll(listOf(480, 720, 1080)))
+            assertTrue("Watch page did not expose the post ID and CSRF token. $reportPrefix", !state.postId.isNullOrBlank() && !state.csrfToken.isNullOrBlank())
+
+            for (quality in state.availableQualities) {
+                val qualityData = MySeedParser.qualityServersRequestData(quality, state)
+                    ?: throw AssertionError("Could not build the ${quality}p quality-server request. $reportPrefix")
+                val qualityResponse = try {
+                    session.newRequest("$base/get__quality__servers/")
+                        .method(org.jsoup.Connection.Method.POST)
+                        .data(qualityData)
+                        .userAgent(userAgent)
+                        .header("Accept", "application/json, text/javascript, */*; q=0.01")
+                        .header("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
+                        .header("X-Requested-With", "XMLHttpRequest")
+                        .header("Origin", base)
+                        .referrer(watchUrl)
+                        .timeout(45_000)
+                        .ignoreHttpErrors(true)
+                        .execute()
+                } catch (error: Exception) {
+                    throw AssertionError("MySeed $kind ${quality}p server-list request failed: ${error.javaClass.simpleName}: ${error.message}. $reportPrefix")
+                }
+                val qualityJson = runCatching { JSONObject(qualityResponse.body()) }.getOrNull()
+                assertTrue(
+                    "MySeed $kind ${quality}p server list was rejected (HTTP ${qualityResponse.statusCode()}, message=${qualityJson?.optString("message")}). $reportPrefix",
+                    qualityResponse.statusCode() in 200..299 && qualityJson?.optString("type") == "success"
+                )
+                val qualityHtml = qualityJson?.optString("html").orEmpty()
+                val serverChoices = MySeedParser.parseWatchQualityServerChoices(qualityHtml, watchUrl, quality)
+                assertTrue("MySeed returned no actual server choices for ${quality}p. $reportPrefix", serverChoices.isNotEmpty())
+                assertTrue("MySeed mixed another resolution into the ${quality}p server list. $reportPrefix", serverChoices.all { it.quality == quality })
+
+                var resolvedTargets = 0
+                for (choice in serverChoices) {
+                    val serverData = MySeedParser.watchServerRequestData(choice, state)
+                        ?: throw AssertionError("Could not build the ${quality}p server ${choice.serverId} request. $reportPrefix")
+                    val serverResponse = try {
+                        session.newRequest("$base/get__watch__server/")
+                            .method(org.jsoup.Connection.Method.POST)
+                            .data(serverData)
+                            .userAgent(userAgent)
+                            .header("Accept", "application/json, text/javascript, */*; q=0.01")
+                            .header("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
+                            .header("X-Requested-With", "XMLHttpRequest")
+                            .header("Origin", base)
+                            .referrer(watchUrl)
+                            .timeout(45_000)
+                            .ignoreHttpErrors(true)
+                            .execute()
+                    } catch (error: Exception) {
+                        throw AssertionError("MySeed $kind ${quality}p server ${choice.serverId} request failed: ${error.javaClass.simpleName}: ${error.message}. $reportPrefix")
+                    }
+                    val serverJson = runCatching { JSONObject(serverResponse.body()) }.getOrNull()
+                    val rawTarget = serverJson?.optString("server")?.takeIf { it.isNotBlank() && it != "null" }
+                    val resolvedTarget = rawTarget?.let { MySeedParser.resolvePlayerTarget(it, watchUrl) }
+                    if (serverResponse.statusCode() in 200..299 && serverJson?.optString("type") == "success" && !resolvedTarget.isNullOrBlank()) {
+                        resolvedTargets++
+                    }
+                }
+                assertTrue("None of the actual ${quality}p server IDs returned a player target. $reportPrefix", resolvedTargets > 0)
+            }
+
+            val downloadResponse = try {
+                session.newRequest(downloadUrl)
+                    .userAgent(userAgent)
+                    .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+                    .header("Accept-Language", "ar,en-US;q=0.9,en;q=0.8")
+                    .referrer(contentUrl)
+                    .timeout(45_000)
+                    .ignoreHttpErrors(true)
+                    .execute()
+            } catch (error: Exception) {
+                throw AssertionError("Live MySeed $kind download page request failed: ${error.javaClass.simpleName}: ${error.message}")
+            }
+            val downloadDocument = downloadResponse.parse()
+            val downloadOptions = MySeedParser.parseDownloadServers(downloadDocument, downloadUrl)
+            val downloadQualities = downloadOptions.mapNotNull { it.quality }.toSet()
+            assertTrue("Download page exposed no server links for one or more listed qualities: $downloadQualities. $reportPrefix", downloadResponse.statusCode() in 200..299 && downloadQualities.containsAll(listOf(360, 480, 720, 1080)))
+            assertTrue("Download links were not decoded to their real destinations. $reportPrefix", downloadOptions.all { !it.url.contains("/l/") && !it.url.contains("m.myseed.tv", ignoreCase = true) })
+        }
     }
 
     @Test
