@@ -63,6 +63,21 @@ class MySeed : MainAPI() {
         )
     }
 
+    private data class MySeedAjaxResult(
+        val json: JSONObject,
+        val playbackState: MySeedWatchPlaybackState
+    )
+
+    private data class MySeedResolvedServer(
+        val url: String,
+        val playbackState: MySeedWatchPlaybackState
+    )
+
+    private data class MySeedQualityServerResult(
+        val choices: List<MySeedWatchServerChoice>,
+        val playbackState: MySeedWatchPlaybackState
+    )
+
     override var name = "MySeed (ماي سيد)"
     override var mainUrl = BASE_URL
     override var lang = "ar"
@@ -331,7 +346,7 @@ class MySeed : MainAPI() {
 
         val watchDocument = getDocument(watchUrl, contentUrl)
         val watchOptions = watchDocument?.let { MySeedParser.parseWatchServers(it, watchUrl) }.orEmpty()
-        val playbackState = watchDocument?.let { MySeedParser.parseWatchPlaybackState(it, watchUrl) }
+        var playbackState = watchDocument?.let { MySeedParser.parseWatchPlaybackState(it, watchUrl) }
         var found = false
         val resolvedDirectQualities = mutableSetOf<Int?>()
         for (option in watchOptions) {
@@ -342,15 +357,15 @@ class MySeed : MainAPI() {
             }
         }
 
-        // The page may expose the direct server as a quality selector without a data-link.
-        // Resolve every still-unhandled quality; picking only the first choice silently limited
-        // playback to the page's default (usually 480p).
+        // Resolve any direct choices already present in the watch HTML first.
         val directChoices = playbackState?.let { state ->
             MySeedParser.unresolvedDirectServerChoices(state, resolvedDirectQualities)
         }.orEmpty()
         for (directChoice in directChoices) {
             val directUrl = directChoice.url ?: playbackState?.let { state ->
-                requestMySeedDirectServerUrl(directChoice, state, watchUrl)
+                val resolved = requestMySeedServerUrl(directChoice, state, watchUrl) ?: return@let null
+                playbackState = resolved.playbackState
+                resolved.url
             }
             if (!directUrl.isNullOrBlank()) {
                 val directOption = MySeedServerOption(
@@ -361,6 +376,32 @@ class MySeed : MainAPI() {
                 if (resolveServerOption(directOption, watchUrl, "مشاهدة", false, subtitleCallback, callback, emitted, visited)) {
                     found = true
                     resolvedDirectQualities += directOption.quality
+                }
+            }
+        }
+
+        // MySeed renders only the selected watch quality in the initial HTML. Fetch the actual
+        // server list for every quality advertised by the watch page, then resolve each server ID.
+        val availableWatchQualities = playbackState?.availableQualities.orEmpty()
+        for (quality in availableWatchQualities) {
+            val currentState = playbackState ?: break
+            val qualityResult = requestMySeedQualityServerChoices(quality, currentState, watchUrl) ?: continue
+            playbackState = qualityResult.playbackState
+            for (choice in qualityResult.choices) {
+                if (choice.quality != null && choice.quality != quality) continue
+                val activeChoice = choice.copy(quality = quality)
+                var targetUrl = activeChoice.url
+                if (targetUrl.isNullOrBlank()) {
+                    val resolved = requestMySeedServerUrl(activeChoice, playbackState ?: currentState, watchUrl)
+                        ?: continue
+                    playbackState = resolved.playbackState
+                    targetUrl = resolved.url
+                }
+                val usableTarget = targetUrl?.takeIf(String::isNotBlank) ?: continue
+                val option = MySeedServerOption(activeChoice.name, quality, usableTarget)
+                if (resolveServerOption(option, watchUrl, "مشاهدة", false, subtitleCallback, callback, emitted, visited)) {
+                    found = true
+                    if (activeChoice.isDirectServer) resolvedDirectQualities += quality
                 }
             }
         }
@@ -458,45 +499,97 @@ class MySeed : MainAPI() {
         return extracted || emitted.size > before
     }
 
-    private suspend fun requestMySeedDirectServerUrl(
-        initialChoice: MySeedWatchServerChoice,
+    private suspend fun requestMySeedQualityServerChoices(
+        quality: Int,
         initialState: MySeedWatchPlaybackState,
         watchUrl: String
-    ): String? {
+    ): MySeedQualityServerResult? {
+        val ajax = postMySeedAjax(
+            endpoint = "$mainUrl/get__quality__servers/",
+            initialState = initialState,
+            watchUrl = watchUrl
+        ) { state -> MySeedParser.qualityServersRequestData(quality, state) } ?: return null
+        val activeServerUrl = ajax.json.optString("server").takeIf { it.isNotBlank() && it != "null" }
+        val html = ajax.json.optString("html").takeIf { it.isNotBlank() && it != "null" }
+        val choices = if (!html.isNullOrBlank()) {
+            MySeedParser.parseWatchQualityServerChoices(html, watchUrl, quality, activeServerUrl)
+        } else {
+            emptyList()
+        }
+        val resolvedActiveServer = activeServerUrl?.let { MySeedParser.resolvePlayerTarget(it, watchUrl) }
+        val options = if (choices.isEmpty() && !resolvedActiveServer.isNullOrBlank()) {
+            listOf(MySeedWatchServerChoice(
+                name = "سيرفر ماي سيد المباشر",
+                serverId = "0",
+                quality = quality,
+                url = resolvedActiveServer,
+                isDirectServer = true,
+                postId = ajax.playbackState.postId
+            ))
+        } else {
+            choices
+        }
+        if (options.isEmpty()) {
+            Log.i(TAG, "MySeed returned no server choices for the requested ${quality}p watch quality")
+        }
+        return MySeedQualityServerResult(options, ajax.playbackState)
+    }
+
+    private suspend fun requestMySeedServerUrl(
+        choice: MySeedWatchServerChoice,
+        initialState: MySeedWatchPlaybackState,
+        watchUrl: String
+    ): MySeedResolvedServer? {
+        val ajax = postMySeedAjax(
+            endpoint = "$mainUrl/get__watch__server/",
+            initialState = initialState,
+            watchUrl = watchUrl
+        ) { state ->
+            val refreshedChoice = MySeedParser.refreshedServerChoice(choice, state)
+            MySeedParser.watchServerRequestData(refreshedChoice, state)
+        } ?: return null
+        val server = ajax.json.optString("server").takeIf { it.isNotBlank() && it != "null" }
+            ?: return null
+        val url = MySeedParser.resolvePlayerTarget(server, watchUrl)
+        if (url.isNullOrBlank()) {
+            Log.i(TAG, "MySeed server ${choice.serverId} returned an invalid player target for ${choice.quality}p")
+            return null
+        }
+        return MySeedResolvedServer(url, ajax.playbackState)
+    }
+
+    private suspend fun postMySeedAjax(
+        endpoint: String,
+        initialState: MySeedWatchPlaybackState,
+        watchUrl: String,
+        requestData: (MySeedWatchPlaybackState) -> Map<String, String>?
+    ): MySeedAjaxResult? {
         var state = initialState
-        var choice = initialChoice
         repeat(2) { attempt ->
-            val payload = MySeedParser.directServerRequestData(choice, state) ?: run {
-                Log.i(TAG, "MySeed direct server is missing its playback token or server metadata")
+            val payload = requestData(state) ?: run {
+                Log.i(TAG, "MySeed AJAX request is missing playback token or server metadata")
                 return null
             }
             val response = try {
-                app.post(
-                    "$mainUrl/get__watch__server/",
-                    data = payload,
-                    headers = AJAX_HEADERS,
-                    referer = watchUrl
-                )
+                app.post(endpoint, data = payload, headers = AJAX_HEADERS, referer = watchUrl)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
-                Log.i(TAG, "MySeed direct server request failed: ${error.message}")
+                Log.i(TAG, "MySeed AJAX request failed: ${error.message}")
                 return null
             }
             val result = runCatching { JSONObject(response.text) }.getOrNull()
-            val server = result?.optString("server")?.takeIf { it.isNotBlank() && it != "null" }
-            if (response.isSuccessful && result?.optString("type") == "success" && server != null) {
-                return MySeedParser.resolvePlayerTarget(server, watchUrl)
+            if (response.isSuccessful && result?.optString("type") == "success") {
+                return MySeedAjaxResult(result, state)
             }
 
             val unauthorized = result?.optString("message").equals("unauthorized request", ignoreCase = true)
             if (attempt == 0 && unauthorized) {
                 val freshDocument = getFreshDocument(watchUrl, "$mainUrl/") ?: return null
                 state = MySeedParser.parseWatchPlaybackState(freshDocument, watchUrl)
-                choice = MySeedParser.refreshedServerChoice(initialChoice, state)
                 return@repeat
             }
-            Log.i(TAG, "MySeed direct server endpoint returned HTTP ${response.code} or an invalid response")
+            Log.i(TAG, "MySeed AJAX ${endpoint.substringAfterLast('/')} returned HTTP ${response.code} or an invalid response")
             return null
         }
         return null
@@ -760,13 +853,15 @@ internal data class MySeedWatchServerChoice(
     val serverId: String,
     val quality: Int?,
     val url: String?,
-    val isDirectServer: Boolean
+    val isDirectServer: Boolean,
+    val postId: String? = null
 )
 
 internal data class MySeedWatchPlaybackState(
     val postId: String?,
     val csrfToken: String?,
-    val serverChoices: List<MySeedWatchServerChoice>
+    val serverChoices: List<MySeedWatchServerChoice>,
+    val availableQualities: List<Int> = emptyList()
 )
 
 internal enum class MySeedDirectMediaKind {
@@ -1210,11 +1305,16 @@ internal object MySeedParser {
             ?: document.select("input[name]").firstOrNull { it.attr("name").contains("csrf", ignoreCase = true) }
                 ?.attr("value")?.takeIf(String::isNotBlank)
         val postId = postIdPattern.find(source)?.groupValues?.getOrNull(1)
-            ?: document.selectFirst("[data-post-id], [data-post_id]")
-                ?.let { it.attr("data-post-id").ifBlank { it.attr("data-post_id") } }
-                ?.takeIf(String::isNotBlank)
+            ?: document.selectFirst("[data-post-id], [data-post_id], [data-post]")
+                ?.let {
+                    listOf("data-post-id", "data-post_id", "data-post")
+                        .firstNotNullOfOrNull { key -> it.attr(key).takeIf(String::isNotBlank) }
+                }
 
-        val choices = document.select("li[data-server]").mapNotNull { element ->
+        val choices = document.select(
+            "li[data-server], [data-server][data-post], [data-server][data-qu], [data-server][data-quality], " +
+                "[data-server][data-link], [data-server][data-url], [data-server][data-src]"
+        ).mapNotNull { element ->
             val serverId = element.attr("data-server").trim().takeIf(String::isNotBlank) ?: return@mapNotNull null
             val context = elementContext(element)
             val rawName = listOf(
@@ -1226,11 +1326,12 @@ internal object MySeedParser {
             }.orEmpty()
             val rawLink = listOf(element.attr("data-link"), element.attr("data-url"), element.attr("data-src"))
                 .firstOrNull(String::isNotBlank)
-                ?: element.selectFirst("a[href], [data-link]")?.let { nested ->
-                    listOf(nested.attr("data-link"), nested.attr("href")).firstOrNull(String::isNotBlank)
+                ?: element.selectFirst("a[href], [data-link], [data-url], [data-src]")?.let { nested ->
+                    listOf("data-link", "data-url", "data-src", "href")
+                        .firstNotNullOfOrNull { key -> nested.attr(key).takeIf(String::isNotBlank) }
                 }.orEmpty()
             val url = rawLink.takeIf(String::isNotBlank)?.let { resolvePlayerTarget(it, pageUrl) }
-            val isDirect = serverId == "0" ||
+            val isDirect = serverId == "0" || element.attr("data-direct-arabseed") == "1" ||
                 rawName.contains("مباشر") || rawName.contains("direct", ignoreCase = true) ||
                 url?.let(::isMySeedDirectServerUrl) == true
             val name = rawName.ifBlank { if (isDirect) "سيرفر ماي سيد المباشر" else "سيرفر $serverId" }
@@ -1239,16 +1340,89 @@ internal object MySeedParser {
                 element.attr("data-qu"), element.attr("data-quality"), context,
                 element.parents().take(3).joinToString(" ") { it.attr("data-quality") }
             ).joinToString(" ")
+            val choicePostId = listOf("data-post", "data-post-id", "data-post_id")
+                .firstNotNullOfOrNull { key -> element.attr(key).takeIf(String::isNotBlank) }
             MySeedWatchServerChoice(
                 name = name.take(80),
                 serverId = serverId,
                 quality = qualityFromText(qualityContext),
                 url = url,
-                isDirectServer = isDirect
+                isDirectServer = isDirect,
+                postId = choicePostId
             )
-        }.distinctBy { Triple(it.serverId, it.quality, it.url) }
+        }.distinctBy { listOf(it.serverId, it.quality.toString(), it.url.orEmpty(), it.postId.orEmpty()).joinToString("\u0000") }
 
-        return MySeedWatchPlaybackState(postId, csrfToken, choices)
+        val availableQualities = (parseAvailableWatchQualities(document) + choices.mapNotNull { it.quality })
+            .distinct()
+        return MySeedWatchPlaybackState(postId, csrfToken, choices, availableQualities)
+    }
+
+    /** Extract only quality choices rendered in the watch UI, not download-page sections. */
+    private fun parseAvailableWatchQualities(document: Document): List<Int> {
+        val candidates = document.select(
+            "[data-quality], [data-qu], [data-qual], [data-quality-id], [data-resolution], [data-res], " +
+                "[class*=quality], [id*=quality], [class*=resolution], [id*=resolution]"
+        )
+        val qualities = LinkedHashSet<Int>()
+        for (element in candidates) {
+            val lineage = sequenceOf(element).plus(element.parents().asSequence().take(5))
+            if (lineage.any { node ->
+                    Regex("(?i)(download|تحميل)").containsMatchIn("${node.id()} ${node.className()} ${node.attr("data-route")}")
+                }
+            ) continue
+
+            for (attribute in listOf("data-quality", "data-qu", "data-qual", "data-quality-id", "data-resolution", "data-res")) {
+                qualities += qualityValues(element.attr(attribute))
+            }
+            val hasQualityData = listOf(
+                "data-quality", "data-qu", "data-qual", "data-quality-id", "data-resolution", "data-res"
+            ).any(element::hasAttr)
+            val selectorHint = "${element.id()} ${element.className()} ${element.attr("role")} ${element.attr("onclick")}"
+            if (hasQualityData || Regex("(?i)(quality|qulity|resolution|جودة)").containsMatchIn(selectorHint)) {
+                qualities += qualityValues(element.ownText())
+                qualities += qualityValues(element.text())
+            }
+        }
+        return qualities.toList()
+    }
+
+    /** Parse the server list returned by /get__quality__servers/ for one requested quality. */
+    fun parseWatchQualityServerChoices(
+        html: String,
+        pageUrl: String,
+        requestedQuality: Int,
+        activeServerUrl: String? = null
+    ): List<MySeedWatchServerChoice> {
+        if (requestedQuality <= 0 || html.isBlank()) return emptyList()
+        val document = org.jsoup.Jsoup.parse(html, pageUrl)
+        val state = parseWatchPlaybackState(document, pageUrl)
+        val resolvedActiveServer = activeServerUrl?.takeIf(String::isNotBlank)
+            ?.let { resolvePlayerTarget(it, pageUrl) }
+        val activeServerId = document.selectFirst("li.active[data-server]")?.attr("data-server")
+            ?.takeIf(String::isNotBlank)
+            ?: state.serverChoices.firstOrNull { it.quality == null || it.quality == requestedQuality }?.serverId
+
+        if (state.serverChoices.isNotEmpty()) {
+            return state.serverChoices.mapNotNull { choice ->
+                if (choice.quality != null && choice.quality != requestedQuality) return@mapNotNull null
+                val url = choice.url ?: resolvedActiveServer?.takeIf { choice.serverId == activeServerId }
+                choice.copy(quality = requestedQuality, url = url, postId = choice.postId ?: state.postId)
+            }
+        }
+
+        return parseWatchServers(document, pageUrl).mapIndexedNotNull { index, option ->
+            if (option.quality != null && option.quality != requestedQuality) return@mapIndexedNotNull null
+            val url = option.url ?: resolvedActiveServer?.takeIf { index == 0 }
+            MySeedWatchServerChoice(
+                name = option.name,
+                serverId = index.toString(),
+                quality = requestedQuality,
+                url = url,
+                isDirectServer = isMySeedDirectServerUrl(url ?: "") ||
+                    option.name.contains("مباشر") || option.name.contains("direct", ignoreCase = true),
+                postId = state.postId
+            )
+        }
     }
 
     fun unresolvedDirectServerChoices(
@@ -1281,11 +1455,27 @@ internal object MySeedParser {
         )
     }
 
-    fun directServerRequestData(
-        choice: MySeedWatchServerChoice,
+    fun qualityServersRequestData(
+        quality: Int,
         state: MySeedWatchPlaybackState
     ): Map<String, String>? {
         val postId = state.postId?.takeIf(String::isNotBlank) ?: return null
+        val csrfToken = state.csrfToken?.takeIf(String::isNotBlank) ?: return null
+        if (quality <= 0) return null
+        return mapOf(
+            "post_id" to postId,
+            "quality" to quality.toString(),
+            "csrf_token" to csrfToken
+        )
+    }
+
+    fun watchServerRequestData(
+        choice: MySeedWatchServerChoice,
+        state: MySeedWatchPlaybackState
+    ): Map<String, String>? {
+        val postId = choice.postId?.takeIf(String::isNotBlank)
+            ?: state.postId?.takeIf(String::isNotBlank)
+            ?: return null
         val csrfToken = state.csrfToken?.takeIf(String::isNotBlank) ?: return null
         val quality = choice.quality?.takeIf { it > 0 }?.toString() ?: return null
         return mapOf(
@@ -1295,6 +1485,12 @@ internal object MySeedParser {
             "csrf_token" to csrfToken
         )
     }
+
+    /** Kept as a compatibility alias for callers that only need the direct server. */
+    fun directServerRequestData(
+        choice: MySeedWatchServerChoice,
+        state: MySeedWatchPlaybackState
+    ): Map<String, String>? = watchServerRequestData(choice, state)
 
     fun extractMySeedPlayerGateway(html: String, pageUrl: String): String? {
         val document = org.jsoup.Jsoup.parse(html, pageUrl)
@@ -1479,11 +1675,17 @@ internal object MySeedParser {
         return result.values.toList()
     }
 
-    fun qualityFromText(value: String): Int? {
+    fun qualityFromText(value: String): Int? = qualityValues(value).firstOrNull()
+
+    private fun qualityValues(value: String): List<Int> {
         val text = normalizeDigits(value).lowercase(Locale.ROOT)
-        if (Regex("(?<![a-z0-9])4k(?![a-z0-9])").containsMatchIn(text)) return 2160
-        return Regex("(?<!\\d)(2160|1440|1080|720|540|480|360|240)\\s*p?(?!\\d)")
-            .find(text)?.groupValues?.getOrNull(1)?.toIntOrNull()
+        val values = LinkedHashSet<Int>()
+        if (Regex("(?<![a-z0-9])4k(?![a-z0-9])").containsMatchIn(text)) values += 2160
+        Regex("(?<!\\d)(2160|1440|1080|720|540|480|360|240)\\s*p?(?!\\d)")
+            .findAll(text)
+            .mapNotNull { it.groupValues.getOrNull(1)?.toIntOrNull() }
+            .forEach(values::add)
+        return values.toList()
     }
 
     /** MySeed's legacy /video/<post-id>.mp4 route serves an HTML page, not a media stream. */
