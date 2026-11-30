@@ -92,36 +92,6 @@ object EgyDeadPrefs {
             }
         }
 
-    var cfClearance: String?
-        get() = prefs?.getString(KEY_CF_CLEARANCE, null)?.takeIf { it.isNotBlank() }
-        set(value) {
-            prefs?.edit()?.apply {
-                if (value.isNullOrBlank()) remove(KEY_CF_CLEARANCE)
-                else putString(KEY_CF_CLEARANCE, value)
-                apply()
-            }
-        }
-
-    var savedCookieHeader: String?
-        get() = prefs?.getString(KEY_SAVED_COOKIE_HEADER, null)?.takeIf { it.isNotBlank() }
-        set(value) {
-            prefs?.edit()?.apply {
-                if (value.isNullOrBlank()) remove(KEY_SAVED_COOKIE_HEADER)
-                else putString(KEY_SAVED_COOKIE_HEADER, value)
-                apply()
-            }
-        }
-
-    var savedUserAgent: String?
-        get() = prefs?.getString(KEY_CF_UA, null)?.takeIf { it.isNotBlank() }
-        set(value) {
-            prefs?.edit()?.apply {
-                if (value.isNullOrBlank()) remove(KEY_CF_UA)
-                else putString(KEY_CF_UA, value)
-                apply()
-            }
-        }
-
     var savedWorkingProxies: List<String>
         get() = prefs?.getString(KEY_WORKING_PROXIES, null)
             ?.split(',')
@@ -137,11 +107,15 @@ object EgyDeadPrefs {
             }
         }
 
-    fun clearCookies() {
-        cfClearance = null
-        savedCookieHeader = null
-        savedUserAgent = null
-        savedWorkingProxies = emptyList()
+    /** Removes legacy persisted clearance/session values without touching proxy configuration. */
+    fun clearStoredCookieCredentials() {
+        prefs?.edit()
+            ?.remove(KEY_CF_CLEARANCE)
+            ?.remove(KEY_SAVED_COOKIE_HEADER)
+            ?.remove(KEY_CF_UA)
+            ?.apply()
         EgyDeadPrefsEncoder.clear()
     }
+
+    fun clearCookies() = clearStoredCookieCredentials()
 }

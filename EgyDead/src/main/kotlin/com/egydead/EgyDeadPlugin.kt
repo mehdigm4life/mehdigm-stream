@@ -20,6 +20,8 @@ import com.lagradost.cloudstream3.plugins.Plugin
 class EgyDeadPlugin : Plugin() {
     override fun load(context: Context) {
         EgyDeadPrefs.init(context)
+        // Drop cookie values persisted by older releases; the live WebView cookie jar is authoritative.
+        EgyDeadPrefs.clearStoredCookieCredentials()
 
         // Register main provider
         registerMainAPI(EgyDead())
@@ -94,7 +96,7 @@ class EgyDeadPlugin : Plugin() {
 
         val activeDomainLabel = TextView(context).apply {
             val active = EgyDeadPrefs.customDomain ?: EgyDeadPrefs.discoveredDomain ?: EgyDeadNetwork.DEFAULT_BASE_URL
-            text = "الدومين النشط حالياً: $active/h3/\n(يدعم تجاوز Cloudflare تلقائياً + DoH)"
+            text = "الدومين النشط حالياً: $active\n(يُطلب التحقق داخل نافذة عند الحاجة؛ ويدعم DoH)"
             textSize = 12f
             setTextColor(Color.parseColor("#A0A8B8"))
             gravity = Gravity.CENTER

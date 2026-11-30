@@ -364,13 +364,13 @@ class EgyDeadUnitTest {
         assertFalse("Forbidden browser Cookie header must not be passed to window.fetch", hdrs.has("Cookie"))
         assertFalse("Forbidden browser User-Agent header must not be passed to window.fetch", hdrs.has("User-Agent"))
 
-        // Verify headless JVM safety of cache invalidation & cookie persistence helpers
+        // Verify headless JVM safety of cache invalidation and image-header helpers.
         EgyDeadNetwork.invalidateDomainCache()
         assertNotNull(EgyDeadNetwork.getImageHeaders()["User-Agent"])
     }
 
     @Test
-    fun testV22NativeWebViewUaAndSequentialMainPage() {
+    fun testNativeWebViewUaAndSequentialMainPage() {
         val rawAndroidWvUa =
             "Mozilla/5.0 (Linux; Android 10; K; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/150.0.7871.63 Mobile Safari/537.36"
         val cleaned = EgyDeadNetwork.cleanWebViewUserAgent(rawAndroidWvUa)
@@ -381,6 +381,13 @@ class EgyDeadUnitTest {
         assertFalse(cleaned.contains("; wv"))
         assertFalse(cleaned.contains("Version/4.0"))
         assertTrue(EgyDeadNetwork.DEFAULT_USER_AGENT.contains("Android"))
+
+        // The HAR's successful page requests use the cleaned Chrome 150 UA, not raw `; wv`.
+        val harRawUa = "Mozilla/5.0 (Linux; Android 14; M2006C3MG Build/UQ1A.240205.004; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/150.0.7871.63 Mobile Safari/537.36"
+        assertEquals(
+            "Mozilla/5.0 (Linux; Android 14; M2006C3MG Build/UQ1A.240205.004) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.7871.63 Mobile Safari/537.36",
+            EgyDeadNetwork.cleanWebViewUserAgent(harRawUa)
+        )
 
         val provider = EgyDead()
         assertTrue("Homepage shelves must load sequentially to avoid WebView GPU stampede", provider.sequentialMainPage)

@@ -1,196 +1,317 @@
 package com.egydead
 
-import android.R
 import android.app.Activity
+import android.app.Dialog
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.os.Handler
 import android.os.Looper
-import android.os.SystemClock
-import android.util.Log
-import android.view.MotionEvent
+import android.view.Gravity
+import android.view.View
 import android.view.ViewGroup
+import android.view.WindowManager
 import android.webkit.CookieManager
+import android.webkit.JavascriptInterface
+import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.Button
+import android.widget.LinearLayout
+import android.widget.TextView
+import kotlinx.coroutines.suspendCancellableCoroutine
+import java.net.URI
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.resume
-import kotlin.coroutines.suspendCoroutine
 
-data class SolverResult(val finalUrl: String, val cookies: String?)
+/** A page obtained in the same WebView session that completed Cloudflare's check. */
+data class SolverResult(
+    val finalUrl: String,
+    val cookies: String?,
+    val html: String? = null
+)
 
+/**
+ * Cloudflare challenge hand-off for EgyDead.
+ *
+ * Turnstile/managed challenges are deliberately shown in a visible WebView so the user can
+ * complete any interaction Cloudflare requires. A HAR's cf_clearance value is session-bound and
+ * is never replayed or persisted here.
+ */
 object CloudflareSolver {
-    private const val TAG = "CF_Cookie_Hunter_Hidden"
+    private const val MAX_WAIT_MS = 180_000L
+    private const val POLL_INTERVAL_MS = 1_000L
 
-    suspend fun solve(activity: Activity?, initialUrl: String, userAgent: String): SolverResult? {
-        return suspendCoroutine { continuation ->
-            Log.d(TAG, "🕵️ بدء رحلة صيد الكوكيز للرابط: $initialUrl (في الخلفية)")
+    private class SolverJsBridge(
+        private val report: (url: String, title: String, html: String) -> Unit
+    ) {
+        @JavascriptInterface
+        fun reportPage(url: String, title: String, html: String) = report(url, title, html)
+    }
 
-            if (activity == null || activity.isFinishing) {
-                Log.e(TAG, "Activity غير متاح.")
+    suspend fun solve(activity: Activity?, initialUrl: String, userAgent: String): SolverResult? =
+        suspendCancellableCoroutine { continuation ->
+            if (activity == null || activity.isFinishing || activity.isDestroyed) {
                 continuation.resume(null)
-                return@suspendCoroutine
+                return@suspendCancellableCoroutine
             }
 
-            Handler(Looper.getMainLooper()).post {
-                val rootView = activity.findViewById<ViewGroup>(R.id.content) ?: run {
-                    continuation.resume(null)
+            val mainHandler = Handler(Looper.getMainLooper())
+            val finished = AtomicBoolean(false)
+            val cookieManager = runCatching { CookieManager.getInstance() }.getOrNull()
+            var dialog: Dialog? = null
+            var webView: WebView? = null
+            var statusView: TextView? = null
+            var pollRunnable: Runnable? = null
+            var timeoutRunnable: Runnable? = null
+            var reloadedAfterClearance = false
+            var inspectCurrentPage: () -> Unit = {}
+
+            fun cleanupOnMainThread() {
+                pollRunnable?.let(mainHandler::removeCallbacks)
+                timeoutRunnable?.let(mainHandler::removeCallbacks)
+                runCatching { dialog?.setOnCancelListener(null) }
+                runCatching { dialog?.setOnDismissListener(null) }
+                runCatching {
+                    webView?.let { view ->
+                        view.stopLoading()
+                        view.removeJavascriptInterface("EgyDeadCfBridge")
+                        (view.parent as? ViewGroup)?.removeView(view)
+                        view.destroy()
+                    }
+                }
+                webView = null
+                runCatching { dialog?.dismiss() }
+                dialog = null
+            }
+
+            fun complete(result: SolverResult?) {
+                if (!finished.compareAndSet(false, true)) return
+                val withLatestCookies = result?.let {
+                    val latest = runCatching { cookieManager?.getCookie(initialUrl) }.getOrNull()
+                    it.copy(cookies = latest ?: it.cookies)
+                }
+                runCatching { cookieManager?.flush() }
+                cleanupOnMainThread()
+                if (continuation.isActive) continuation.resume(withLatestCookies)
+            }
+
+            continuation.invokeOnCancellation {
+                mainHandler.post {
+                    if (finished.compareAndSet(false, true)) cleanupOnMainThread()
+                }
+            }
+
+            mainHandler.post {
+                if (finished.get()) return@post
+                if (activity.isFinishing || activity.isDestroyed) {
+                    complete(null)
                     return@post
                 }
 
-                val webView = WebView(activity)
-                webView.layoutParams = ViewGroup.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.MATCH_PARENT
-                )
-                webView.alpha = 0.01f
-                webView.translationX = 10000f
-                webView.translationY = 10000f
-                webView.isFocusable = false
-                webView.isFocusableInTouchMode = false
-                webView.isClickable = false
-
-                webView.settings.apply {
-                    javaScriptEnabled = true
-                    domStorageEnabled = true
-                    databaseEnabled = true
-                    this.userAgentString = userAgent
-                    useWideViewPort = true
-                    loadWithOverviewMode = true
-                    mixedContentMode = android.webkit.WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
-                    loadsImagesAutomatically = true
-                    blockNetworkImage = false
-                    cacheMode = android.webkit.WebSettings.LOAD_DEFAULT
+                val cm = cookieManager ?: run {
+                    complete(null)
+                    return@post
                 }
+                val targetHost = runCatching { URI(initialUrl).host?.lowercase() }.getOrNull()
+                if (targetHost.isNullOrBlank()) {
+                    complete(null)
+                    return@post
+                }
+                cm.setAcceptCookie(true)
 
-                val cookieManager = CookieManager.getInstance()
-                cookieManager.setAcceptCookie(true)
-                cookieManager.setAcceptThirdPartyCookies(webView, true)
-
-                var isSolved = false
-                var isProcessingClick = false
-                val pollingHandler = Handler(Looper.getMainLooper())
-
-                fun finishSuccess(finalUrl: String, reason: String = "غير معروف") {
-                    if (!isSolved) {
-                        isSolved = true
-                        Log.i(TAG, "إغلاق المخفي | السبب: $reason | الرابط النهائي: $finalUrl")
-
-                        cookieManager.flush()
-                        val finalCookies = cookieManager.getCookie(finalUrl)
-                        if (!finalCookies.isNullOrEmpty()) {
-                            Log.w(TAG, "🍪 تم صيد الكوكيز بنجاح في الخلفية: $finalCookies")
-                            try { com.egydead.EgyDeadPrefsEncoder.saveCookies(finalCookies) } catch (e: Exception) {}
-                        } else {
-                            Log.e(TAG, "⚠️ انتهت العملية ولم يتم العثور على أي كوكيز!")
-                        }
-
-                        try {
-                            pollingHandler.removeCallbacksAndMessages(null)
-                            rootView.removeView(webView)
-                            webView.destroy()
-                        } catch (e: Exception) {}
-                        continuation.resume(SolverResult(finalUrl, finalCookies))
+                fun isAllowedMainFrame(url: String): Boolean {
+                    val host = runCatching { URI(url).host?.lowercase() }.getOrNull() ?: return false
+                    if (host == "challenges.cloudflare.com" || host.endsWith(".challenges.cloudflare.com")) {
+                        return true
                     }
-                }
-                pollingHandler.postDelayed({
-                    finishSuccess(webView.url ?: initialUrl, "Timeout - 60s")
-                }, 60000)
-                fun simulateRealTouch(view: WebView, cssX: Float, cssY: Float) {
-                    val density = activity.resources.displayMetrics.density
-                    val realX = cssX * density
-                    val realY = cssY * density
-                    val downTime = SystemClock.uptimeMillis()
-                    val eventTime = SystemClock.uptimeMillis() + 50
-                    val downEvent = MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, realX, realY, 0)
-                    view.dispatchTouchEvent(downEvent)
-                    view.postDelayed({
-                        val upEvent = MotionEvent.obtain(downTime, eventTime, MotionEvent.ACTION_UP, realX, realY, 0)
-                        view.dispatchTouchEvent(upEvent)
-                        downEvent.recycle()
-                        upEvent.recycle()
-                    }, 50)
+                    val rootDomain = targetHost.split('.').takeLast(2).joinToString(".")
+                    return host == targetHost || host == rootDomain || host.endsWith(".$rootDomain")
                 }
 
-                val targetCssPath = "html > body > div:nth-of-type(1) > div > div:nth-of-type(2) > div"
+                fun reportPage(url: String, title: String, html: String) {
+                    if (finished.get()) return
+                    val safeUrl = url.ifBlank { webView?.url ?: initialUrl }
+                    if (!isAllowedMainFrame(safeUrl)) return
+                    val challengePage = EgyDeadNetwork.isCloudflareBlock(200, html) ||
+                        title.contains("Just a moment", ignoreCase = true) ||
+                        title.contains("لحظة")
 
-                fun startPolling() {
-                    val runnable = object : Runnable {
-                        override fun run() {
-                            if (isSolved || isProcessingClick) {
-                                pollingHandler.postDelayed(this, 2000)
-                                return
-                            }
-                            val jsGetCoords = """
-                                (function(){
-                                    try{
-                                        var box = document.querySelector("$targetCssPath");
-                                        if(!box) return "NO_BOX";
-                                        var r = box.getBoundingClientRect();
-                                        if(r.width === 0 && r.height === 0) return "NO_BOX";
-                                        var size = Math.min(36, Math.max(18, Math.round(r.height * 0.55)));
-                                        var margin = Math.round(Math.max(8, r.width * 0.03));
-                                        var centerY = r.top + (r.height / 2);
-                                        var rightSideX = r.right - (size / 2) - margin;
-                                        var leftSideX = r.left + (size / 2) + margin;
-                                        return rightSideX + "," + centerY + "|" + leftSideX + "," + centerY;
-                                    }catch(e){ return "ERROR"; }
-                                })();
-                            """.trimIndent()
-
-                            webView.evaluateJavascript(jsGetCoords) { res ->
-                                try {
-                                    val clean = res?.removeSurrounding("\"")
-                                    if (clean != null && clean.contains("|")) {
-                                        Log.d(TAG, "🤖 جاري النقر التلقائي في الخلفية...")
-                                        isProcessingClick = true
-                                        val sides = clean.split("|")
-                                        val (rx, ry) = sides[0].split(",").map { it.toFloatOrNull() }
-                                        val (lx, ly) = sides[1].split(",").map { it.toFloatOrNull() }
-                                        if (rx != null && ry != null && lx != null && ly != null) {
-                                            simulateRealTouch(webView, rx, ry)
-                                            pollingHandler.postDelayed({
-                                                simulateRealTouch(webView, lx, ly)
-                                                pollingHandler.postDelayed({ isProcessingClick = false }, 3000)
-                                            }, 250)
-                                        } else { isProcessingClick = false }
-                                    }
-                                } catch (e: Exception) { isProcessingClick = false }
-                            }
-                            pollingHandler.postDelayed(this, 2000)
-                        }
-                    }
-                    pollingHandler.post(runnable)
-                }
-                fun checkBypassSuccess() {
-                    if (isSolved) return
-
-                    val currentLiveUrl = webView.url ?: initialUrl
-                    val currentCookies = cookieManager.getCookie(currentLiveUrl)
-
-                    if (currentCookies != null && currentCookies.contains("cf_clearance")) {
-                        finishSuccess(currentLiveUrl, "تم صيد الكوكيز بنجاح")
+                    if (!challengePage && EgyDeadNetwork.isValidEgyDeadHtml(200, html)) {
+                        val cookies = runCatching { cm.getCookie(initialUrl) ?: cm.getCookie(safeUrl) }.getOrNull()
+                        complete(SolverResult(safeUrl, cookies, html))
                         return
                     }
 
-                    pollingHandler.postDelayed({ checkBypassSuccess() }, 500)
+                    statusView?.text = if (challengePage) {
+                        "أكمل تحقق Cloudflare داخل الصفحة. سيُعاد تحميل المحتوى بعد نجاح التحقق."
+                    } else {
+                        "جارٍ انتظار صفحة EgyDead… إذا ظهر تحدٍ، أكمله ثم انتظر قليلًا."
+                    }
+
+                    val hasClearance = runCatching { cm.getCookie(initialUrl) }
+                        .getOrNull()
+                        ?.split(';')
+                        ?.any { it.trim().startsWith("cf_clearance=", ignoreCase = true) } == true
+                    val currentView = webView
+                    if (challengePage && hasClearance && !reloadedAfterClearance && currentView != null) {
+                        reloadedAfterClearance = true
+                        statusView?.text = "تم استلام حالة التحقق؛ جارٍ إعادة تحميل الصفحة…"
+                        mainHandler.postDelayed({
+                            if (!finished.get()) currentView.loadUrl(initialUrl)
+                        }, 350L)
+                    }
                 }
 
-                webView.webViewClient = object : WebViewClient() {
-                    override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
-                        super.onPageStarted(view, url, favicon)
-                        if (url != null && url != initialUrl) {
-                            Log.w(TAG, "🔄 إعادة توجيه في الخلفية إلى: $url")
-                        }
+                val root = LinearLayout(activity).apply {
+                    orientation = LinearLayout.VERTICAL
+                    layoutDirection = View.LAYOUT_DIRECTION_RTL
+                    setBackgroundColor(Color.rgb(18, 20, 27))
+                }
+                val header = LinearLayout(activity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    layoutDirection = View.LAYOUT_DIRECTION_RTL
+                    setPadding(dp(activity, 14), dp(activity, 8), dp(activity, 14), dp(activity, 8))
+                    setBackgroundColor(Color.rgb(29, 33, 44))
+                }
+                val titleView = TextView(activity).apply {
+                    text = "التحقق من Cloudflare"
+                    textSize = 17f
+                    setTextColor(Color.WHITE)
+                    setTypeface(typeface, Typeface.BOLD)
+                    gravity = Gravity.CENTER_VERTICAL or Gravity.RIGHT
+                }
+                val checkButton = Button(activity).apply {
+                    text = "تم، افحص"
+                    isAllCaps = false
+                    setOnClickListener { inspectCurrentPage() }
+                }
+                val cancelButton = Button(activity).apply {
+                    text = "إلغاء"
+                    isAllCaps = false
+                    setOnClickListener { complete(null) }
+                }
+                header.addView(titleView, LinearLayout.LayoutParams(0, dp(activity, 48), 1f))
+                header.addView(checkButton, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(activity, 48)))
+                header.addView(cancelButton, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(activity, 48)))
+
+                val message = TextView(activity).apply {
+                    text = "إذا طُلب منك تحقق، أكمله يدويًا هنا. ستستخدم الإضافة جلسة WebView نفسها لقراءة المحتوى."
+                    textSize = 13f
+                    setTextColor(Color.rgb(208, 213, 224))
+                    gravity = Gravity.CENTER_VERTICAL or Gravity.RIGHT
+                    setPadding(dp(activity, 16), dp(activity, 10), dp(activity, 16), dp(activity, 10))
+                }
+                statusView = message
+
+                val web = WebView(activity).apply {
+                    layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+                    isFocusable = true
+                    isFocusableInTouchMode = true
+                    isClickable = true
+                    settings.apply {
+                        javaScriptEnabled = true
+                        domStorageEnabled = true
+                        databaseEnabled = true
+                        userAgentString = userAgent
+                        useWideViewPort = true
+                        loadWithOverviewMode = true
+                        javaScriptCanOpenWindowsAutomatically = false
+                        setSupportMultipleWindows(false)
+                        mixedContentMode = android.webkit.WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+                        loadsImagesAutomatically = true
+                        blockNetworkImage = false
+                        cacheMode = android.webkit.WebSettings.LOAD_DEFAULT
+                    }
+                    CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+                }
+                webView = web
+
+                val bridge = SolverJsBridge { pageUrl, pageTitle, html ->
+                    mainHandler.post { reportPage(pageUrl, pageTitle, html) }
+                }
+                web.addJavascriptInterface(bridge, "EgyDeadCfBridge")
+                web.webViewClient = object : WebViewClient() {
+                    override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                        if (request?.isForMainFrame != true) return false
+                        return !isAllowedMainFrame(request.url.toString())
                     }
 
                     override fun onPageFinished(view: WebView?, url: String?) {
                         super.onPageFinished(view, url)
-                        isProcessingClick = false
-                        startPolling()
-                        checkBypassSuccess()
+                        inspectCurrentPage()
                     }
                 }
-                rootView.addView(webView)
-                webView.loadUrl(initialUrl)
+
+                root.addView(header, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(activity, 56)))
+                root.addView(message, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+                root.addView(web)
+
+                val verificationDialog = Dialog(activity).apply {
+                    setContentView(root)
+                    setCancelable(true)
+                    setCanceledOnTouchOutside(false)
+                    setOnCancelListener { complete(null) }
+                }
+                dialog = verificationDialog
+
+                val shown = runCatching {
+                    verificationDialog.show()
+                    verificationDialog.window?.setBackgroundDrawable(
+                        GradientDrawable().apply { setColor(Color.rgb(18, 20, 27)) }
+                    )
+                    verificationDialog.window?.setLayout(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT
+                    )
+                    verificationDialog.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+                    web.requestFocus()
+                    web.loadUrl(initialUrl)
+                }.isSuccess
+                if (!shown) {
+                    complete(null)
+                    return@post
+                }
+
+                val inspect = object : Runnable {
+                    override fun run() {
+                        if (finished.get()) return
+                        inspectCurrentPage()
+                        mainHandler.postDelayed(this, POLL_INTERVAL_MS)
+                    }
+                }
+                pollRunnable = inspect
+                mainHandler.postDelayed(inspect, POLL_INTERVAL_MS)
+
+                val timeout = Runnable {
+                    if (!finished.get()) {
+                        statusView?.text = "انتهت مهلة التحقق. أعد المحاولة لاحقًا إذا لم يكتمل التحميل."
+                        complete(null)
+                    }
+                }
+                timeoutRunnable = timeout
+                mainHandler.postDelayed(timeout, MAX_WAIT_MS)
+            }
+
+            inspectCurrentPage = {
+                val view = webView
+                if (view != null && !finished.get()) {
+                    val js = """
+                        (function(){
+                          try {
+                            var d=document.documentElement;
+                            if(window.EgyDeadCfBridge && d){
+                              window.EgyDeadCfBridge.reportPage(location.href||'',document.title||'',d.outerHTML||'');
+                            }
+                          } catch(e) {}
+                        })();
+                    """.trimIndent()
+                    runCatching { view.evaluateJavascript(js, null) }
+                }
             }
         }
-    }
+
+    private fun dp(activity: Activity, value: Int): Int =
+        (value * activity.resources.displayMetrics.density).toInt()
 }
