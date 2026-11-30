@@ -6,10 +6,7 @@ import android.content.Context
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
-import android.os.SystemClock
 import android.util.Log
-import android.view.InputDevice
-import android.view.MotionEvent
 import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
@@ -62,24 +59,12 @@ import javax.net.ssl.X509TrustManager
 import kotlin.coroutines.resume
 
 /**
- * Network & Cloudflare transport layer for EgyDead (v23).
+ * Network and Cloudflare session transport for EgyDead (v24).
  *
- * Root causes resolved from real-device telemetry (`WebView 150.0.7871.63`, `PowerVR Rogue GE8320`):
- * 1. Guaranteed `HttpOnly` cookie purge ([purgeAllWebViewCookies]): Cloudflare sets `cf_clearance`
- *    with `Max-Age=31536000; HttpOnly; Secure; SameSite=None` (1-year browser lifetime) while
- *    expiring its server-side timestamp after ~1 hour. Non-HttpOnly `setCookie("cf_clearance=; Max-Age=0")`
- *    cannot delete `HttpOnly` cookies in Chromium `CookieMonster`, causing `CloudflareSolver` to
- *    see the stale `cf_clearance` and exit in ~1s without clicking Turnstile. Awaiting
- *    `CookieManager.getInstance().removeAllCookies(callback)` on `Dispatchers.Main` purges the
- *    expired `HttpOnly` cookie 100% before `CloudflareSolver.solve` begins.
- * 2. Native Android Chrome Mobile User-Agent ([resolveWebViewUserAgent]): strips `; wv)` and
- *    `Version/4.0 ` from `WebSettings.getDefaultUserAgent(ctx)` so `User-Agent` matches Chromium's
- *    native `Sec-CH-UA` (`"Android"`, `?1`, exact WebView major version).
- * 3. Single-WebView GPU discipline: tears down `fetchWebView` before launching `CloudflareSolver`,
- *    combines with `sequentialMainPage = true` in [EgyDead], and serializes fallback navigation
- *    behind [webViewNavMutex] so `PowerVR Rogue GE8320` never exceeds its 8-RTS hardware limit.
- * 4. Keeps `CloudflareSolver.kt` 100% untouched as primary solver, with an automatic input-anchored
- *    fallback ([fallbackTurnstileSolve]) if Cloudflare shifts its Turnstile container DOM index.
+ * Cloudflare clearance is acquired only in the user's visible WebView session; cookies are kept
+ * in WebView memory and are never copied from a HAR or written to persistent preferences. A
+ * detected challenge opens a small interactive verification window, then the solved document and
+ * same-session cookies are reused for the pending provider request.
  */
 object EgyDeadNetwork {
     private const val TAG = "EgyDeadNet"
@@ -98,7 +83,6 @@ object EgyDeadNetwork {
     private const val FAILED_SOLVE_COOLDOWN_MS = 15_000L
     private const val WEBVIEW_FETCH_TIMEOUT_MS = 22_000L
     private const val WEBVIEW_NAV_TIMEOUT_MS = 18_000L
-    private const val FALLBACK_SOLVE_TIMEOUT_MS = 26_000L
 
     @Volatile
     private var activeBaseUrl: String? = null
@@ -141,7 +125,6 @@ object EgyDeadNetwork {
     private var bridgeReadyDeferred: CompletableDeferred<Boolean>? = null
 
     private val lifecycleRegistered = AtomicBoolean(false)
-    private val seededPrefsOnce = AtomicBoolean(false)
     private val jsFetchBridge = JsFetchBridge()
 
     val currentUserAgent: String
@@ -208,15 +191,6 @@ object EgyDeadNetwork {
         @JavascriptInterface
         fun onDom(url: String, title: String, html: String) {
             onResult(url, title, html)
-        }
-    }
-
-    private class FallbackSolverBridge(
-        private val onState: (payload: String) -> Unit
-    ) {
-        @JavascriptInterface
-        fun report(payload: String) {
-            onState(payload)
         }
     }
 
@@ -585,86 +559,71 @@ object EgyDeadNetwork {
     }
 
     // =========================================================================
-    // Cookie Persistence & Guaranteed HttpOnly Cookie Purge
+    // WebView Session Cookies & Targeted Clearance Refresh
     // =========================================================================
 
     private fun resolveStoredCookieHeader(): String? {
-        runCatching {
-            val cmCookie = CookieManager.getInstance()?.getCookie(getBaseUrl())
-            if (!cmCookie.isNullOrBlank() && cmCookie.contains("cf_clearance")) {
-                savedCookies = cmCookie
-                return cmCookie
-            }
+        val cookie = runCatching {
+            CookieManager.getInstance().getCookie(getBaseUrl())
+        }.getOrNull()?.takeIf { it.isNotBlank() }
+        if (cookie != null) {
+            savedCookies = cookie
+            return cookie
         }
-        savedCookies?.takeIf { it.isNotBlank() }?.let { return it }
-        EgyDeadPrefsEncoder.loadCookies()?.takeIf { it.isNotBlank() }?.let {
-            savedCookies = it
-            return it
-        }
-        EgyDeadPrefs.savedCookieHeader?.takeIf { it.isNotBlank() }?.let { return it }
-        EgyDeadPrefs.cfClearance?.takeIf { it.isNotBlank() }?.let { return "cf_clearance=$it" }
-        return null
-    }
-
-    private fun seedCookieManagerFromPrefsOnce(targetOrigin: String) {
-        if (!seededPrefsOnce.compareAndSet(false, true)) return
-        runCatching {
-            val cm = CookieManager.getInstance() ?: return
-            val existing = cm.getCookie(targetOrigin)
-            if (!existing.isNullOrBlank() && existing.contains("cf_clearance")) {
-                savedCookies = existing
-                return
-            }
-            val stored = EgyDeadPrefsEncoder.loadCookies() ?: EgyDeadPrefs.savedCookieHeader ?: return
-            if (!stored.contains("cf_clearance")) return
-            val host = runCatching { URI(targetOrigin).host }.getOrNull()
-            val rootDomain = host?.split('.')?.takeLast(2)?.joinToString(".") ?: "egydead.live"
-            for (part in stored.split(';')) {
-                val kv = part.trim()
-                if (kv.isBlank() || !kv.contains('=')) continue
-                cm.setCookie(targetOrigin, "$kv; Domain=.$rootDomain; Path=/; Secure")
-            }
-            cm.flush()
-        }
+        return savedCookies?.takeIf { it.isNotBlank() }
     }
 
     private fun syncCookiesFromCookieManager(targetUrl: String) {
         runCatching {
-            val cm = CookieManager.getInstance() ?: return
-            val cookieStr = cm.getCookie(targetUrl) ?: return
-            if (cookieStr.contains("cf_clearance") && cookieStr != savedCookies) {
-                savedCookies = cookieStr
-                EgyDeadPrefsEncoder.saveCookies(cookieStr)
-            }
+            val cookieStr = CookieManager.getInstance().getCookie(targetUrl) ?: return
+            if (cookieStr.isNotBlank()) savedCookies = cookieStr
         }
     }
 
     /**
-     * Purges ALL WebView cookies (including `HttpOnly`, `Secure`, and `Partitioned` cookies that
-     * `setCookie(..., Max-Age=0)` cannot overwrite in Chromium `CookieMonster`) when WebView
-     * receives an HTTP 403 challenge, ensuring `CloudflareSolver` starts with zero stale cookies.
+     * Removes only EgyDead's old clearance cookie. Clearing the global WebView cookie jar would
+     * sign the user out of unrelated sites in the host app, and persisted copies can be stale or
+     * bound to a different WebView User-Agent.
      */
-    private suspend fun purgeAllWebViewCookies(targetUrl: String) {
-        savedCookies = null
-        EgyDeadPrefs.clearCookies()
+    private suspend fun purgeSiteClearanceCookie(targetUrl: String) {
+        savedCookies = savedCookies
+            ?.split(';')
+            ?.filterNot { it.trim().startsWith("cf_clearance=", ignoreCase = true) }
+            ?.joinToString("; ")
+            ?.takeIf { it.isNotBlank() }
+        EgyDeadPrefs.clearStoredCookieCredentials()
+
         withContext(Dispatchers.Main) {
             withTimeoutOrNull(4_000L) {
                 suspendCancellableCoroutine<Unit> { cont ->
-                    try {
-                        val cm = CookieManager.getInstance()
-                        if (cm == null) {
-                            if (cont.isActive) cont.resume(Unit)
-                            return@suspendCancellableCoroutine
-                        }
-                        cm.removeAllCookies { removed ->
-                            runCatching { cm.flush() }
-                            val rem = runCatching { cm.getCookie(targetUrl) }.getOrNull()
-                            Log.w(TAG, "🧹 Purged WebView cookies (removed=$removed, after=${rem ?: "empty"})")
-                            if (cont.isActive) cont.resume(Unit)
-                        }
-                    } catch (t: Throwable) {
-                        Log.w(TAG, "purgeAllWebViewCookies error: ${t.message}")
+                    val cm = runCatching { CookieManager.getInstance() }.getOrNull()
+                    if (cm == null) {
                         if (cont.isActive) cont.resume(Unit)
+                        return@suspendCancellableCoroutine
+                    }
+                    val host = runCatching { URI(targetUrl).host?.lowercase() }.getOrNull()
+                    if (host.isNullOrBlank()) {
+                        if (cont.isActive) cont.resume(Unit)
+                        return@suspendCancellableCoroutine
+                    }
+                    val rootDomain = host.split('.').takeLast(2).joinToString(".")
+                    val deletions = listOf(
+                        "cf_clearance=; Max-Age=0; Path=/; Secure; HttpOnly; SameSite=None",
+                        "cf_clearance=; Max-Age=0; Domain=$rootDomain; Path=/; Secure; HttpOnly; SameSite=None",
+                        "cf_clearance=; Max-Age=0; Domain=.$rootDomain; Path=/; Secure; HttpOnly; SameSite=None"
+                    ).distinct()
+                    val remaining = java.util.concurrent.atomic.AtomicInteger(deletions.size)
+                    for (cookie in deletions) {
+                        runCatching {
+                            cm.setCookie(targetUrl, cookie) {
+                                if (remaining.decrementAndGet() == 0 && cont.isActive) {
+                                    runCatching { cm.flush() }
+                                    cont.resume(Unit)
+                                }
+                            }
+                        }.onFailure {
+                            if (remaining.decrementAndGet() == 0 && cont.isActive) cont.resume(Unit)
+                        }
                     }
                 }
             }
@@ -830,7 +789,6 @@ object EgyDeadNetwork {
     private suspend fun ensureFetchWebView(activity: Activity, targetOrigin: String): WebView? =
         webViewInitMutex.withLock {
             val cleanOrigin = targetOrigin.trimEnd('/')
-            seedCookieManagerFromPrefsOnce(cleanOrigin)
 
             val existing = fetchWebView
             val existingOwner = webViewOwnerActivityRef?.get()
@@ -1147,230 +1105,7 @@ object EgyDeadNetwork {
     }
 
     // =========================================================================
-    // Input-Anchored Turnstile Fallback (only used if primary CloudflareSolver times out)
-    // =========================================================================
-
-    private data class FallbackSolveOutcome(
-        val finalUrl: String,
-        val cookies: String?,
-        val html: String?
-    )
-
-    private suspend fun fallbackTurnstileSolve(
-        activity: Activity,
-        initialUrl: String,
-        userAgent: String
-    ): FallbackSolveOutcome? {
-        val deferred = CompletableDeferred<FallbackSolveOutcome?>()
-        val finished = AtomicBoolean(false)
-
-        withContext(Dispatchers.Main) {
-            if (activity.isFinishing || activity.isDestroyed) {
-                deferred.complete(null)
-                return@withContext
-            }
-            val rootView = activity.findViewById<ViewGroup>(android.R.id.content) ?: run {
-                deferred.complete(null)
-                return@withContext
-            }
-
-            val handler = Handler(Looper.getMainLooper())
-            val cm = CookieManager.getInstance()
-            cm.setAcceptCookie(true)
-            var webViewRef: WebView? = null
-            var lastTapAtMs = 0L
-            var tapCount = 0
-
-            fun finish(url: String, html: String?) {
-                if (!finished.compareAndSet(false, true)) return
-                runCatching { cm.flush() }
-                val cookies = runCatching { cm.getCookie(url) ?: cm.getCookie(initialUrl) }.getOrNull()
-                runCatching {
-                    handler.removeCallbacksAndMessages(null)
-                    webViewRef?.let { wv ->
-                        wv.stopLoading()
-                        rootView.removeView(wv)
-                        wv.destroy()
-                    }
-                    webViewRef = null
-                }
-                deferred.complete(FallbackSolveOutcome(url, cookies, html))
-            }
-
-            fun tapWidget(wv: WebView, cssX: Float, cssY: Float) {
-                val density = activity.resources.displayMetrics.density.coerceAtLeast(1f)
-                val rx = (cssX * density).coerceAtLeast(6f)
-                val ry = (cssY * density).coerceAtLeast(6f)
-                val downTime = SystemClock.uptimeMillis()
-                val props = arrayOf(MotionEvent.PointerProperties().apply {
-                    id = 0
-                    toolType = MotionEvent.TOOL_TYPE_FINGER
-                })
-                val coords = arrayOf(MotionEvent.PointerCoords().apply {
-                    x = rx
-                    y = ry
-                    pressure = 0.68f
-                    size = 0.12f
-                })
-                val down = MotionEvent.obtain(
-                    downTime, downTime, MotionEvent.ACTION_DOWN, 1, props, coords,
-                    0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0
-                )
-                runCatching { wv.dispatchTouchEvent(down) }
-                down.recycle()
-
-                handler.postDelayed({
-                    if (finished.get()) return@postDelayed
-                    val up = MotionEvent.obtain(
-                        downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_UP, 1, props, coords,
-                        0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0
-                    )
-                    runCatching { wv.dispatchTouchEvent(up) }
-                    up.recycle()
-                }, 65L)
-            }
-
-            val inspectJs = """
-                (function() {
-                  try {
-                    var docEl = document.documentElement;
-                    var html = docEl ? docEl.outerHTML : "";
-                    var title = document.title || "";
-                    var dir = (docEl && docEl.dir ? docEl.dir : "").toLowerCase();
-                    var inp = document.querySelector('input[name="cf-turnstile-response"], input[id^="cf-chl-widget-"]');
-                    var tok = (inp && inp.value) ? inp.value.length : 0;
-                    var hasDom = html.indexOf("movieItem") !== -1 || html.indexOf("singleTitle") !== -1 || html.indexOf("serversList") !== -1 || html.indexOf("EpsList") !== -1;
-                    var stillCf = !hasDom && (!!inp || title.toLowerCase().indexOf("just a moment") !== -1 || title.indexOf("لحظة") !== -1);
-                    var rectObj = null;
-                    if (stillCf && inp) {
-                      var el = inp.parentElement;
-                      while (el && el !== document.body) {
-                        var r = el.getBoundingClientRect();
-                        if (r.width >= 180 && r.height >= 40 && r.height <= 130) {
-                          rectObj = { left: r.left, right: r.right, top: r.top, height: r.height };
-                          break;
-                        }
-                        el = el.parentElement;
-                      }
-                    }
-                    EgyFallbackSolver.report(JSON.stringify({
-                      url: location.href || "",
-                      ready: document.readyState || "",
-                      dir: dir,
-                      stillCf: stillCf,
-                      hasDom: hasDom,
-                      tok: tok,
-                      rect: rectObj,
-                      html: (!stillCf && html.length > 1200) ? html : ""
-                    }));
-                  } catch (e) {}
-                })();
-            """.trimIndent()
-
-            val bridge = FallbackSolverBridge { raw ->
-                handler.post {
-                    if (finished.get()) return@post
-                    val wv = webViewRef ?: return@post
-                    val obj = runCatching { JSONObject(raw) }.getOrNull() ?: return@post
-                    val liveUrl = obj.optString("url").ifBlank { wv.url ?: initialUrl }
-                    val ready = obj.optString("ready")
-                    val stillCf = obj.optBoolean("stillCf", true)
-                    val hasDom = obj.optBoolean("hasDom", false)
-                    val tok = obj.optInt("tok", 0)
-                    val html = obj.optString("html")
-                    val ck = runCatching { cm.getCookie(liveUrl) }.getOrNull()
-
-                    if (!stillCf && (ready == "complete" || ready == "interactive") &&
-                        (hasDom || (ck?.contains("cf_clearance") == true && html.length > 1500))
-                    ) {
-                        finish(liveUrl, html)
-                        return@post
-                    }
-
-                    val rect = obj.optJSONObject("rect")
-                    val now = SystemClock.uptimeMillis()
-                    if (stillCf && rect != null && tok == 0 && (now - lastTapAtMs) >= 3_400L) {
-                        lastTapAtMs = now
-                        tapCount++
-                        val left = rect.optDouble("left", 0.0).toFloat()
-                        val right = rect.optDouble("right", 0.0).toFloat()
-                        val top = rect.optDouble("top", 0.0).toFloat()
-                        val height = rect.optDouble("height", 65.0).toFloat()
-                        val cy = top + height * 0.5f
-                        val isRtl = obj.optString("dir") == "rtl"
-                        val cx = if (tapCount % 2 == 1) {
-                            if (isRtl) (right - 28f) else (left + 28f)
-                        } else {
-                            if (isRtl) (left + 28f) else (right - 28f)
-                        }
-                        tapWidget(wv, cx, cy)
-                    }
-                }
-            }
-
-            val wv = runCatching { WebView(activity) }.getOrNull() ?: run {
-                deferred.complete(null)
-                return@withContext
-            }
-            webViewRef = wv
-
-            wv.layoutParams = ViewGroup.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT
-            )
-            wv.alpha = 0.01f
-            wv.translationX = 0f
-            wv.translationY = 0f
-            wv.isFocusable = false
-            wv.isFocusableInTouchMode = false
-            wv.isClickable = false
-            wv.settings.apply {
-                javaScriptEnabled = true
-                domStorageEnabled = true
-                databaseEnabled = true
-                userAgentString = userAgent
-                useWideViewPort = true
-                loadWithOverviewMode = true
-                javaScriptCanOpenWindowsAutomatically = false
-                setSupportMultipleWindows(false)
-                mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
-                loadsImagesAutomatically = false
-                blockNetworkImage = true
-                cacheMode = WebSettings.LOAD_DEFAULT
-            }
-            cm.setAcceptThirdPartyCookies(wv, true)
-            wv.addJavascriptInterface(bridge, "EgyFallbackSolver")
-
-            val poll = object : Runnable {
-                override fun run() {
-                    if (finished.get()) return
-                    webViewRef?.evaluateJavascript(inspectJs, null)
-                    handler.postDelayed(this, 1_500L)
-                }
-            }
-
-            wv.webViewClient = object : WebViewClient() {
-                override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
-                    if (request?.isForMainFrame == true &&
-                        request.url?.host?.lowercase()?.contains("cloudflare.com") == true
-                    ) {
-                        return true
-                    }
-                    return false
-                }
-            }
-
-            handler.postDelayed({ finish(wv.url ?: initialUrl, null) }, FALLBACK_SOLVE_TIMEOUT_MS)
-            if (rootView.childCount > 0) rootView.addView(wv, 0) else rootView.addView(wv)
-            wv.loadUrl(initialUrl)
-            handler.postDelayed(poll, 2_000L)
-        }
-
-        return withTimeoutOrNull(FALLBACK_SOLVE_TIMEOUT_MS + 2_000L) { deferred.await() }
-    }
-
-    // =========================================================================
-    // Single-Flight Background CloudflareSolver Coordination
+    // Single-Flight Interactive Cloudflare Verification Coordination
     // =========================================================================
 
     private suspend fun runSingleFlightSolverIfNeeded(
@@ -1406,47 +1141,27 @@ object EgyDeadNetwork {
                 }
             }
 
-            // Guarantee 100% purge of any expired HttpOnly/Partitioned cf_clearance cookie
-            purgeAllWebViewCookies(updatedUrl)
+            // Keep the host app's other WebView cookies intact; remove only stale EgyDead clearance.
+            purgeSiteClearanceCookie(updatedUrl)
 
             val activeUa = resolveWebViewUserAgent(activity)
-            Log.w(TAG, "🛡️ Invoking CloudflareSolver for $updatedUrl (UA=${activeUa.take(72)}...)")
+            Log.w(TAG, "Opening interactive Cloudflare verification for $updatedUrl")
             val solver = CloudflareSolver.solve(activity, updatedUrl, activeUa)
-            val primaryGotCookie = solver != null &&
-                !solver.cookies.isNullOrEmpty() &&
-                solver.cookies.contains("cf_clearance")
+            val cookieValid = solver?.cookies
+                ?.split(';')
+                ?.any { it.trim().startsWith("cf_clearance=", ignoreCase = true) } == true
+            val htmlValid = !solver?.html.isNullOrBlank() &&
+                isValidEgyDeadHtml(200, solver?.html.orEmpty())
 
-            if (primaryGotCookie && solver != null) {
+            if (solver != null && (cookieValid || htmlValid)) {
                 if (solver.finalUrl.isNotBlank() && solver.finalUrl != updatedUrl) {
                     updateActiveDomainFromUrl(solver.finalUrl)
                     updatedUrl = rewriteToActiveBase(updatedUrl)
                 }
-                savedCookies = solver.cookies
-                EgyDeadPrefsEncoder.saveCookies(solver.cookies!!)
-                lastFailedSolveAtMs = 0L
-                cfSolveEpoch.incrementAndGet()
-                return@withLock
-            }
-
-            // Primary solver timed out without cf_clearance (e.g., Turnstile container DOM index shifted)
-            Log.w(TAG, "🔄 Primary solver returned no cf_clearance; trying input-anchored fallback")
-            purgeAllWebViewCookies(updatedUrl)
-            val fb = fallbackTurnstileSolve(activity, updatedUrl, activeUa)
-            val fbCookieValid = !fb?.cookies.isNullOrEmpty() && fb?.cookies?.contains("cf_clearance") == true
-            val fbHtmlValid = !fb?.html.isNullOrBlank() && !isCloudflareBlock(200, fb?.html.orEmpty())
-
-            if (fb != null && (fbCookieValid || fbHtmlValid)) {
-                if (fb.finalUrl.isNotBlank() && fb.finalUrl != updatedUrl) {
-                    updateActiveDomainFromUrl(fb.finalUrl)
-                    updatedUrl = rewriteToActiveBase(updatedUrl)
-                }
-                if (fbCookieValid) {
-                    savedCookies = fb.cookies
-                    EgyDeadPrefsEncoder.saveCookies(fb.cookies!!)
-                }
-                if (fbHtmlValid) {
-                    directHtml = fb.html
-                    lastDirectSolvedPage = fb.finalUrl.ifBlank { updatedUrl } to fb.html!!
+                savedCookies = solver.cookies?.takeIf { it.isNotBlank() }
+                if (htmlValid) {
+                    directHtml = solver.html
+                    lastDirectSolvedPage = solver.finalUrl.ifBlank { updatedUrl } to solver.html!!
                 }
                 lastFailedSolveAtMs = 0L
                 cfSolveEpoch.incrementAndGet()
@@ -1482,7 +1197,7 @@ object EgyDeadNetwork {
             }
         }
 
-        // 3. Cloudflare challenge active -> purge stale HttpOnly cookie + run single-flight solver
+        // 3. Cloudflare challenge active -> clear only site clearance and hand off to visible verification
         if (res == null || res.code == 0 || isCloudflareBlock(res.code, res.body)) {
             val (postSolveUrl, directHtml) = runSingleFlightSolverIfNeeded(
                 activity = activity,
