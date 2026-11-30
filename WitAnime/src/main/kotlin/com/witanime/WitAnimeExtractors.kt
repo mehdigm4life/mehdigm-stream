@@ -600,6 +600,7 @@ object WitAnimeExtractors {
         val code = WitAnimeHgCloudParser.extractCode(url) ?: return
         val candidateUrls = LinkedHashSet<String>()
         val hostLower = runCatching { URI(url).host?.lowercase().orEmpty() }.getOrDefault("")
+        val playerRequestReferer = referer?.takeIf(String::isNotBlank) ?: "${originOf(url)}/"
 
         // `hgcloud.to` is a redirect shell; try the active player mirrors before returning to it.
         if (!hostLower.contains("hgcloud.")) candidateUrls.add(url)
@@ -610,53 +611,64 @@ object WitAnimeExtractors {
             val candOrigin = originOf(candidate)
             val (status, html) = WitAnimeNetwork.httpGet(
                 url = candidate,
-                referer = referer ?: "${WitAnimeNetwork.mainUrl}/"
+                // The captured browser flow reaches the player from hgcloud.to, not WitAnime.
+                referer = playerRequestReferer
             ) ?: continue
             if (status !in 200..299 || html.length < 500) continue
 
             val combined = buildString {
                 append(html)
-                Regex("""eval\(function\(p,a,c,k,e,[dr]\).*?\)\)\s*;?""", setOf(RegexOption.DOT_MATCHES_ALL))
-                    .findAll(html)
-                    .forEach { match ->
-                        runCatching { JsUnpacker(match.value).unpack() }.getOrNull()?.let { unpacked ->
-                            append('\n').append(unpacked)
-                        }
+                WitAnimeHgCloudParser.extractPackedScripts(html).forEach { packedScript ->
+                    runCatching { JsUnpacker(packedScript).unpack() }.getOrNull()?.let { unpacked ->
+                        append('\n').append(unpacked)
                     }
+                }
             }
 
             val mediaCandidates = WitAnimeHgCloudParser.extractCandidates(combined, candOrigin)
+            val hasAlternates = mediaCandidates.size > 1
+            var emittedFromPlayer = false
             for (media in mediaCandidates) {
+                // Match the browser capture: same-origin Vibuxer media has a Referer but no Origin;
+                // cross-origin fallback hosts receive the player origin for CORS-sensitive HLS.
+                val mediaHeaders = if (originOf(media.url).equals(candOrigin, ignoreCase = true)) {
+                    emptyMap()
+                } else {
+                    mapOf("Origin" to candOrigin)
+                }
+                val mediaLabel = if (hasAlternates) "$label [${media.key.uppercase()}]" else label
                 when (media.kind) {
                     WitAnimeHgCloudParser.MediaKind.VIDEO -> {
                         callback(
                             newExtractorLink(
-                                source = label,
-                                name = label,
+                                source = mediaLabel,
+                                name = mediaLabel,
                                 url = WitAnimeNetwork.encodeUrlIfNeeded(media.url),
                                 type = ExtractorLinkType.VIDEO
                             ) {
-                                this.referer = "$candOrigin/"
+                                this.referer = candidate
                                 this.quality = fallbackQuality
-                                this.headers = mapOf("Origin" to candOrigin)
+                                if (mediaHeaders.isNotEmpty()) this.headers = mediaHeaders
                             }
                         )
-                        return
+                        emittedFromPlayer = true
                     }
 
                     WitAnimeHgCloudParser.MediaKind.HLS -> {
                         val emitted = emitSmartHls(
                             masterUrl = media.url,
-                            referer = "$candOrigin/",
-                            sourceLabel = label,
+                            referer = candidate,
+                            sourceLabel = mediaLabel,
                             fallbackQuality = fallbackQuality,
-                            extraHeaders = mapOf("Origin" to candOrigin),
+                            extraHeaders = mediaHeaders,
                             callback = callback
                         )
-                        if (emitted > 0) return
+                        if (emitted > 0) emittedFromPlayer = true
                     }
                 }
             }
+            // Preserve Vibuxer's hls3/hls2 fallbacks as separate links as well as its preferred hls4.
+            if (emittedFromPlayer) return
         }
     }
 
