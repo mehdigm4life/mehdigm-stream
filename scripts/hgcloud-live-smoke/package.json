@@ -5,6 +5,7 @@
   "description": "CI-only live playback probe for the WitAnime HGCloud extractor.",
   "license": "UNLICENSED",
   "dependencies": {
-    "js-unpacker": "1.0.2"
+    "js-unpacker": "1.0.2",
+    "playwright": "1.65.1"
   }
 }

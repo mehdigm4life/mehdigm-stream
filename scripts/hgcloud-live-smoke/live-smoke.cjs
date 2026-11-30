@@ -5,6 +5,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const JsUnpacker = require('js-unpacker');
+const { chromium } = require('playwright');
 
 const DEFAULT_WATCH_URL = 'https://witanime.site/watch/kanata-kara/9';
 const MIRRORS = [
@@ -28,6 +29,26 @@ const REDIRECT_CODES = new Set([301, 302, 303, 307, 308]);
 class CookieJar {
   constructor() {
     this.cookies = new Map();
+  }
+
+  import(cookies) {
+    for (const cookie of cookies || []) {
+      const domain = String(cookie.domain || '').replace(/^\\./, '').toLowerCase();
+      const cookiePath = cookie.path || '/';
+      if (!domain || !cookie.name) continue;
+      const expiresAt = Number(cookie.expires) > 0 ? Number(cookie.expires) * 1000 : Number.POSITIVE_INFINITY;
+      const key = `${domain}|${cookiePath}|${cookie.name}`;
+      if (expiresAt > Date.now()) {
+        this.cookies.set(key, {
+          name: cookie.name,
+          value: cookie.value,
+          domain,
+          path: cookiePath,
+          secure: Boolean(cookie.secure),
+          expiresAt,
+        });
+      }
+    }
   }
 
   save(response, requestUrl) {
@@ -650,22 +671,99 @@ async function probeDirectVideo(candidate, referer, origin) {
   return { qualities: [], hasDemuxedAudio: false, segmentUrl: result.url, contentType: result.contentType };
 }
 
+function hasCloudflareChallengeMarkup(html) {
+  return /Just a moment\.\.\.|_cf_chl_opt|challenge-platform|cf-mitigated/i.test(html);
+}
+
+function isCloudflareChallenge(status, html) {
+  return [403, 429, 503].includes(status) || hasCloudflareChallengeMarkup(html);
+}
+
+async function fetchWatchPage(watchUrl) {
+  let direct;
+  try {
+    direct = await fetchText(watchUrl, {
+      headers: {
+        accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
+        referer: `${new URL(watchUrl).origin}/`,
+        'sec-fetch-site': 'same-origin',
+        'sec-fetch-mode': 'navigate',
+        'sec-fetch-dest': 'document',
+        'upgrade-insecure-requests': '1',
+      },
+      timeoutMs: 25_000,
+    });
+  } catch (error) {
+    console.warn(`Direct HTTP watch-page request failed; trying Chromium: ${error.message}`);
+  }
+  if (direct?.response.ok && direct.text.length >= 500 && !isCloudflareChallenge(direct.response.status, direct.text)) {
+    return direct;
+  }
+
+  const status = direct?.response.status ?? 'network error';
+  console.warn(`Watch page returned ${status}; opening headless Chromium to solve the browser challenge.`);
+  let browser;
+  try {
+    browser = await chromium.launch({
+      headless: true,
+      args: ['--no-sandbox', '--disable-dev-shm-usage', '--disable-blink-features=AutomationControlled'],
+    });
+    const context = await browser.newContext({
+      userAgent: USER_AGENT,
+      locale: 'ar-MA',
+      timezoneId: 'Africa/Casablanca',
+      viewport: { width: 1365, height: 768 },
+      extraHTTPHeaders: { 'accept-language': 'ar,en-US;q=0.9,en;q=0.8' },
+    });
+    await context.addInitScript(() => {
+      Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
+      Object.defineProperty(navigator, 'languages', { get: () => ['ar', 'en-US', 'en'] });
+      Object.defineProperty(navigator, 'plugins', { get: () => [1, 2, 3] });
+      window.chrome ||= { runtime: {} };
+    });
+    const page = await context.newPage();
+    page.setDefaultTimeout(35_000);
+    let response;
+    try {
+      response = await page.goto(watchUrl, { waitUntil: 'domcontentloaded', timeout: 45_000 });
+    } catch (error) {
+      console.warn(`Chromium navigation warning: ${error.message}`);
+    }
+    await page.waitForFunction(() => {
+      const html = document.documentElement?.outerHTML || '';
+      return html.length > 500 && !document.title.toLowerCase().includes('just a moment') &&
+        !html.includes('_cf_chl_opt') && !html.includes('challenge-platform');
+    }, null, { timeout: 25_000 }).catch(() => {});
+    const pageData = await page.evaluate(() => ({
+      url: location.href,
+      title: document.title || '',
+      html: document.documentElement?.outerHTML || '',
+    }));
+    const cookies = await context.cookies();
+    liveCookieJar.import(cookies);
+
+    if (!pageData.html || pageData.html.length < 500 || hasCloudflareChallengeMarkup(pageData.html)) {
+      throw new Error(`Chromium could not clear the Cloudflare challenge (HTTP ${response?.status() ?? 'unknown'}, title="${pageData.title}", body=${shortText(pageData.html)}).`);
+    }
+    console.log(`Chromium loaded the watch page (HTTP ${response?.status() ?? 200}); imported ${cookies.length} session cookie(s).`);
+    return {
+      response: { ok: response?.ok() ?? true, status: response?.status() ?? 200 },
+      url: pageData.url,
+      text: pageData.html,
+    };
+  } catch (error) {
+    throw new Error(`Watch page remained blocked after browser fallback: ${error.message}`);
+  } finally {
+    await browser?.close().catch(() => {});
+  }
+}
+
 async function runLiveSmoke(watchUrl) {
   const parsedWatchUrl = new URL(watchUrl);
   if (!['http:', 'https:'].includes(parsedWatchUrl.protocol)) throw new Error('The watch URL must use HTTP or HTTPS.');
   console.log(`Live HGCloud smoke test: ${safeUrl(watchUrl)}`);
 
-  const watch = await fetchText(watchUrl, {
-    headers: {
-      accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
-      referer: `${parsedWatchUrl.origin}/`,
-      'sec-fetch-site': 'same-origin',
-      'sec-fetch-mode': 'navigate',
-      'sec-fetch-dest': 'document',
-      'upgrade-insecure-requests': '1',
-    },
-    timeoutMs: 25_000,
-  });
+  const watch = await fetchWatchPage(watchUrl);
   if (!watch.response.ok) {
     throw new Error(`Watch page returned HTTP ${watch.response.status}: ${safeUrl(watch.url)} (${shortText(watch.text)})`);
   }

@@ -109,6 +109,9 @@ jobs:
       - name: Install live smoke-test dependency
         run: npm ci --prefix scripts/hgcloud-live-smoke --ignore-scripts
 
+      - name: Install Chromium for Cloudflare browser fallback
+        run: node scripts/hgcloud-live-smoke/node_modules/playwright/cli.js install --with-deps chromium
+
       - name: Test live-smoke parsing against HGCloud fixtures
         run: node scripts/hgcloud-live-smoke/live-smoke.cjs --self-test
 
