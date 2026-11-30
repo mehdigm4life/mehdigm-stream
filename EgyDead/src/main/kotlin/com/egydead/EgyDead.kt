@@ -1192,32 +1192,23 @@ class EgyDead : MainAPI() {
         return candidates
     }
 
-    override suspend fun loadLinks(
-        data: String,
-        isCasting: Boolean,
-        subtitleCallback: (SubtitleFile) -> Unit,
-        callback: (ExtractorLink) -> Unit
-    ): Boolean = coroutineScope {
-        val detailUrl = "${stripWatchSuffix(EgyDeadNetwork.rewriteToActiveBase(data)).trimEnd('/')}/"
-        val watchUrl = "${detailUrl}watch/"
+    private suspend fun loadCandidatesFromDetail(detailUrl: String): List<CandidateServer> {
+        val watchUrl = "${detailUrl.trimEnd('/')}/watch/"
 
-        // Primary 2026 method: GET `<detailUrl>/watch/`
+        // Primary method: GET the episode watch page.
         val watchDoc = EgyDeadNetwork.fetchDocument(watchUrl, referer = detailUrl)
         var candidates = if (watchDoc != null) collectCandidateServers(watchDoc, watchUrl) else emptyList()
 
-        // Fallback 1: Legacy POST `View=1` on `detailUrl`
+        // Legacy site versions render servers only after the old View=1 form POST.
         if (candidates.isEmpty()) {
             val postDoc = EgyDeadNetwork.postDocument(detailUrl, mapOf("View" to "1"), referer = detailUrl)
-            if (postDoc != null) {
-                candidates = collectCandidateServers(postDoc, detailUrl)
-            }
+            if (postDoc != null) candidates = collectCandidateServers(postDoc, detailUrl)
         }
 
-        // Fallback 2: Inline servers on `detailUrl`
+        // Some episode pages keep the player inline or link to a custom watch slug.
         if (candidates.isEmpty()) {
             val detailDoc = EgyDeadNetwork.fetchDocument(detailUrl, referer = detailUrl)
             if (detailDoc != null) {
-                // Follow explicit watch button href if custom slug
                 val customWatchHref = detailDoc.selectFirst("a[href*=\"/watch\"]")?.attr("abs:href")
                 if (!customWatchHref.isNullOrBlank() && !customWatchHref.equals(watchUrl, ignoreCase = true)) {
                     val customWatchDoc = EgyDeadNetwork.fetchDocument(customWatchHref, referer = detailUrl)
@@ -1225,10 +1216,27 @@ class EgyDead : MainAPI() {
                         candidates = collectCandidateServers(customWatchDoc, customWatchHref)
                     }
                 }
-                if (candidates.isEmpty()) {
-                    candidates = collectCandidateServers(detailDoc, detailUrl)
-                }
+                if (candidates.isEmpty()) candidates = collectCandidateServers(detailDoc, detailUrl)
             }
+        }
+        return candidates
+    }
+
+    override suspend fun loadLinks(
+        data: String,
+        isCasting: Boolean,
+        subtitleCallback: (SubtitleFile) -> Unit,
+        callback: (ExtractorLink) -> Unit
+    ): Boolean = coroutineScope {
+        val detailUrl = "${stripWatchSuffix(EgyDeadNetwork.rewriteToActiveBase(data)).trimEnd('/')}/"
+        // Scraped pages may use `/episode/`, while older installations expose `/episodes/`.
+        // Try the exact site URL first, then the legacy plural alias so either route can supply MegaMax.
+        val detailUrls = listOf(detailUrl, EgyDeadNetwork.upgradeLegacyPath(detailUrl))
+            .distinctBy { it.lowercase().trimEnd('/') }
+        var candidates = emptyList<CandidateServer>()
+        for (candidateDetailUrl in detailUrls) {
+            candidates = loadCandidatesFromDetail(candidateDetailUrl)
+            if (candidates.isNotEmpty()) break
         }
 
         if (candidates.isEmpty()) return@coroutineScope false

@@ -59,7 +59,7 @@ import javax.net.ssl.X509TrustManager
 import kotlin.coroutines.resume
 
 /**
- * Network and Cloudflare session transport for EgyDead (v25).
+ * Network and Cloudflare session transport for EgyDead (v26).
  *
  * Cloudflare clearance is acquired only in the user's visible WebView session; cookies are kept
  * in WebView memory and are never copied from a HAR or written to persistent preferences. A
@@ -433,21 +433,31 @@ object EgyDeadNetwork {
             .replace(Regex("(?i)(https?://[^/]+)/assembly/"), "$1/film-series/")
     }
 
+    private fun isCurrentEpisodeOrSeasonPath(url: String): Boolean {
+        val parsed = runCatching { URI(encodeUrl(url)) }.getOrNull() ?: return false
+        val host = parsed.host?.lowercase().orEmpty()
+        val path = parsed.rawPath.orEmpty()
+        return host.contains("egydead.") &&
+            Regex("(?i)^/(?:episode|season)/").containsMatchIn(path)
+    }
+
     fun rewriteToActiveBase(url: String): String {
         val base = getBaseUrl().trimEnd('/')
         val trimmed = url.trim()
-        if (trimmed.startsWith("/")) {
-            return encodeUrl(upgradeLegacyPath("$base$trimmed"))
-        }
-        val upgraded = upgradeLegacyPath(encodeUrl(trimmed))
-        val parsed = runCatching { URI(upgraded) }.getOrNull() ?: return upgraded
-        val host = parsed.host?.lowercase() ?: return upgraded
+        val absolute = if (trimmed.startsWith("/")) "$base$trimmed" else encodeUrl(trimmed)
+
+        // Keep the live site's singular episode/season routes intact. The provider scrapes these
+        // paths directly, and rewriting `/episode/...` to `/episodes/...` can turn a valid episode
+        // URL into a page with no watch servers (including its MegaMax entry).
+        val routed = if (isCurrentEpisodeOrSeasonPath(absolute)) absolute else upgradeLegacyPath(absolute)
+        val parsed = runCatching { URI(routed) }.getOrNull() ?: return routed
+        val host = parsed.host?.lowercase() ?: return routed
         return if (host.contains("egydead.")) {
             val rawPath = parsed.rawPath?.ifEmpty { "/" } ?: "/"
             val rawQuery = parsed.rawQuery?.let { "?$it" }.orEmpty()
             "$base$rawPath$rawQuery"
         } else {
-            upgraded
+            routed
         }
     }
 

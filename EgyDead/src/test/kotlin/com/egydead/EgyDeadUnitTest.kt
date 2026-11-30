@@ -69,6 +69,14 @@ class EgyDeadUnitTest {
             EgyDeadNetwork.upgradeLegacyPath("https://tv11.egydead.live/season/lupin-s04/")
         )
         assertEquals(
+            "https://tv11.egydead.live/episode/carrie-s01e01/",
+            EgyDeadNetwork.rewriteToActiveBase("https://tv11.egydead.live/episode/carrie-s01e01/")
+        )
+        assertEquals(
+            "https://tv11.egydead.live/season/carrie-s01/",
+            EgyDeadNetwork.rewriteToActiveBase("https://tv11.egydead.live/season/carrie-s01/")
+        )
+        assertEquals(
             "https://tv11.egydead.live/Series/ao-no-hako-2024/",
             EgyDeadNetwork.upgradeLegacyPath("https://tv11.egydead.live/serie/ao-no-hako-2024/")
         )
