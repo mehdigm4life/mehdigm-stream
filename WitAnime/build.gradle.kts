@@ -1,4 +1,4 @@
-version = 25
+version = 26
 
 cloudstream {
     description = "ويت أنمي (WitAnime) — أنمي مترجم ومدبلج وأفلام أنمي بجودة عالية."
