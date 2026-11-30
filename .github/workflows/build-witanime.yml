@@ -25,6 +25,9 @@ jobs:
   build:
     if: "!contains(github.event.head_commit.message, '[skip ci]') && !contains(github.event.head_commit.message, '🤖')"
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      checks: write
 
     steps:
       - name: Checkout repository
@@ -41,8 +44,50 @@ jobs:
         run: |
           chmod +x gradlew
           echo "sdk.dir=$ANDROID_HOME" > local.properties
-          ./gradlew :WitAnime:testDebugUnitTest :WitAnime:make --no-daemon --stacktrace
+          set -o pipefail
+          ./gradlew :WitAnime:testDebugUnitTest :WitAnime:make --no-daemon --stacktrace 2>&1 | tee "$RUNNER_TEMP/witanime-gradle-build.log"
           test -s WitAnime/build/WitAnime.cs3
+
+      - name: Publish build diagnostics to a GitHub Check
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_SHA: ${{ github.sha }}
+          GH_REPO: ${{ github.repository }}
+          JOB_STATUS: ${{ job.status }}
+          BUILD_LOG_PATH: ${{ runner.temp }}/witanime-gradle-build.log
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import subprocess
+
+          log_path = Path(os.environ["BUILD_LOG_PATH"])
+          log = log_path.read_text(encoding="utf-8", errors="replace") if log_path.exists() else "No Gradle log was captured."
+          log = re.sub(r"(?i)(authorization\s*:\s*bearer\s+)[^\s]+", r"\1[redacted]", log)
+          log = re.sub(r"gh[pousr]_[A-Za-z0-9_]{20,}", "[redacted-gh-token]", log)
+          conclusion = os.environ.get("JOB_STATUS", "failure")
+          if conclusion not in {"success", "failure", "cancelled"}:
+              conclusion = "failure"
+          payload = {
+              "name": "WitAnime Gradle Diagnostics",
+              "head_sha": os.environ["GH_SHA"],
+              "status": "completed",
+              "conclusion": conclusion,
+              "output": {
+                  "title": f"WitAnime Gradle test/build ({conclusion})",
+                  "summary": (log[-12000:] or "The Gradle build produced no log output."),
+              },
+          }
+          payload_path = Path(os.environ["RUNNER_TEMP"]) / "witanime-build-check.json"
+          payload_path.write_text(json.dumps(payload), encoding="utf-8")
+          subprocess.run(
+              ["gh", "api", "--method", "POST", f"repos/{os.environ['GH_REPO']}/check-runs", "--input", str(payload_path)],
+              check=False,
+          )
+          PY
 
       - name: Upload WitAnime.cs3 artifact
         uses: actions/upload-artifact@v4
