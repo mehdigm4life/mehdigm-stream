@@ -71,6 +71,12 @@ jobs:
           conclusion = os.environ.get("JOB_STATUS", "failure")
           if conclusion not in {"success", "failure", "cancelled"}:
               conclusion = "failure"
+          diagnostic_lines = [
+              line for line in log.splitlines()
+              if re.search(r"(?i)(?:^e:|error:|failed|unresolved reference|type mismatch|cannot infer|expecting)", line)
+          ]
+          diagnostic_text = "\n".join(diagnostic_lines[:100]) or "No compiler/test diagnostic lines matched."
+          summary = f"Compiler/test diagnostics:\n{diagnostic_text}\n\nGradle log tail:\n{log[-4000:]}"
           payload = {
               "name": "WitAnime Gradle Diagnostics",
               "head_sha": os.environ["GH_SHA"],
@@ -78,7 +84,7 @@ jobs:
               "conclusion": conclusion,
               "output": {
                   "title": f"WitAnime Gradle test/build ({conclusion})",
-                  "summary": (log[-12000:] or "The Gradle build produced no log output."),
+                  "summary": summary[-12000:],
               },
           }
           payload_path = Path(os.environ["RUNNER_TEMP"]) / "witanime-build-check.json"
