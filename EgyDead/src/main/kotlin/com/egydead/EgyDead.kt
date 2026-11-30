@@ -1155,11 +1155,11 @@ class EgyDead : MainAPI() {
                 ?: "WatchServer"
 
             val qualityText = sequenceOf(element, row).mapNotNull { context ->
-                context.selectFirst(".ser-quality, .server-quality, .quality, .resolution, em, [data-quality]")
-                    ?.let { it.text().trim().ifBlank { it.attr("data-quality") } }
-                    ?.takeIf { it.isNotBlank() }
-                    ?: context.attr("data-quality").trim().takeIf { it.isNotBlank() }
+                context.attr("data-quality").trim().takeIf { it.isNotBlank() }
                     ?: context.attr("data-resolution").trim().takeIf { it.isNotBlank() }
+                    ?: context.selectFirst(".ser-quality, .server-quality, .quality, .resolution, em, [data-quality]")
+                        ?.let { it.attr("data-quality").trim().ifBlank { it.text().trim() } }
+                        ?.takeIf { it.isNotBlank() }
             }.firstOrNull()
             val qualityHint = EgyDeadExtractorKit.parseQuality(qualityText)
 
