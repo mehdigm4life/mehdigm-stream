@@ -62,7 +62,7 @@ import javax.net.ssl.X509TrustManager
 import kotlin.coroutines.resume
 
 /**
- * Network & Cloudflare transport layer for EgyDead (v22).
+ * Network & Cloudflare transport layer for EgyDead (v23).
  *
  * Root causes resolved from real-device telemetry (`WebView 150.0.7871.63`, `PowerVR Rogue GE8320`):
  * 1. Guaranteed `HttpOnly` cookie purge ([purgeAllWebViewCookies]): Cloudflare sets `cf_clearance`
@@ -87,7 +87,8 @@ object EgyDeadNetwork {
     private const val BRIDGE_HTML =
         "<!doctype html><html><head><meta charset=\"utf-8\"><link rel=\"icon\" href=\"data:,\"></head><body>ok</body></html>"
 
-    const val DEFAULT_BASE_URL = "https://tv10.egydead.live"
+    const val DEFAULT_BASE_URL = "https://tv11.egydead.live"
+    private const val LEGACY_DEFAULT_DOMAIN_HOST = "tv10.egydead.live"
     const val HOME_LANDING_PATH = "/h3/"
 
     const val DEFAULT_USER_AGENT =
@@ -476,10 +477,24 @@ object EgyDeadNetwork {
         }
     }
 
+    internal fun migrateDiscoveredDomain(domain: String?): String? {
+        val normalized = EgyDeadPrefs.normalizeDomainOrigin(domain) ?: return null
+        val host = runCatching { URI(normalized).host }.getOrNull()
+        return if (host?.equals(LEGACY_DEFAULT_DOMAIN_HOST, ignoreCase = true) == true) {
+            DEFAULT_BASE_URL
+        } else {
+            normalized
+        }
+    }
+
     fun getBaseUrl(): String {
         EgyDeadPrefs.customDomain?.let { return it }
         activeBaseUrl?.let { return it }
-        val initial = EgyDeadPrefs.discoveredDomain ?: DEFAULT_BASE_URL
+        val discovered = EgyDeadPrefs.discoveredDomain
+        val initial = migrateDiscoveredDomain(discovered) ?: DEFAULT_BASE_URL
+        if (discovered != null && initial != discovered) {
+            EgyDeadPrefs.discoveredDomain = initial
+        }
         activeBaseUrl = initial
         return initial
     }
