@@ -90,6 +90,7 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: read
+      checks: write
     env:
       WITANIME_WATCH_URL: ${{ inputs.watch_url }}
       WITANIME_EXPECTED_TITLE: ${{ inputs.expected_title }}
@@ -112,4 +113,45 @@ jobs:
         run: node scripts/hgcloud-live-smoke/live-smoke.cjs --self-test
 
       - name: Verify live HGCloud source, HLS qualities, and first media segment
-        run: node scripts/hgcloud-live-smoke/live-smoke.cjs
+        run: |
+          set -o pipefail
+          node scripts/hgcloud-live-smoke/live-smoke.cjs 2>&1 | tee "$RUNNER_TEMP/witanime-hgcloud-live-smoke.log"
+
+      - name: Publish live-smoke diagnostics to a GitHub Check
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_SHA: ${{ github.sha }}
+          GH_REPO: ${{ github.repository }}
+          JOB_STATUS: ${{ job.status }}
+          LIVE_LOG_PATH: ${{ runner.temp }}/witanime-hgcloud-live-smoke.log
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          import subprocess
+
+          log_path = Path(os.environ["LIVE_LOG_PATH"])
+          log = log_path.read_text(encoding="utf-8", errors="replace") if log_path.exists() else "No live-smoke output was captured."
+          conclusion = os.environ.get("JOB_STATUS", "failure")
+          if conclusion not in {"success", "failure", "cancelled"}:
+              conclusion = "failure"
+          summary = log[-10000:] or "The live-smoke script produced no output."
+          payload = {
+              "name": "WitAnime HGCloud Live Smoke",
+              "head_sha": os.environ["GH_SHA"],
+              "status": "completed",
+              "conclusion": conclusion,
+              "output": {
+                  "title": f"WitAnime HGCloud live playback probe ({conclusion})",
+                  "summary": summary,
+              },
+          }
+          payload_path = Path("hgcloud-live-check.json")
+          payload_path.write_text(json.dumps(payload), encoding="utf-8")
+          subprocess.run(
+              ["gh", "api", "--method", "POST", f"repos/{os.environ['GH_REPO']}/check-runs", "--input", str(payload_path)],
+              check=False,
+          )
+          PY
