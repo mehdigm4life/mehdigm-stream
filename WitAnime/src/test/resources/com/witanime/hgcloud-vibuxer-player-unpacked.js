@@ -1,0 +1,1 @@
+var links={"hls3":"https://cdn.example/hls3/episode/master.txt","hls4":"/stream/session/episode/1700000000/123456/master.m3u8","hls2":"https://fallback.example/hls2/episode/master.m3u8?token=fixture"};

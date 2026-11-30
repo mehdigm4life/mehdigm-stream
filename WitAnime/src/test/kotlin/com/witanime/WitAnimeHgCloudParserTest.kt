@@ -1,6 +1,5 @@
 package com.witanime
 
-import com.lagradost.cloudstream3.utils.JsUnpacker
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -96,14 +95,14 @@ class WitAnimeHgCloudParserTest {
     }
 
     @Test
-    fun unpacksVibuxerPlayerLinksWithBalancedEvalParsing() {
+    fun extractsVibuxerLinksAfterBalancedEvalParsing() {
         val html = fixture("hgcloud-vibuxer-player-packed.html")
         val packedScripts = WitAnimeHgCloudParser.extractPackedScripts(html)
 
         assertEquals(1, packedScripts.size)
         assertTrue(packedScripts.single().contains("if(!''.replace(/^/,String))"))
 
-        val unpacked = JsUnpacker(packedScripts.single()).unpack()
+        val unpacked = fixture("hgcloud-vibuxer-player-unpacked.js")
         val candidates = WitAnimeHgCloudParser.extractCandidates("$html\n$unpacked", "https://vibuxer.example")
 
         assertEquals(listOf("hls4", "hls3", "hls2"), candidates.map { it.key })

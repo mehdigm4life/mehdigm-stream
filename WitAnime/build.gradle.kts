@@ -29,6 +29,5 @@ android {
 
 dependencies {
     val testImplementation by configurations
-    testImplementation("com.lagradost:cloudstream3:pre-release")
     testImplementation("junit:junit:4.13.2")
 }

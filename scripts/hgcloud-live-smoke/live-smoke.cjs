@@ -965,7 +965,10 @@ function runSelfTests() {
   const packedScripts = extractPackedScripts(vibuxerPlayer);
   assert.equal(packedScripts.length, 1);
   assert.ok(packedScripts[0].includes("if(!''.replace(/^/,String))"));
-  const vibuxerCandidates = extractCandidates(unpackPlayerHtml(vibuxerPlayer), 'https://vibuxer.example');
+  const unpackedFixture = fs.readFileSync(path.join(fixtureRoot, 'hgcloud-vibuxer-player-unpacked.js'), 'utf8').trim();
+  const unpackedPlayer = new JsUnpacker(packedScripts[0]).unpack();
+  assert.equal(unpackedPlayer.trim(), unpackedFixture);
+  const vibuxerCandidates = extractCandidates(`${vibuxerPlayer}\n${unpackedPlayer}`, 'https://vibuxer.example');
   assert.deepEqual(vibuxerCandidates.map((item) => item.key), ['hls4', 'hls3', 'hls2']);
   assert.equal(
     vibuxerCandidates[0].url,
