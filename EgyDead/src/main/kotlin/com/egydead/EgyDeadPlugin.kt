@@ -103,7 +103,7 @@ class EgyDeadPlugin : Plugin() {
         root.addView(activeDomainLabel)
 
         val domainInput = EditText(context).apply {
-            hint = "اتركه فارغاً للاكتشاف التلقائي (مثال: https://tv10.egydead.live)"
+            hint = "اتركه فارغاً للاكتشاف التلقائي (مثال: https://tv11.egydead.live)"
             setHintTextColor(Color.parseColor("#687080"))
             setTextColor(Color.WHITE)
             textSize = 13f

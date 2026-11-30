@@ -43,7 +43,7 @@ class EgyDeadLiveE2ETest {
             "Skipping live extractor test unless EGYDEAD_LIVE_TESTS=1",
             System.getenv("EGYDEAD_LIVE_TESTS") == "1"
         )
-        val refWatch = "https://tv10.egydead.live/fall-2-deadpoint-2026-1080p-web-dl-1/watch/"
+        val refWatch = "https://tv11.egydead.live/fall-2-deadpoint-2026-1080p-web-dl-1/watch/"
 
         val megaLinks = Collections.synchronizedList(mutableListOf<ExtractorLink>())
         val megaSubs = Collections.synchronizedList(mutableListOf<SubtitleFile>())

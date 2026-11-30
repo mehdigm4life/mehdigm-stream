@@ -342,7 +342,7 @@ class EgyDead : MainAPI() {
 
     /**
      * Parses a specific curated section (`#featured` -> `المواضيع المميزه`, `#recent` -> `المضاف حديثا`)
-     * from EgyDead's official landing page (`https://tv10.egydead.live/h3/`).
+     * from EgyDead's official landing page (`https://tv11.egydead.live/h3/`).
      */
     internal fun parseHomeLandingSection(doc: Document, sectionKey: String): List<SearchResponse> {
         val keywords = when (sectionKey) {

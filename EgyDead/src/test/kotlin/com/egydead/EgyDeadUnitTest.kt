@@ -35,46 +35,46 @@ class EgyDeadUnitTest {
             "Lupin",
             EgyDead.cleanSeriesRootTitle("مسلسل Lupin الموسم الاول الحلقة 3 مترجمة")
         )
-        assertTrue(EgyDead.isDubbedText("مسلسل لوبين مدبلج", "https://tv10.egydead.live/seasons/lupin-s04-ar/"))
-        assertFalse(EgyDead.isDubbedText("مسلسل Lupin مترجم", "https://tv10.egydead.live/seasons/lupin-s04/"))
+        assertTrue(EgyDead.isDubbedText("مسلسل لوبين مدبلج", "https://tv11.egydead.live/seasons/lupin-s04-ar/"))
+        assertFalse(EgyDead.isDubbedText("مسلسل Lupin مترجم", "https://tv11.egydead.live/seasons/lupin-s04/"))
     }
 
     @Test
     fun testSeasonAndEpisodeNumberParsing() {
         assertEquals(1, EgyDead.parseSeasonNumber("مسلسل Rome الموسم الاول مترجم"))
         assertEquals(2, EgyDead.parseSeasonNumber("مسلسل Rome الموسم الثاني مترجم"))
-        assertEquals(4, EgyDead.parseSeasonNumber("مسلسل Lupin الموسم الرابع", "https://tv10.egydead.live/seasons/lupin-s04/"))
+        assertEquals(4, EgyDead.parseSeasonNumber("مسلسل Lupin الموسم الرابع", "https://tv11.egydead.live/seasons/lupin-s04/"))
         assertEquals(11, EgyDead.parseSeasonNumber("الموسم الحادي عشر"))
         assertEquals(12, EgyDead.parseSeasonNumber("الموسم الثاني عشر"))
 
-        assertEquals(0, EgyDead.parseEpisodeNumber("حلقه 00", "https://tv10.egydead.live/episodes/ao-no-hako-ep-00/"))
-        assertEquals(1, EgyDead.parseEpisodeNumber("الحلقة 1", "https://tv10.egydead.live/episodes/lupin-s04e01/"))
+        assertEquals(0, EgyDead.parseEpisodeNumber("حلقه 00", "https://tv11.egydead.live/episodes/ao-no-hako-ep-00/"))
+        assertEquals(1, EgyDead.parseEpisodeNumber("الحلقة 1", "https://tv11.egydead.live/episodes/lupin-s04e01/"))
         assertEquals(24, EgyDead.parseEpisodeNumber("مشاهدة انمي Lupin III Part V الحلقة 24 الاخيرة"))
         assertEquals(1001, EgyDead.parseEpisodeNumber("اوفا 1"))
     }
 
     @Test
     fun testUrlEncodingAndLegacyPathUpgrade() {
-        val rawArabic = "https://tv10.egydead.live/مشاهدة-فيلم-fall-2022-مترجم/"
+        val rawArabic = "https://tv11.egydead.live/مشاهدة-فيلم-fall-2022-مترجم/"
         val encoded = EgyDeadNetwork.encodeUrl(rawArabic)
         assertFalse(encoded.contains("مشاهدة"))
         assertEquals(encoded, EgyDeadNetwork.encodeUrl(encoded))
 
         assertEquals(
-            "https://tv10.egydead.live/episodes/lupin-s04e01/",
-            EgyDeadNetwork.upgradeLegacyPath("https://tv10.egydead.live/episode/lupin-s04e01/")
+            "https://tv11.egydead.live/episodes/lupin-s04e01/",
+            EgyDeadNetwork.upgradeLegacyPath("https://tv11.egydead.live/episode/lupin-s04e01/")
         )
         assertEquals(
-            "https://tv10.egydead.live/seasons/lupin-s04/",
-            EgyDeadNetwork.upgradeLegacyPath("https://tv10.egydead.live/season/lupin-s04/")
+            "https://tv11.egydead.live/seasons/lupin-s04/",
+            EgyDeadNetwork.upgradeLegacyPath("https://tv11.egydead.live/season/lupin-s04/")
         )
         assertEquals(
-            "https://tv10.egydead.live/Series/ao-no-hako-2024/",
-            EgyDeadNetwork.upgradeLegacyPath("https://tv10.egydead.live/serie/ao-no-hako-2024/")
+            "https://tv11.egydead.live/Series/ao-no-hako-2024/",
+            EgyDeadNetwork.upgradeLegacyPath("https://tv11.egydead.live/serie/ao-no-hako-2024/")
         )
         assertEquals(
-            "https://tv10.egydead.live/film-series/fall-movies-collection/",
-            EgyDeadNetwork.upgradeLegacyPath("https://tv10.egydead.live/assembly/fall-movies-collection/")
+            "https://tv11.egydead.live/film-series/fall-movies-collection/",
+            EgyDeadNetwork.upgradeLegacyPath("https://tv11.egydead.live/assembly/fall-movies-collection/")
         )
     }
 
@@ -156,21 +156,21 @@ class EgyDeadUnitTest {
             <html><body>
               <ul class="posts-list">
                 <li class="movieItem">
-                  <a href="https://tv10.egydead.live/fall-2-deadpoint-2026-1080p-web-dl-1/" title="مشاهدة فيلم Fall 2 Deadpoint 2026 مترجم">
-                    <img src="https://tv10.egydead.live/wp-content/uploads/2026/04/Fall-2.jpg" />
+                  <a href="https://tv11.egydead.live/fall-2-deadpoint-2026-1080p-web-dl-1/" title="مشاهدة فيلم Fall 2 Deadpoint 2026 مترجم">
+                    <img src="https://tv11.egydead.live/wp-content/uploads/2026/04/Fall-2.jpg" />
                     <span class="label">1080p WEB-DL</span>
                     <h1 class="BottomTitle">مشاهدة فيلم Fall 2 Deadpoint 2026 مترجم</h1>
                   </a>
                 </li>
                 <li class="movieItem">
-                  <a href="https://tv10.egydead.live/Series/lupin-all-seasons/" title="مسلسل Lupin جميع المواسم">
-                    <img data-src="https://tv10.egydead.live/wp-content/uploads/2026/04/Lupin.jpg" />
+                  <a href="https://tv11.egydead.live/Series/lupin-all-seasons/" title="مسلسل Lupin جميع المواسم">
+                    <img data-src="https://tv11.egydead.live/wp-content/uploads/2026/04/Lupin.jpg" />
                     <h1 class="BottomTitle">مسلسل Lupin جميع المواسم</h1>
                   </a>
                 </li>
                 <li class="movieItem">
-                  <a href="https://tv10.egydead.live/episodes/ao-no-hako-s01e05/watch/" title="انمي Ao no Hako الحلقة 5 مترجمة">
-                    <img src="https://tv10.egydead.live/wp-content/uploads/2026/04/Ao.jpg" />
+                  <a href="https://tv11.egydead.live/episodes/ao-no-hako-s01e05/watch/" title="انمي Ao no Hako الحلقة 5 مترجمة">
+                    <img src="https://tv11.egydead.live/wp-content/uploads/2026/04/Ao.jpg" />
                     <h1 class="BottomTitle">انمي Ao no Hako الحلقة 5 مترجمة</h1>
                   </a>
                 </li>
@@ -178,14 +178,14 @@ class EgyDeadUnitTest {
             </body></html>
         """.trimIndent()
 
-        val cards = api.parseCardList(Jsoup.parse(catalogHtml, "https://tv10.egydead.live/"))
+        val cards = api.parseCardList(Jsoup.parse(catalogHtml, "https://tv11.egydead.live/"))
         assertEquals(3, cards.size)
         assertEquals("Fall 2 Deadpoint 2026", cards[0].name)
         assertEquals(TvType.Movie, cards[0].type)
         assertEquals(TvType.TvSeries, cards[1].type)
         assertEquals(TvType.Anime, cards[2].type)
         // Ensure `/watch/` suffix was stripped cleanly on episode card
-        assertEquals("https://tv10.egydead.live/episodes/ao-no-hako-s01e05/", cards[2].url)
+        assertEquals("https://tv11.egydead.live/episodes/ao-no-hako-s01e05/", cards[2].url)
 
         val watchHtml = """
             <html><body>
@@ -215,8 +215,8 @@ class EgyDeadUnitTest {
         """.trimIndent()
 
         val rawCandidates = api.collectCandidateServers(
-            Jsoup.parse(watchHtml, "https://tv10.egydead.live/fall-2/watch/"),
-            "https://tv10.egydead.live/fall-2/watch/"
+            Jsoup.parse(watchHtml, "https://tv11.egydead.live/fall-2/watch/"),
+            "https://tv11.egydead.live/fall-2/watch/"
         )
         // YouTube trailer iframe must be excluded, leaving 2 watch + 3 download = 5 raw candidates
         assertEquals(5, rawCandidates.size)
@@ -234,12 +234,21 @@ class EgyDeadUnitTest {
     @Test
     fun testDomainNormalizationCloudflareDetectionAndHomeH3Sections() {
         assertEquals(
-            "https://tv10.egydead.live",
-            EgyDeadPrefs.normalizeDomainOrigin("https://tv10.egydead.live/h3/")
+            "https://tv11.egydead.live",
+            EgyDeadPrefs.normalizeDomainOrigin("https://tv11.egydead.live/h3/")
         )
         assertEquals(
-            "https://tv10.egydead.live",
-            EgyDeadPrefs.normalizeDomainOrigin("tv10.egydead.live/h3")
+            "https://tv11.egydead.live",
+            EgyDeadPrefs.normalizeDomainOrigin("tv11.egydead.live/h3")
+        )
+        assertEquals("https://tv11.egydead.live", EgyDeadNetwork.DEFAULT_BASE_URL)
+        assertEquals(
+            EgyDeadNetwork.DEFAULT_BASE_URL,
+            EgyDeadNetwork.migrateDiscoveredDomain("https://tv10.egydead.live/h3/")
+        )
+        assertEquals(
+            "https://mirror.egydead.live",
+            EgyDeadNetwork.migrateDiscoveredDomain("https://mirror.egydead.live/h3/")
         )
         assertTrue(EgyDeadNetwork.isCloudflareBlock(403, "<html><head><title>Just a moment...</title></head><body>__cf_chl_opt</body></html>"))
         assertFalse(EgyDeadNetwork.isValidEgyDeadHtml(403, "<html><head><title>Just a moment...</title></head></html>"))
@@ -251,8 +260,8 @@ class EgyDeadUnitTest {
                 <h1>المواضيع المميزه</h1>
                 <ul class="posts-list">
                   <li class="movieItem">
-                    <a href="https://tv10.egydead.live/episodes/black-clover-s02e04/" title="انمي Black Clover الموسم الثاني الحلقة 4 مترجمة">
-                      <img src="https://tv10.egydead.live/wp-content/uploads/2026/10/Black-Clover.jpg" />
+                    <a href="https://tv11.egydead.live/episodes/black-clover-s02e04/" title="انمي Black Clover الموسم الثاني الحلقة 4 مترجمة">
+                      <img src="https://tv11.egydead.live/wp-content/uploads/2026/10/Black-Clover.jpg" />
                       <h1 class="BottomTitle">انمي Black Clover الموسم الثاني الحلقة 4 مترجمة</h1>
                     </a>
                   </li>
@@ -262,8 +271,8 @@ class EgyDeadUnitTest {
                 <h1>المضاف حديثا</h1>
                 <ul class="posts-list">
                   <li class="movieItem">
-                    <a href="https://tv10.egydead.live/spider-man-brand-new-day-2026/" title="مشاهدة فيلم Spider Man Brand New Day 2026 مترجم">
-                      <img src="https://tv10.egydead.live/wp-content/uploads/2026/08/Spider-Man.jpg" />
+                    <a href="https://tv11.egydead.live/spider-man-brand-new-day-2026/" title="مشاهدة فيلم Spider Man Brand New Day 2026 مترجم">
+                      <img src="https://tv11.egydead.live/wp-content/uploads/2026/08/Spider-Man.jpg" />
                       <h1 class="BottomTitle">مشاهدة فيلم Spider Man Brand New Day 2026 مترجم</h1>
                     </a>
                   </li>
@@ -273,12 +282,12 @@ class EgyDeadUnitTest {
         """.trimIndent()
 
         val api = EgyDead()
-        val h3Doc = Jsoup.parse(h3Html, "https://tv10.egydead.live/h3/")
+        val h3Doc = Jsoup.parse(h3Html, "https://tv11.egydead.live/h3/")
         val featured = api.parseHomeLandingSection(h3Doc, "featured")
         val recent = api.parseHomeLandingSection(h3Doc, "recent")
 
         assertEquals(1, featured.size)
-        assertEquals("https://tv10.egydead.live/episodes/black-clover-s02e04/", featured[0].url)
+        assertEquals("https://tv11.egydead.live/episodes/black-clover-s02e04/", featured[0].url)
         assertEquals(1, recent.size)
         assertEquals("Spider Man Brand New Day 2026", recent[0].name)
     }
@@ -289,9 +298,9 @@ class EgyDeadUnitTest {
             <html dir="rtl" lang="ar">
               <head><title>لحظة من فضلك...</title></head>
               <body>
-                <div class="main-wrapper"><h1>tv10.egydead.live</h1></div>
+                <div class="main-wrapper"><h1>tv11.egydead.live</h1></div>
                 <div id="XWAst9"><div><div><input type="hidden" name="cf-turnstile-response" /></div></div></div>
-                <script>window._cf_chl_opt={cZone:'tv10.egydead.live'};</script>
+                <script>window._cf_chl_opt={cZone:'tv11.egydead.live'};</script>
               </body>
             </html>
         """.trimIndent()
@@ -303,9 +312,9 @@ class EgyDeadUnitTest {
             <html dir="ltr" lang="en-US">
               <head><title>Just a moment...</title></head>
               <body>
-                <h1>tv10.egydead.live</h1>
+                <h1>tv11.egydead.live</h1>
                 <script src="https://challenges.cloudflare.com/turnstile/v0/g/f17545a2/api.js"></script>
-                <script>window._cf_chl_opt={cZone:'tv10.egydead.live'};</script>
+                <script>window._cf_chl_opt={cZone:'tv11.egydead.live'};</script>
               </body>
             </html>
         """.trimIndent()
@@ -334,9 +343,9 @@ class EgyDeadUnitTest {
 
         val cfgJson = EgyDeadNetwork.buildFetchConfigJson(
             reqId = "req-123",
-            url = "https://tv10.egydead.live/fall-2-deadpoint-2026/",
+            url = "https://tv11.egydead.live/fall-2-deadpoint-2026/",
             method = "POST",
-            referer = "https://tv10.egydead.live/h3/",
+            referer = "https://tv11.egydead.live/h3/",
             body = "View=1",
             headers = mapOf(
                 "Accept" to "text/html",
@@ -349,7 +358,7 @@ class EgyDeadUnitTest {
         assertEquals("req-123", parsed.getString("id"))
         assertEquals("POST", parsed.getString("method"))
         assertEquals("View=1", parsed.getString("body"))
-        assertEquals("https://tv10.egydead.live/h3/", parsed.getString("referer"))
+        assertEquals("https://tv11.egydead.live/h3/", parsed.getString("referer"))
         val hdrs = parsed.getJSONObject("headers")
         assertEquals("XMLHttpRequest", hdrs.getString("X-Requested-With"))
         assertFalse("Forbidden browser Cookie header must not be passed to window.fetch", hdrs.has("Cookie"))

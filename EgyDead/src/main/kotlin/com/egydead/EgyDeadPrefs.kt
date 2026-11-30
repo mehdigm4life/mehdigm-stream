@@ -30,8 +30,8 @@ object EgyDeadPrefs {
     }
 
     /**
-     * Normalizes user-entered or redirected URLs such as `https://tv10.egydead.live/h3/`
-     * or `tv10.egydead.live/h3` into a clean scheme+host origin (`https://tv10.egydead.live`).
+     * Normalizes user-entered or redirected URLs such as `https://tv11.egydead.live/h3/`
+     * or `tv11.egydead.live/h3` into a clean scheme+host origin (`https://tv11.egydead.live`).
      */
     fun normalizeDomainOrigin(raw: String?): String? {
         val trimmed = raw?.trim()?.takeIf { it.isNotBlank() } ?: return null
