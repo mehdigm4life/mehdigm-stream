@@ -1,4 +1,4 @@
-version = 23
+version = 24
 
 cloudstream {
     description = "ويت أنمي (WitAnime) — أنمي مترجم ومدبلج وأفلام أنمي بجودة عالية."
@@ -21,4 +21,13 @@ cloudstream {
 
 android {
     namespace = "com.witanime"
+
+    testOptions {
+        unitTests.isReturnDefaultValues = true
+    }
+}
+
+dependencies {
+    val testImplementation by configurations
+    testImplementation("junit:junit:4.13.2")
 }

@@ -15,6 +15,9 @@ local.properties
 *.apk
 .kotlin/
 
+# Node.js test dependencies
+node_modules/
+
 # OS
 .DS_Store
 Thumbs.db

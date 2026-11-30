@@ -2,9 +2,20 @@ name: Build WitAnime Plugin
 
 on:
   workflow_dispatch:
+    inputs:
+      watch_url:
+        description: "Optional WitAnime watch URL for the live HGCloud probe"
+        required: false
+        type: string
+        default: "https://witanime.site/watch/kanata-kara/9"
+      expected_title:
+        description: "Optional expected anime title, used to reject a wrongly mapped HGCloud video"
+        required: false
+        type: string
   push:
     paths:
       - 'WitAnime/**'
+      - 'scripts/hgcloud-live-smoke/**'
       - '.github/workflows/build-witanime.yml'
 
 permissions:
@@ -17,10 +28,10 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Set up JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: 'temurin'
           java-version: '17'
@@ -30,7 +41,8 @@ jobs:
         run: |
           chmod +x gradlew
           echo "sdk.dir=$ANDROID_HOME" > local.properties
-          ./gradlew :WitAnime:make --no-daemon
+          ./gradlew :WitAnime:testDebugUnitTest :WitAnime:make --no-daemon --stacktrace
+          test -s WitAnime/build/WitAnime.cs3
 
       - name: Upload WitAnime.cs3 artifact
         uses: actions/upload-artifact@v4
@@ -70,3 +82,79 @@ jobs:
             echo "WitAnime.cs3 not found!"
             exit 1
           fi
+
+  live-smoke:
+    if: "!contains(github.event.head_commit.message, '[skip ci]') && !contains(github.event.head_commit.message, '🤖')"
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      checks: write
+    env:
+      WITANIME_WATCH_URL: ${{ inputs.watch_url }}
+      WITANIME_EXPECTED_TITLE: ${{ inputs.expected_title }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: scripts/hgcloud-live-smoke/package-lock.json
+
+      - name: Install live smoke-test dependency
+        run: npm ci --prefix scripts/hgcloud-live-smoke --ignore-scripts
+
+      - name: Install Chromium for Cloudflare browser fallback
+        run: node scripts/hgcloud-live-smoke/node_modules/playwright/cli.js install --with-deps chromium
+
+      - name: Test live-smoke parsing against HGCloud fixtures
+        run: node scripts/hgcloud-live-smoke/live-smoke.cjs --self-test
+
+      - name: Verify live HGCloud source, HLS qualities, and first media segment
+        run: |
+          set -o pipefail
+          node scripts/hgcloud-live-smoke/live-smoke.cjs 2>&1 | tee "$RUNNER_TEMP/witanime-hgcloud-live-smoke.log"
+
+      - name: Publish live-smoke diagnostics to a GitHub Check
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_SHA: ${{ github.sha }}
+          GH_REPO: ${{ github.repository }}
+          JOB_STATUS: ${{ job.status }}
+          LIVE_LOG_PATH: ${{ runner.temp }}/witanime-hgcloud-live-smoke.log
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          import subprocess
+
+          log_path = Path(os.environ["LIVE_LOG_PATH"])
+          log = log_path.read_text(encoding="utf-8", errors="replace") if log_path.exists() else "No live-smoke output was captured."
+          conclusion = os.environ.get("JOB_STATUS", "failure")
+          if conclusion not in {"success", "failure", "cancelled"}:
+              conclusion = "failure"
+          summary = log[-10000:] or "The live-smoke script produced no output."
+          payload = {
+              "name": "WitAnime HGCloud Live Smoke",
+              "head_sha": os.environ["GH_SHA"],
+              "status": "completed",
+              "conclusion": conclusion,
+              "output": {
+                  "title": f"WitAnime HGCloud live playback probe ({conclusion})",
+                  "summary": summary,
+              },
+          }
+          payload_path = Path("hgcloud-live-check.json")
+          payload_path.write_text(json.dumps(payload), encoding="utf-8")
+          subprocess.run(
+              ["gh", "api", "--method", "POST", f"repos/{os.environ['GH_REPO']}/check-runs", "--input", str(payload_path)],
+              check=False,
+          )
+          PY

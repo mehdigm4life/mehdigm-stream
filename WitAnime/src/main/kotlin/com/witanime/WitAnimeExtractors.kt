@@ -130,38 +130,9 @@ object WitAnimeExtractors {
         val m3u8Text = fetched?.second.orEmpty()
 
         if (m3u8Text.contains("#EXTM3U")) {
-            val hasDemuxedAudio = Regex("""#EXT-X-MEDIA:[^\r\n]*TYPE=AUDIO[^\r\n]*URI=""", RegexOption.IGNORE_CASE)
-                .containsMatchIn(m3u8Text)
-
-            var maxDetectedHeight = 0
-            val variants = mutableListOf<Pair<Int, String>>()
-            val lines = m3u8Text.lines()
-            var i = 0
-            while (i < lines.size) {
-                val line = lines[i].trim()
-                if (line.startsWith("#EXT-X-STREAM-INF", ignoreCase = true)) {
-                    val height = Regex("""RESOLUTION=\d+x(\d+)""", RegexOption.IGNORE_CASE)
-                        .find(line)?.groupValues?.get(1)?.toIntOrNull()
-                        ?: Regex("""NAME="(\d+)p?"""", RegexOption.IGNORE_CASE)
-                            .find(line)?.groupValues?.get(1)?.toIntOrNull()
-                        ?: 0
-                    if (height > maxDetectedHeight) maxDetectedHeight = height
-                    var j = i + 1
-                    while (j < lines.size && (lines[j].isBlank() || lines[j].trim().startsWith("#"))) {
-                        j++
-                    }
-                    if (j < lines.size) {
-                        val variantHref = lines[j].trim()
-                        val fullVariant = WitAnimeNetwork.encodeUrlIfNeeded(resolveRelative(variantHref, masterUrl))
-                        variants.add((if (height > 0) height else fallbackQuality) to fullVariant)
-                    }
-                    i = j
-                }
-                i++
-            }
-
-            if (hasDemuxedAudio || variants.isEmpty()) {
-                val bestQ = if (maxDetectedHeight > 0) maxDetectedHeight else fallbackQuality
+            val playlist = WitAnimeHgCloudParser.parseHlsPlaylist(m3u8Text, masterUrl, fallbackQuality)
+            if (playlist.hasDemuxedAudio || playlist.variants.isEmpty()) {
+                val bestQuality = playlist.highestQuality.takeIf { it > 0 } ?: fallbackQuality
                 callback(
                     newExtractorLink(
                         source = sourceLabel,
@@ -170,25 +141,23 @@ object WitAnimeExtractors {
                         type = ExtractorLinkType.M3U8
                     ) {
                         this.referer = referer
-                        this.quality = bestQ
+                        this.quality = bestQuality
                         if (extraHeaders.isNotEmpty()) this.headers = extraHeaders
                     }
                 )
                 return 1
             }
 
-            val seenVar = HashSet<String>()
-            for ((q, vUrl) in variants.sortedByDescending { it.first }) {
-                if (!seenVar.add(vUrl)) continue
+            for (variant in playlist.variants.sortedByDescending { it.quality }) {
                 callback(
                     newExtractorLink(
                         source = sourceLabel,
                         name = sourceLabel,
-                        url = vUrl,
+                        url = WitAnimeNetwork.encodeUrlIfNeeded(variant.url),
                         type = ExtractorLinkType.M3U8
                     ) {
                         this.referer = referer
-                        this.quality = q
+                        this.quality = variant.quality
                         if (extraHeaders.isNotEmpty()) this.headers = extraHeaders
                     }
                 )
@@ -628,22 +597,14 @@ object WitAnimeExtractors {
         referer: String? = null,
         callback: (ExtractorLink) -> Unit
     ) {
-        val code = Regex("""/(?:e|d|v)/([A-Za-z0-9]+)""").find(url)?.groupValues?.get(1)
-            ?: url.substringAfterLast('/').substringBefore('?').substringBefore('.')
-        if (code.isBlank()) return
-
+        val code = WitAnimeHgCloudParser.extractCode(url) ?: return
         val candidateUrls = LinkedHashSet<String>()
         val hostLower = runCatching { URI(url).host?.lowercase().orEmpty() }.getOrDefault("")
-        // `hgcloud.to` is a pure JS redirector shell; jump straight to active player mirrors first!
-        if (!hostLower.contains("hgcloud.")) {
-            candidateUrls.add(url)
-        }
-        for (mirror in STREAMHG_MIRRORS) {
-            candidateUrls.add("$mirror/e/$code")
-        }
-        if (hostLower.contains("hgcloud.")) {
-            candidateUrls.add(url)
-        }
+
+        // `hgcloud.to` is a redirect shell; try the active player mirrors before returning to it.
+        if (!hostLower.contains("hgcloud.")) candidateUrls.add(url)
+        for (mirror in STREAMHG_MIRRORS) candidateUrls.add("$mirror/e/$code")
+        if (hostLower.contains("hgcloud.")) candidateUrls.add(url)
 
         for (candidate in candidateUrls) {
             val candOrigin = originOf(candidate)
@@ -657,41 +618,44 @@ object WitAnimeExtractors {
                 append(html)
                 Regex("""eval\(function\(p,a,c,k,e,[dr]\).*?\)\)\s*;?""", setOf(RegexOption.DOT_MATCHES_ALL))
                     .findAll(html)
-                    .forEach { m ->
-                        runCatching { JsUnpacker(m.value).unpack() }.getOrNull()?.let { unpacked ->
+                    .forEach { match ->
+                        runCatching { JsUnpacker(match.value).unpack() }.getOrNull()?.let { unpacked ->
                             append('\n').append(unpacked)
                         }
                     }
             }
 
-            val m3u8Candidates = LinkedHashSet<String>()
-            for (keyName in listOf("hls4", "hls3", "hls2", "file")) {
-                Regex("""["']$keyName["']\s*:\s*["']([^"']+)["']""")
-                    .findAll(combined)
-                    .forEach { m ->
-                        val raw = m.groupValues[1].replace("\\/", "/").trim()
-                        if (raw.contains(".m3u8") || raw.startsWith("/stream/")) {
-                            m3u8Candidates.add(resolveRelative(raw, candOrigin))
-                        }
+            val mediaCandidates = WitAnimeHgCloudParser.extractCandidates(combined, candOrigin)
+            for (media in mediaCandidates) {
+                when (media.kind) {
+                    WitAnimeHgCloudParser.MediaKind.VIDEO -> {
+                        callback(
+                            newExtractorLink(
+                                source = label,
+                                name = label,
+                                url = WitAnimeNetwork.encodeUrlIfNeeded(media.url),
+                                type = ExtractorLinkType.VIDEO
+                            ) {
+                                this.referer = "$candOrigin/"
+                                this.quality = fallbackQuality
+                                this.headers = mapOf("Origin" to candOrigin)
+                            }
+                        )
+                        return
                     }
-            }
-            if (m3u8Candidates.isEmpty()) {
-                Regex("""https?://[^\s"'<>\\]+\.m3u8[^\s"'<>\\]*""")
-                    .findAll(combined.replace("\\/", "/"))
-                    .forEach { m3u8Candidates.add(it.value) }
-            }
 
-            var totalEmitted = 0
-            for (hlsUrl in m3u8Candidates) {
-                totalEmitted += emitSmartHls(
-                    masterUrl = hlsUrl,
-                    referer = "$candOrigin/",
-                    sourceLabel = label,
-                    fallbackQuality = fallbackQuality,
-                    extraHeaders = mapOf("Origin" to candOrigin),
-                    callback = callback
-                )
-                if (totalEmitted > 0) return
+                    WitAnimeHgCloudParser.MediaKind.HLS -> {
+                        val emitted = emitSmartHls(
+                            masterUrl = media.url,
+                            referer = "$candOrigin/",
+                            sourceLabel = label,
+                            fallbackQuality = fallbackQuality,
+                            extraHeaders = mapOf("Origin" to candOrigin),
+                            callback = callback
+                        )
+                        if (emitted > 0) return
+                    }
+                }
             }
         }
     }

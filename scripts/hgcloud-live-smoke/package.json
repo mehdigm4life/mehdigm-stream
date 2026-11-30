@@ -1,0 +1,11 @@
+{
+  "name": "witanime-hgcloud-live-smoke",
+  "version": "1.0.0",
+  "private": true,
+  "description": "CI-only live playback probe for the WitAnime HGCloud extractor.",
+  "license": "UNLICENSED",
+  "dependencies": {
+    "js-unpacker": "1.0.2",
+    "playwright": "1.65.1"
+  }
+}
