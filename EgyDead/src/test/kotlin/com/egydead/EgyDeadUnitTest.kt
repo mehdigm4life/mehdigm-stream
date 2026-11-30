@@ -232,6 +232,48 @@ class EgyDeadUnitTest {
     }
 
     @Test
+    fun testWatchAndDownloadServersFromUpdatedMarkup() {
+        val api = EgyDead()
+        val html = """
+            <html><body>
+              <div class="watch-servers">
+                <a class="server-link" data-server="Vidara" data-quality="1080p" href="//vidara.example/e/movie123">مشاهدة</a>
+                <button data-server="Relative" data-quality="720p" data-url="/embed/server-b">السيرفر الثاني</button>
+                <button onclick="openPlayer('https:\/\/vidmoly.example/embed/episode123')">VidMoly</button>
+              </div>
+              <div class="player-container">
+                <iframe data-lazy-src="//player.example/iframe/season-1"></iframe>
+                <iframe src="https://www.youtube.com/embed/trailer123"></iframe>
+              </div>
+              <div class="downloads-list">
+                <a data-server="MediaFire" data-quality="480p" href="https://www.mediafire.com/file/abc123">تحميل</a>
+              </div>
+            </body></html>
+        """.trimIndent()
+
+        val candidates = api.collectCandidateServers(
+            Jsoup.parse(html, "https://tv11.egydead.live/episodes/carrie-s01e01/watch/"),
+            "https://tv11.egydead.live/episodes/carrie-s01e01/watch/"
+        )
+
+        assertEquals(5, candidates.size)
+        val vidara = candidates.single { it.url.contains("vidara.example") }
+        assertEquals("Vidara", vidara.serverName)
+        assertEquals(Qualities.P1080.value, vidara.qualityHint)
+
+        val relative = candidates.single { it.serverName == "Relative" }
+        assertEquals("https://tv11.egydead.live/embed/server-b", relative.url)
+        assertEquals(Qualities.P720.value, relative.qualityHint)
+
+        assertTrue(candidates.any { it.url == "https://vidmoly.example/embed/episode123" })
+        assertTrue(candidates.any { it.url == "https://player.example/iframe/season-1" })
+        val download = candidates.single { it.url.contains("mediafire.com") }
+        assertEquals("MediaFire", download.serverName)
+        assertEquals(Qualities.P480.value, download.qualityHint)
+        assertFalse(candidates.any { it.url.contains("youtube.com") })
+    }
+
+    @Test
     fun testDomainNormalizationCloudflareDetectionAndHomeH3Sections() {
         assertEquals(
             "https://tv11.egydead.live",
