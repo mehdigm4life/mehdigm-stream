@@ -59,7 +59,7 @@ import javax.net.ssl.X509TrustManager
 import kotlin.coroutines.resume
 
 /**
- * Network and Cloudflare session transport for EgyDead (v24).
+ * Network and Cloudflare session transport for EgyDead (v25).
  *
  * Cloudflare clearance is acquired only in the user's visible WebView session; cookies are kept
  * in WebView memory and are never copied from a HAR or written to persistent preferences. A

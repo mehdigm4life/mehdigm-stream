@@ -37,6 +37,9 @@ import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
+import org.jsoup.parser.Parser
+import java.net.URI
+import java.net.URLDecoder
 import java.net.URLEncoder
 import java.util.Collections
 
@@ -1045,54 +1048,145 @@ class EgyDead : MainAPI() {
         val referer: String
     )
 
+    private val embeddedServerUrlRegex = Regex("""(?i)(?:https?:)?//[^\s"'<>]+""")
+
+    private fun extractCandidateUrls(raw: String, pageReferer: String): List<String> {
+        var source = Parser.unescapeEntities(raw.trim(), false)
+            .replace("\\/", "/")
+            .replace(Regex("""\\u002f""", RegexOption.IGNORE_CASE), "/")
+            .replace(Regex("""\\x2f""", RegexOption.IGNORE_CASE), "/")
+            .replace(Regex("""\\u003a""", RegexOption.IGNORE_CASE), ":")
+            .replace(Regex("""\\x3a""", RegexOption.IGNORE_CASE), ":")
+            .replace(Regex("""\\u0026""", RegexOption.IGNORE_CASE), "&")
+
+        // Some themes URL-encode a complete embed URL into an onclick/data attribute.
+        if (Regex("""(?i)https?%3a%2f%2f""").containsMatchIn(source)) {
+            source = runCatching { URLDecoder.decode(source, Charsets.UTF_8.name()) }.getOrDefault(source)
+        }
+
+        val embedded = embeddedServerUrlRegex.findAll(source).map { it.value }.toList()
+        val rawUrls = embedded.ifEmpty {
+            val standalone = source.trim().trim('"', '\'', '`')
+            if (standalone.startsWith("http://", ignoreCase = true) ||
+                standalone.startsWith("https://", ignoreCase = true) ||
+                standalone.startsWith("//") || standalone.startsWith("/") ||
+                standalone.startsWith("./") || standalone.startsWith("../")
+            ) listOf(standalone) else emptyList()
+        }
+
+        return rawUrls.mapNotNull { rawUrl ->
+            val clean = rawUrl.trim().trimEnd(',', ';', ')', ']', '}', '.')
+            if (clean.isBlank()) return@mapNotNull null
+            val encoded = EgyDeadNetwork.encodeUrl(clean)
+            val absolute = when {
+                encoded.startsWith("http://", ignoreCase = true) ||
+                    encoded.startsWith("https://", ignoreCase = true) -> encoded
+                encoded.startsWith("//") -> "https:$encoded"
+                else -> runCatching { URI(EgyDeadNetwork.encodeUrl(pageReferer)).resolve(encoded).toString() }
+                    .getOrNull() ?: return@mapNotNull null
+            }
+            val normalized = EgyDeadNetwork.encodeUrl(absolute)
+            val parsed = runCatching { URI(normalized) }.getOrNull() ?: return@mapNotNull null
+            if (parsed.scheme?.lowercase() !in setOf("http", "https") || parsed.host.isNullOrBlank()) {
+                null
+            } else {
+                normalized
+            }
+        }.distinctBy { it.lowercase().trimEnd('/') }
+    }
+
     internal fun collectCandidateServers(doc: Document, pageReferer: String): List<CandidateServer> {
         val candidates = mutableListOf<CandidateServer>()
+        val seenUrls = HashSet<String>()
 
-        // 1. Watch servers list (`ul.serversList li[data-link]`, etc.)
-        for (li in doc.select("ul.serversList li, .serversList li, .watch-servers li, [data-link], [data-embed]")) {
-            val rawLink = li.attr("data-link")
-                .ifBlank { li.attr("data-embed") }
-                .ifBlank { li.attr("data-src") }
-                .ifBlank { li.attr("data-url") }
-                .trim()
-            if (rawLink.isBlank()) continue
-            val fullLink = when {
-                rawLink.startsWith("//") -> "https:$rawLink"
-                rawLink.startsWith("http") -> rawLink
-                else -> continue
+        fun addCandidate(raw: String, serverName: String, qualityHint: Int) {
+            for (url in extractCandidateUrls(raw, pageReferer)) {
+                val low = url.lowercase()
+                if (low.contains("youtube.com") || low.contains("youtube-nocookie.com") ||
+                    low.contains("youtu.be") || low.contains("googletagmanager") ||
+                    low.contains("googleadservices") || low.contains("facebook.com") ||
+                    low.contains("doubleclick")
+                ) continue
+                if (seenUrls.add(url.lowercase().trimEnd('/'))) {
+                    candidates.add(CandidateServer(url, serverName, qualityHint, pageReferer))
+                }
             }
-            val sName = li.text().trim().ifBlank { "WatchServer" }
-            candidates.add(CandidateServer(fullLink, sName, Qualities.Unknown.value, pageReferer))
         }
 
-        // 2. Active player iframes (excluding YouTube trailers & blank frames)
-        for (iframe in doc.select(".watch_player iframe, .player-iframe iframe, .PlayerHolder iframe, #player iframe, iframe[src]")) {
-            val src = iframe.attr("src").ifBlank { iframe.attr("data-src") }.trim()
-            if (src.isBlank()) continue
-            val full = if (src.startsWith("//")) "https:$src" else src
-            if (!full.startsWith("http")) continue
-            val low = full.lowercase()
-            if (low.contains("youtube.com") || low.contains("youtu.be") ||
-                low.contains("googletagmanager") || low.contains("facebook.com") ||
-                low.contains("doubleclick")
-            ) continue
-            candidates.add(CandidateServer(full, "Player", Qualities.Unknown.value, pageReferer))
+        val serverContainerSelector = """
+            .serversList, .servers-list, .server-list, .serverList,
+            .watch-servers, .watch_servers, .watchServers, .watch-servers-list, .watch_servers_list,
+            .player-servers, .playerServers, #servers, #serversList, #watch-servers, #watchServers,
+            #playerServers, .donwload-servers-list, .download-servers-list, .download-servers,
+            .download_servers, .downloadServers, .downloads-list, .downloadsList,
+            #download-servers, #downloadServers
+        """.trimIndent()
+        val sourceElements = LinkedHashSet<Element>()
+        sourceElements.addAll(doc.select("[data-link], [data-embed], [data-server-url], [data-iframe]"))
+        sourceElements.addAll(
+            doc.select(
+                "iframe[src], iframe[data-src], iframe[data-lazy-src], iframe[data-url], iframe[data-embed], " +
+                    "video[src], video[data-src], source[src], source[data-src]"
+            )
+        )
+        for (container in doc.select(serverContainerSelector)) {
+            sourceElements.add(container)
+            sourceElements.addAll(
+                container.select(
+                    "li, a[href], button, [data-link], [data-embed], [data-url], [data-src], " +
+                        "[data-iframe], [data-server-url], [onclick]"
+                )
+            )
         }
 
-        // 3. Download servers (`ul.donwload-servers-list li` & `ul.download-servers-list li`)
-        for (li in doc.select("ul.donwload-servers-list li, .donwload-servers-list li, ul.download-servers-list li, .download-servers-list li")) {
-            val a = li.selectFirst("a.ser-link[href], a[href]") ?: continue
-            val rawHref = a.attr("href").trim()
-            val full = when {
-                rawHref.startsWith("//") -> "https:$rawHref"
-                rawHref.startsWith("http") -> rawHref
-                else -> continue
+        for (element in sourceElements) {
+            val row = element.parents().firstOrNull { it.tagName().equals("li", ignoreCase = true) } ?: element
+            val nameElement = row.selectFirst(
+                ".ser-name, .server-name, .serverName, .serName, [data-server-name]"
+            ) ?: element.selectFirst(".ser-name, .server-name, .serverName, .serName, [data-server-name]")
+            val name = nameElement?.text()?.trim()?.takeIf { it.isNotBlank() }
+                ?: listOf(
+                    element.attr("data-server-name"), element.attr("data-server"), element.attr("data-name"),
+                    element.attr("title"), element.attr("aria-label"), row.attr("data-server-name"),
+                    row.attr("data-server"), row.attr("data-name"), row.attr("title")
+                ).firstOrNull { it.isNotBlank() }?.trim()
+                ?: row.text().replace(Regex("\\s+"), " ").trim().takeIf { it.isNotBlank() }
+                ?: element.text().replace(Regex("\\s+"), " ").trim().takeIf { it.isNotBlank() }
+                ?: "WatchServer"
+
+            val qualityText = sequenceOf(element, row).mapNotNull { context ->
+                context.attr("data-quality").trim().takeIf { it.isNotBlank() }
+                    ?: context.attr("data-resolution").trim().takeIf { it.isNotBlank() }
+                    ?: context.selectFirst(".ser-quality, .server-quality, .quality, .resolution, em, [data-quality]")
+                        ?.let { it.attr("data-quality").trim().ifBlank { it.text().trim() } }
+                        ?.takeIf { it.isNotBlank() }
+            }.firstOrNull()
+            val qualityHint = EgyDeadExtractorKit.parseQuality(qualityText)
+
+            val contextClasses = (sequenceOf(element) + element.parents().asSequence())
+                .joinToString(" ") { "${it.className()} ${it.id()}" }
+            val fallbackName = if (
+                element.hasAttr("download") || contextClasses.contains("download", ignoreCase = true) ||
+                contextClasses.contains("donwload", ignoreCase = true)
+            ) "Download" else "WatchServer"
+            val serverName = name.takeIf { it != "WatchServer" } ?: fallbackName
+
+            val urlAttributes = listOf(
+                "data-link", "data-embed", "data-url", "data-src", "data-lazy-src", "data-iframe",
+                "data-server-url", "data-href", "data-video", "data-stream", "data-file", "data-download"
+            )
+            for (attribute in urlAttributes) {
+                if (element.hasAttr(attribute)) addCandidate(element.attr(attribute), serverName, qualityHint)
             }
-            val sName = li.selectFirst(".ser-name, span.ser-name")?.text()?.trim()
-                ?.ifBlank { li.ownText().trim() } ?: "Download"
-            val qLabel = li.selectFirst(".ser-quality, span.ser-quality, em")?.text()?.trim()
-            val qHint = EgyDeadExtractorKit.parseQuality(qLabel)
-            candidates.add(CandidateServer(full, sName, qHint, pageReferer))
+            if (element.tagName().equals("a", ignoreCase = true) && element.hasAttr("href")) {
+                addCandidate(element.attr("href"), serverName, qualityHint)
+            }
+            if (element.tagName().lowercase() in setOf("iframe", "video", "source") && element.hasAttr("src")) {
+                addCandidate(element.attr("src"), serverName, qualityHint)
+            }
+            for (attribute in listOf("onclick", "data-onclick")) {
+                if (element.hasAttr(attribute)) addCandidate(element.attr(attribute), serverName, qualityHint)
+            }
         }
 
         return candidates
@@ -1108,15 +1202,13 @@ class EgyDead : MainAPI() {
         val watchUrl = "${detailUrl}watch/"
 
         // Primary 2026 method: GET `<detailUrl>/watch/`
-        var activeReferer = watchUrl
-        var watchDoc = EgyDeadNetwork.fetchDocument(watchUrl, referer = detailUrl)
+        val watchDoc = EgyDeadNetwork.fetchDocument(watchUrl, referer = detailUrl)
         var candidates = if (watchDoc != null) collectCandidateServers(watchDoc, watchUrl) else emptyList()
 
         // Fallback 1: Legacy POST `View=1` on `detailUrl`
         if (candidates.isEmpty()) {
             val postDoc = EgyDeadNetwork.postDocument(detailUrl, mapOf("View" to "1"), referer = detailUrl)
             if (postDoc != null) {
-                activeReferer = detailUrl
                 candidates = collectCandidateServers(postDoc, detailUrl)
             }
         }
@@ -1130,12 +1222,10 @@ class EgyDead : MainAPI() {
                 if (!customWatchHref.isNullOrBlank() && !customWatchHref.equals(watchUrl, ignoreCase = true)) {
                     val customWatchDoc = EgyDeadNetwork.fetchDocument(customWatchHref, referer = detailUrl)
                     if (customWatchDoc != null) {
-                        activeReferer = customWatchHref
                         candidates = collectCandidateServers(customWatchDoc, customWatchHref)
                     }
                 }
                 if (candidates.isEmpty()) {
-                    activeReferer = detailUrl
                     candidates = collectCandidateServers(detailDoc, detailUrl)
                 }
             }
@@ -1167,7 +1257,7 @@ class EgyDead : MainAPI() {
                         url = cand.url,
                         serverHint = cand.serverName,
                         qualityHint = cand.qualityHint,
-                        referer = activeReferer,
+                        referer = cand.referer,
                         subtitleCallback = subtitleCallback,
                         callback = dedupCallback
                     )
