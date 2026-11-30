@@ -2,9 +2,20 @@ name: Build WitAnime Plugin
 
 on:
   workflow_dispatch:
+    inputs:
+      watch_url:
+        description: "Optional WitAnime watch URL for the live HGCloud probe"
+        required: false
+        type: string
+        default: "https://witanime.site/watch/kanata-kara/9"
+      expected_title:
+        description: "Optional expected anime title, used to reject a wrongly mapped HGCloud video"
+        required: false
+        type: string
   push:
     paths:
       - 'WitAnime/**'
+      - 'scripts/hgcloud-live-smoke/**'
       - '.github/workflows/build-witanime.yml'
 
 permissions:
@@ -17,10 +28,10 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Set up JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: 'temurin'
           java-version: '17'
@@ -71,3 +82,34 @@ jobs:
             echo "WitAnime.cs3 not found!"
             exit 1
           fi
+
+  live-smoke:
+    if: "!contains(github.event.head_commit.message, '[skip ci]') && !contains(github.event.head_commit.message, '🤖')"
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    env:
+      WITANIME_WATCH_URL: ${{ inputs.watch_url }}
+      WITANIME_EXPECTED_TITLE: ${{ inputs.expected_title }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: scripts/hgcloud-live-smoke/package-lock.json
+
+      - name: Install live smoke-test dependency
+        run: npm ci --prefix scripts/hgcloud-live-smoke --ignore-scripts
+
+      - name: Test live-smoke parsing against HGCloud fixtures
+        run: node scripts/hgcloud-live-smoke/live-smoke.cjs --self-test
+
+      - name: Verify live HGCloud source, HLS qualities, and first media segment
+        run: node scripts/hgcloud-live-smoke/live-smoke.cjs
