@@ -275,12 +275,77 @@ function extractCandidates(source, baseUrl) {
   return [...found.values()];
 }
 
+function extractPackedScripts(source) {
+  const packedStart = /\beval\s*\(\s*function\s*\(\s*p\s*,\s*a\s*,\s*c\s*,\s*k\s*,\s*e\s*,\s*[dr]\s*\)/gis;
+  const packedScripts = [];
+  let match;
+
+  while ((match = packedStart.exec(source)) !== null) {
+    const start = match.index;
+    const openParen = source.indexOf('(', start);
+    if (openParen < 0) break;
+
+    let depth = 0;
+    let quote = '';
+    let escaped = false;
+    let lineComment = false;
+    let blockComment = false;
+    let end = -1;
+
+    for (let index = openParen; index < source.length; index += 1) {
+      const current = source[index];
+      const next = source[index + 1];
+      if (lineComment) {
+        if (current === '\n') lineComment = false;
+        continue;
+      }
+      if (blockComment) {
+        if (current === '*' && next === '/') {
+          blockComment = false;
+          index += 1;
+        }
+        continue;
+      }
+      if (quote) {
+        if (escaped) escaped = false;
+        else if (current === '\\') escaped = true;
+        else if (current === quote) quote = '';
+        continue;
+      }
+      if (current === '/' && next === '/') {
+        lineComment = true;
+        index += 1;
+      } else if (current === '/' && next === '*') {
+        blockComment = true;
+        index += 1;
+      } else if (current === "'" || current === '"' || current === '`') {
+        quote = current;
+      } else if (current === '(') {
+        depth += 1;
+      } else if (current === ')') {
+        depth -= 1;
+        if (depth === 0) {
+          end = index;
+          break;
+        }
+      }
+    }
+
+    if (end < 0) {
+      packedStart.lastIndex = match.index + match[0].length;
+      continue;
+    }
+    packedScripts.push(source.slice(start, end + 1));
+    packedStart.lastIndex = end + 1;
+  }
+  return packedScripts;
+}
+
 function unpackPlayerHtml(html) {
   let combined = html;
-  const packedCode = /eval\(function\(p,a,c,k,e,[dr]\).*?\)\)\s*;?/gs;
-  for (const match of html.matchAll(packedCode)) {
+  for (const packedScript of extractPackedScripts(html)) {
     try {
-      const unpacked = new JsUnpacker(match[0]).unpack();
+      const unpacked = new JsUnpacker(packedScript).unpack();
       if (unpacked) combined += `\n${unpacked}`;
     } catch {
       // Keep scanning the raw HTML; other mirrors often include an un-packed JSON copy too.
@@ -509,9 +574,12 @@ function extractDocumentTitle(html) {
 }
 
 function titleTokens(value) {
-  const stopWords = new Set(['a', 'an', 'and', 'episode', 'ep', 'of', 'season', 'the', 'watch', 'anime', 'movie', 'sub', 'dub']);
+  const stopWords = new Set([
+    'a', 'an', 'and', 'episode', 'ep', 'of', 'season', 'the', 'watch', 'anime', 'movie',
+    'sub', 'dub', 'fhd', 'uhd', 'hd', 'sd', '4k',
+  ]);
   return (String(value || '').normalize('NFKD').replace(/\p{M}/gu, '').toLowerCase().match(/[\p{L}\p{N}]+/gu) || [])
-    .filter((token) => !stopWords.has(token));
+    .filter((token) => !stopWords.has(token) && !/^\d+$/.test(token));
 }
 
 function expectedTitleFromWatchUrl(watchUrl) {
@@ -534,8 +602,9 @@ function assertPlayerMatchesEpisode(expectedTitle, actualTitle) {
   console.log(`Player title matches the watch-page anime: ${actualTitle}`);
 }
 
-async function fetchPlayerCandidates(sourceUrl, siteOrigin) {
+async function fetchPlayerCandidates(sourceUrl) {
   const failures = [];
+  const sourceReferer = `${new URL(sourceUrl).origin}/`;
   for (const pageUrl of playerPageUrls(sourceUrl)) {
     const playerOrigin = new URL(pageUrl).origin;
     let page;
@@ -543,7 +612,7 @@ async function fetchPlayerCandidates(sourceUrl, siteOrigin) {
       page = await request(pageUrl, {
         headers: {
           accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-          referer: `${siteOrigin}/`,
+          referer: sourceReferer,
         },
         timeoutMs: 18_000,
       });
@@ -573,46 +642,67 @@ async function fetchText(url, options) {
   return { ...result, text };
 }
 
+function isNonMediaContentType(contentType) {
+  return /^(?:image\/[^;\s]+|text\/(?:html|plain)|application\/(?:json|xml))(?:\s*;|$)/i.test(String(contentType || '').trim());
+}
+
+function looksLikeImagePayload(bytes) {
+  const data = Buffer.from(bytes || []);
+  return (
+    (data.length >= 8 && data.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) ||
+    (data.length >= 3 && data[0] === 0xff && data[1] === 0xd8 && data[2] === 0xff) ||
+    (data.length >= 6 && (data.subarray(0, 6).toString('ascii') === 'GIF87a' || data.subarray(0, 6).toString('ascii') === 'GIF89a')) ||
+    (data.length >= 12 && data.subarray(0, 4).toString('ascii') === 'RIFF' && data.subarray(8, 12).toString('ascii') === 'WEBP') ||
+    (data.length >= 2 && data[0] === 0x42 && data[1] === 0x4d)
+  );
+}
+
+function playerRequestHeaders(url, referer, playerOrigin, accept) {
+  const headers = { accept, referer };
+  if (new URL(url).origin !== playerOrigin) headers.origin = playerOrigin;
+  return headers;
+}
+
 async function probeSegment(segmentUrl, referer, origin) {
-  const result = await request(segmentUrl, {
-    headers: {
-      accept: '*/*',
-      referer,
-      origin,
-      range: 'bytes=0-0',
-    },
-    timeoutMs: 20_000,
-  });
+  const headers = playerRequestHeaders(segmentUrl, referer, origin, '*/*');
+  headers.range = 'bytes=0-0';
+  const result = await request(segmentUrl, { headers, timeoutMs: 20_000 });
   if (![200, 206].includes(result.response.status)) {
     const body = await result.response.text().catch(() => '');
     throw new Error(`First media segment returned HTTP ${result.response.status}: ${safeUrl(segmentUrl)} ${shortText(body)}`);
   }
 
   const contentType = result.response.headers.get('content-type') || '';
-  if (/text\/html/i.test(contentType)) {
+  if (isNonMediaContentType(contentType)) {
     await result.response.body?.cancel().catch(() => {});
-    throw new Error(`First media segment returned HTML instead of media: ${safeUrl(segmentUrl)}`);
+    throw new Error(`First media segment returned non-media content (${contentType}): ${safeUrl(segmentUrl)}`);
   }
   const reader = result.response.body?.getReader();
   if (!reader) throw new Error(`First media segment had an empty body: ${safeUrl(segmentUrl)}`);
   let firstByteCount = 0;
+  let firstBytes = Buffer.alloc(0);
   try {
     const firstChunk = await reader.read();
     firstByteCount = firstChunk.value?.byteLength || 0;
+    if (firstChunk.value) firstBytes = Buffer.from(firstChunk.value).subarray(0, 32);
   } finally {
     await reader.cancel().catch(() => {});
   }
   if (firstByteCount === 0) throw new Error(`First media segment was empty: ${safeUrl(segmentUrl)}`);
+  if (looksLikeImagePayload(firstBytes)) {
+    throw new Error(`First media segment contained an image payload instead of video/audio: ${safeUrl(segmentUrl)}`);
+  }
   return { url: result.url, firstByteCount, contentType };
 }
 
 async function probeHls(candidate, referer, origin, fallbackQuality) {
   const master = await fetchText(candidate.url, {
-    headers: {
-      accept: 'application/vnd.apple.mpegurl,application/x-mpegURL,*/*',
+    headers: playerRequestHeaders(
+      candidate.url,
       referer,
       origin,
-    },
+      'application/vnd.apple.mpegurl,application/x-mpegURL,*/*',
+    ),
     timeoutMs: 20_000,
   });
   if (!master.response.ok) throw new Error(`HLS candidate returned HTTP ${master.response.status}: ${safeUrl(candidate.url)}`);
@@ -634,11 +724,12 @@ async function probeHls(candidate, referer, origin, fallbackQuality) {
   for (let depth = 0; depth < 4 && playlistInfo.variants.length > 0; depth += 1) {
     const variant = [...playlistInfo.variants].sort((a, b) => b.quality - a.quality)[0];
     const variantResponse = await fetchText(variant.url, {
-      headers: {
-        accept: 'application/vnd.apple.mpegurl,application/x-mpegURL,*/*',
+      headers: playerRequestHeaders(
+        variant.url,
         referer,
         origin,
-      },
+        'application/vnd.apple.mpegurl,application/x-mpegURL,*/*',
+      ),
       timeoutMs: 20_000,
     });
     if (!variantResponse.response.ok) {
@@ -822,7 +913,7 @@ async function runLiveSmoke(watchUrl) {
   }
   if (!sourceUrl) throw unlockError || new Error('All HGCloud source unlock attempts failed.');
 
-  const player = await fetchPlayerCandidates(sourceUrl, siteOrigin);
+  const player = await fetchPlayerCandidates(sourceUrl);
   console.log(`Player page: ${safeUrl(player.pageUrl)}; candidates: ${player.candidates.map((item) => `${item.key}:${item.kind}`).join(', ')}`);
   assertPlayerMatchesEpisode(process.env.WITANIME_EXPECTED_TITLE || expectedTitleFromWatchUrl(pageUrl), player.title);
 
@@ -831,8 +922,8 @@ async function runLiveSmoke(watchUrl) {
   for (const candidate of player.candidates) {
     try {
       const result = candidate.kind === 'HLS'
-        ? await probeHls(candidate, `${player.playerOrigin}/`, player.playerOrigin, baseQuality)
-        : await probeDirectVideo(candidate, `${player.playerOrigin}/`, player.playerOrigin);
+        ? await probeHls(candidate, player.pageUrl, player.playerOrigin, baseQuality)
+        : await probeDirectVideo(candidate, player.pageUrl, player.playerOrigin);
       console.log(`PASS: ${candidate.key} ${candidate.kind} returned playable media (${result.contentType || 'unknown content-type'}).`);
       if (result.qualities.length) console.log(`Available HLS qualities: ${result.qualities.join(', ')}`);
       if (result.hasDemuxedAudio) console.log('The master declares a separate audio rendition; the extractor preserves the master URL.');
@@ -860,6 +951,7 @@ function runSelfTests() {
   assert.equal(collectHgCloudTokens({ players: { FHD: [{ label: 'HGCloud', token: 'fixture-token' }] } })[0].quality, 'FHD');
   assert.doesNotThrow(() => assertPlayerMatchesEpisode('kanata kara', 'Kanata kara - Episode 9'));
   assert.throws(() => assertPlayerMatchesEpisode('kanata kara', 'Monarch - Legacy of Monsters'));
+  assert.doesNotThrow(() => assertPlayerMatchesEpisode('kanata kara', '4010 09 FHD'));
 
   const fixtureRoot = path.resolve(__dirname, '../../WitAnime/src/test/resources/com/witanime');
   const playerHtml = fs.readFileSync(path.join(fixtureRoot, 'hgcloud-player.html'), 'utf8');
@@ -868,6 +960,45 @@ function runSelfTests() {
   assert.equal(candidates[0].url, 'https://vibuxer.example/stream/episode/master.m3u8?token=four&expires=1800000000');
   assert.equal(candidates[1].url, 'https://vibuxer.example/master.txt?token=three');
   assert.equal(candidates[3].kind, 'VIDEO');
+
+  const vibuxerPlayer = fs.readFileSync(path.join(fixtureRoot, 'hgcloud-vibuxer-player-packed.html'), 'utf8');
+  const packedScripts = extractPackedScripts(vibuxerPlayer);
+  assert.equal(packedScripts.length, 1);
+  assert.ok(packedScripts[0].includes("if(!''.replace(/^/,String))"));
+  const unpackedFixture = fs.readFileSync(path.join(fixtureRoot, 'hgcloud-vibuxer-player-unpacked.js'), 'utf8').trim();
+  const unpackedPlayer = new JsUnpacker(packedScripts[0]).unpack();
+  assert.equal(unpackedPlayer.trim(), unpackedFixture);
+  const vibuxerCandidates = extractCandidates(`${vibuxerPlayer}\n${unpackedPlayer}`, 'https://vibuxer.example');
+  assert.deepEqual(vibuxerCandidates.map((item) => item.key), ['hls4', 'hls3', 'hls2']);
+  assert.equal(
+    vibuxerCandidates[0].url,
+    'https://vibuxer.example/stream/session/episode/1700000000/123456/master.m3u8',
+  );
+  assert.equal(vibuxerCandidates[1].url, 'https://cdn.example/hls3/episode/master.txt');
+
+  const vibuxerMasterUrl = 'https://vibuxer.example/stream/session/episode/1700000000/123456/master.m3u8';
+  const vibuxerMaster = fs.readFileSync(path.join(fixtureRoot, 'hgcloud-vibuxer-master.m3u8'), 'utf8');
+  const vibuxerPlaylist = parseHlsPlaylist(vibuxerMaster, vibuxerMasterUrl, 720);
+  assert.equal(vibuxerPlaylist.hasDemuxedAudio, false);
+  assert.equal(vibuxerPlaylist.highestQuality, 1080);
+  assert.deepEqual(vibuxerPlaylist.variants.map((item) => item.quality), [1080]);
+  const vibuxerVariantUrl = vibuxerPlaylist.variants[0].url;
+  const vibuxerVariant = fs.readFileSync(path.join(fixtureRoot, 'hgcloud-vibuxer-variant.m3u8'), 'utf8');
+  assert.equal(
+    firstSegmentUrl(vibuxerVariant, vibuxerVariantUrl),
+    'https://vibuxer.example/stream/session/episode/1700000000/123456/segments/segment-0001.ts',
+  );
+  assert.equal(isNonMediaContentType('image/png'), true);
+  assert.equal(isNonMediaContentType('video/mp2t'), false);
+  assert.equal(looksLikeImagePayload(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])), true);
+  assert.equal(
+    Object.hasOwn(playerRequestHeaders('https://vibuxer.example/stream/master.m3u8', 'https://vibuxer.example/e/id', 'https://vibuxer.example', '*/*'), 'origin'),
+    false,
+  );
+  assert.equal(
+    playerRequestHeaders('https://cdn.example/master.m3u8', 'https://vibuxer.example/e/id', 'https://vibuxer.example', '*/*').origin,
+    'https://vibuxer.example',
+  );
 
   const master = fs.readFileSync(path.join(fixtureRoot, 'hgcloud-master.m3u8'), 'utf8');
   const playlist = parseHlsPlaylist(master, 'https://cdn.example/video/master.m3u8?token=master', 1080);

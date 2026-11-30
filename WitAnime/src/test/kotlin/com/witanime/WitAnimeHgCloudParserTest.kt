@@ -93,4 +93,52 @@ class WitAnimeHgCloudParserTest {
             playlist.variants.map { it.url },
         )
     }
+
+    @Test
+    fun extractsVibuxerLinksAfterBalancedEvalParsing() {
+        val html = fixture("hgcloud-vibuxer-player-packed.html")
+        val packedScripts = WitAnimeHgCloudParser.extractPackedScripts(html)
+
+        assertEquals(1, packedScripts.size)
+        assertTrue(packedScripts.single().contains("if(!''.replace(/^/,String))"))
+
+        val unpacked = fixture("hgcloud-vibuxer-player-unpacked.js")
+        val candidates = WitAnimeHgCloudParser.extractCandidates("$html\n$unpacked", "https://vibuxer.example")
+
+        assertEquals(listOf("hls4", "hls3", "hls2"), candidates.map { it.key })
+        assertEquals(
+            "https://vibuxer.example/stream/session/episode/1700000000/123456/master.m3u8",
+            candidates[0].url,
+        )
+        assertEquals("https://cdn.example/hls3/episode/master.txt", candidates[1].url)
+        assertEquals(
+            "https://fallback.example/hls2/episode/master.m3u8?token=fixture",
+            candidates[2].url,
+        )
+    }
+
+    @Test
+    fun parsesVibuxerSingle1080pMasterAndRelativeMediaPlaylist() {
+        val masterUrl = "https://vibuxer.example/stream/session/episode/1700000000/123456/master.m3u8"
+        val master = WitAnimeHgCloudParser.parseHlsPlaylist(
+            fixture("hgcloud-vibuxer-master.m3u8"),
+            masterUrl,
+            fallbackQuality = 720,
+        )
+
+        assertFalse(master.hasDemuxedAudio)
+        assertEquals(1080, master.highestQuality)
+        assertEquals(
+            listOf("https://vibuxer.example/stream/session/episode/1700000000/123456/index-v1-a1.m3u8"),
+            master.variants.map { it.url },
+        )
+
+        val media = WitAnimeHgCloudParser.parseHlsPlaylist(
+            fixture("hgcloud-vibuxer-variant.m3u8"),
+            master.variants.single().url,
+            fallbackQuality = master.variants.single().quality,
+        )
+        assertTrue(media.variants.isEmpty())
+        assertEquals(0, media.highestQuality)
+    }
 }

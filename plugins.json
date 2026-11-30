@@ -363,7 +363,7 @@
         "iconUrl": "https://witanime.site/favicon.ico",
         "apiVersion": 1,
         "repositoryUrl": "https://github.com/mehdigm4life/mehdigm-stream",
-        "fileSize": 154458,
+        "fileSize": 156170,
         "status": 1,
         "language": "ar",
         "authors": [
@@ -377,7 +377,7 @@
             "Movie",
             "Cartoon"
         ],
-        "version": 24,
+        "version": 26,
         "internalName": "WitAnime",
         "url": "https://github.com/mehdigm4life/mehdigm-stream/raw/refs/heads/main/build/WitAnime.cs3",
         "name": "ويت أنمي (WitAnime)",

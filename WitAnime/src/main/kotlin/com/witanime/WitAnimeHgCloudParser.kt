@@ -29,6 +29,91 @@ internal object WitAnimeHgCloudParser {
 
     private val hlsKeys = listOf("hls4", "hls3", "hls2", "file")
     private val reservedPathNames = setOf("e", "d", "v", "embed", "player", "watch", "video", "redirect")
+    private val packedEvalStart = Regex(
+        """(?is)\beval\s*\(\s*function\s*\(\s*p\s*,\s*a\s*,\s*c\s*,\s*k\s*,\s*e\s*,\s*[dr]\s*\)"""
+    )
+
+    /**
+     * Finds complete Dean Edwards packed `eval(function(p,a,c,k,e,d) {...}(...)` calls.
+     *
+     * A regex ending at the first `))` is not sufficient: the standard decoder itself contains
+     * `if (!''.replace(/^/, String))`, before the packed payload begins. Scan balanced parentheses
+     * while respecting strings and comments so the unpacker receives the whole expression.
+     */
+    fun extractPackedScripts(source: String): List<String> {
+        val scripts = mutableListOf<String>()
+        var searchFrom = 0
+        while (searchFrom < source.length) {
+            val match = packedEvalStart.find(source, searchFrom) ?: break
+            val start = match.range.first
+            val openParen = source.indexOf('(', start)
+            if (openParen < 0) break
+            val end = findMatchingParenthesis(source, openParen)
+            if (end == null) {
+                searchFrom = match.range.last + 1
+            } else {
+                scripts.add(source.substring(start, end + 1))
+                searchFrom = end + 1
+            }
+        }
+        return scripts
+    }
+
+    private fun findMatchingParenthesis(source: String, openParen: Int): Int? {
+        var depth = 0
+        var quote: Char? = null
+        var escaped = false
+        var lineComment = false
+        var blockComment = false
+        var index = openParen
+
+        while (index < source.length) {
+            val current = source[index]
+            val next = source.getOrNull(index + 1)
+
+            when {
+                lineComment -> {
+                    if (current == '\n') lineComment = false
+                }
+
+                blockComment -> {
+                    if (current == '*' && next == '/') {
+                        blockComment = false
+                        index++
+                    }
+                }
+
+                quote != null -> {
+                    if (escaped) {
+                        escaped = false
+                    } else if (current == '\\') {
+                        escaped = true
+                    } else if (current == quote) {
+                        quote = null
+                    }
+                }
+
+                current == '/' && next == '/' -> {
+                    lineComment = true
+                    index++
+                }
+
+                current == '/' && next == '*' -> {
+                    blockComment = true
+                    index++
+                }
+
+                current == '\'' || current == '"' || current == '`' -> quote = current
+                current == '(' -> depth++
+                current == ')' -> {
+                    depth--
+                    if (depth == 0) return index
+                }
+            }
+            index++
+        }
+        return null
+    }
 
     /** Extracts a StreamHG video ID from `/e/<id>`, `/d/<id>`, `/v/<id>`, or a bare ID path. */
     fun extractCode(url: String): String? {
