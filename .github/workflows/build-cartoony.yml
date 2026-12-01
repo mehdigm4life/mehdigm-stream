@@ -35,11 +35,30 @@ jobs:
       - name: Configure Android SDK
         run: echo "sdk.dir=$ANDROID_HOME" > local.properties
 
-      - name: Test and build Cartoony
+      - name: Test Cartoony
         run: |
           chmod +x gradlew
-          ./gradlew :Cartoony:clean :Cartoony:testDebugUnitTest :Cartoony:make --no-daemon --stacktrace
+          mkdir -p build
+          set -o pipefail
+          ./gradlew :Cartoony:clean :Cartoony:testDebugUnitTest --no-daemon --stacktrace --console=plain 2>&1 | tee build/cartoony-gradle.log
+
+      - name: Build Cartoony
+        run: |
+          set -o pipefail
+          ./gradlew :Cartoony:make --no-daemon --stacktrace --console=plain 2>&1 | tee -a build/cartoony-gradle.log
           test -s Cartoony/build/Cartoony.cs3
+
+      - name: Report Gradle failure details
+        if: failure()
+        run: |
+          if [ -s build/cartoony-gradle.log ]; then
+            python3 - <<'PY'
+          from pathlib import Path
+          details = "".join(Path("build/cartoony-gradle.log").read_text(errors="replace").splitlines(keepends=True)[-80:])
+          details = details.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+          print(f"::error file=.github/workflows/build-cartoony.yml,title=Cartoony Gradle failure::{details}")
+          PY
+          fi
 
       - name: Copy artifact and sync plugins.json fileSize
         run: |
