@@ -1,4 +1,4 @@
-version = 4
+version = 5
 
 cloudstream {
     description = "مسلسلات وأفلام الكرتون والأنمي من موقع كرتوني"
@@ -20,4 +20,12 @@ cloudstream {
 
 android {
     namespace = "com.cartoony"
+
+    testOptions {
+        unitTests.isReturnDefaultValues = true
+    }
+}
+
+dependencies {
+    testImplementation("junit:junit:4.13.2")
 }
