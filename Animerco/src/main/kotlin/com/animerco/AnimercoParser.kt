@@ -249,9 +249,10 @@ internal object AnimercoParser {
         return document.select("a[href*='/seasons/']")
             .mapNotNull { anchor ->
                 val url = absoluteUrl(anchor.attr("href"), baseUrl) ?: return@mapNotNull null
-                if (!seen.add(url)) return@mapNotNull null
+                if (pageKind(url) != PageKind.SEASON || isArchiveRoot(url)) return@mapNotNull null
                 val title = cleanText(anchor.attr("title").ifBlank { anchor.text() })
                     .ifBlank { url.substringAfterLast('/', "Season") }
+                if (isNavigationLabel(title) || !seen.add(url)) return@mapNotNull null
                 val number = seasonNumber("$title ${anchor.parent()?.text().orEmpty()}") ?: (seen.size)
                 SeasonRef(title, url, number)
             }
@@ -259,11 +260,16 @@ internal object AnimercoParser {
     }
 
     fun parseEpisodes(document: Document, baseUrl: String, seasonNumber: Int): List<EpisodeRef> {
-        val seen = HashSet<String>()
-        val anchors = document.select("ul.episodes-lists a[href*='/episodes/'], a[href*='/episodes/']")
-        return anchors.mapNotNull { anchor ->
-            val url = absoluteUrl(anchor.attr("href"), baseUrl) ?: return@mapNotNull null
-            if (!seen.add(url)) return@mapNotNull null
+        val selected = LinkedHashMap<String, Pair<Int, EpisodeRef>>()
+        val episodeListAnchors = document.select(".episodes-lists a[href*='/episodes/']")
+        val anchors = if (episodeListAnchors.isNotEmpty()) {
+            episodeListAnchors
+        } else {
+            document.select("a[href*='/episodes/']")
+        }
+        for (anchor in anchors) {
+            val url = absoluteUrl(anchor.attr("href"), baseUrl) ?: continue
+            if (pageKind(url) != PageKind.EPISODE || isArchiveRoot(url)) continue
 
             val label = sequenceOf(
                 anchor.selectFirst("h3")?.ownText(),
@@ -272,12 +278,46 @@ internal object AnimercoParser {
                 anchor.attr("title"),
                 anchor.text(),
             ).filterNotNull().map(::cleanText).firstOrNull { it.isNotBlank() }.orEmpty()
-            val number = episodeNumber("$label ${anchor.attr("title")} $url") ?: (seen.size)
-            val title = label.ifBlank { "الحلقة $number" }
+            if (isEpisodeListLabel(label)) continue
+
+            val urlKey = url.substringBefore('#')
+            val previous = selected[urlKey]?.second
             val cardRoot = anchor.closest("li, article, .item, .episode, .card, .poster")
+            val parsedNumber = episodeNumber("$label ${anchor.attr("title")} $url")
+                ?: episodeNumberFromElement(anchor)
+                ?: cardRoot?.let { episodeNumberFromElement(it) }
+            val number = parsedNumber ?: previous?.number ?: (selected.size + 1)
+            if (number <= 0) continue
+
+            val title = label.ifBlank { "الحلقة $number" }
             val poster = imageUrl(anchor, baseUrl) ?: imageUrl(cardRoot, baseUrl)
-            EpisodeRef(title, url, number, seasonNumber, poster)
-        }.sortedBy { it.number }
+            val episode = EpisodeRef(title, url, number, seasonNumber, poster)
+            val rank = (if (parsedNumber != null) 4 else 0) +
+                (if (label.isNotBlank()) 2 else 0) +
+                (if (poster != null) 1 else 0)
+            val old = selected[urlKey]
+            if (old == null || rank > old.first) selected[urlKey] = rank to episode
+        }
+        return selected.values.map { it.second }.sortedBy { it.number }
+    }
+
+    /** Returns the next same-resource archive page, never a neighboring title or episode. */
+    fun nextPageUrl(document: Document, baseUrl: String): String? {
+        val currentKind = pageKind(baseUrl)
+        if (currentKind == PageKind.UNKNOWN) return null
+        val rawHref = document.selectFirst(
+            "a[rel~=next][href], .pagination a.next[href], .nav-links a.next[href], " +
+                ".page-numbers.next[href], a.nextpostslink[href]",
+        )?.attr("href") ?: return null
+        val nextUrl = absoluteUrl(rawHref, baseUrl) ?: return null
+        if (pageKind(nextUrl) != currentKind) return null
+
+        fun pageRoot(url: String): String = runCatching {
+            URI(url).path.orEmpty().trimEnd('/')
+                .replace(Regex("/page/\\d+$"), "")
+        }.getOrDefault("")
+        if (pageRoot(nextUrl) != pageRoot(baseUrl)) return null
+        return nextUrl
     }
 
     fun parsePlayerOptions(document: Document, defaultType: String): List<PlayerOption> {
@@ -516,8 +556,18 @@ internal object AnimercoParser {
 
     private fun episodeNumber(value: String): Int? {
         val ascii = asciiDigits(value)
-        return EPISODE_NUMBER.find(ascii)?.groupValues?.getOrNull(1)?.toIntOrNull()
-            ?: SLUG_EPISODE_NUMBER.find(ascii)?.groupValues?.getOrNull(1)?.toIntOrNull()
+        return EPISODE_NUMBER.find(ascii)?.groupValues?.getOrNull(1)?.toIntOrNull()?.takeIf { it > 0 }
+            ?: SLUG_EPISODE_NUMBER.find(ascii)?.groupValues?.getOrNull(1)?.toIntOrNull()?.takeIf { it > 0 }
+    }
+
+    private fun episodeNumberFromElement(element: Element): Int? =
+        sequenceOf("data-episode", "data-episode-number", "data-number", "data-index")
+            .mapNotNull { attribute -> asciiDigits(element.attr(attribute)).toIntOrNull()?.takeIf { it > 0 } }
+            .firstOrNull()
+
+    private fun isEpisodeListLabel(value: String): Boolean {
+        val label = cleanText(value).lowercase(Locale.ROOT)
+        return isNavigationLabel(label) || label.contains("قائمة الحلقات")
     }
 
     private fun isArchiveRoot(url: String): Boolean {
@@ -526,7 +576,9 @@ internal object AnimercoParser {
     }
 
     private fun isNavigationLabel(value: String): Boolean =
-        cleanText(value).lowercase(Locale.ROOT) in setOf("الرئيسية", "أنميات", "الأنمي", "الأفلام", "الحلقات", "عرض الكل", "عرض الكل")
+        cleanText(value).lowercase(Locale.ROOT) in setOf(
+            "الرئيسية", "أنميات", "الأنمي", "الأفلام", "الحلقات", "قائمة الحلقات", "قائمة المواسم", "عرض الكل",
+        )
 
     private fun isExternalToSite(url: String): Boolean =
         runCatching { URI(url).host?.lowercase(Locale.ROOT)?.removePrefix("www.") }.getOrNull()
@@ -569,8 +621,8 @@ internal object AnimercoParser {
     private val YEAR = Regex("""(?<!\d)(?:19|20)\d{2}(?!\d)""")
     private val SCORE = Regex("""(?<!\d)(?:10(?:\.0+)?|[0-9](?:\.[0-9]+)?)(?!\d)""")
     private val SEASON_NUMBER = Regex("""(?i)(?:season|الموسم)\s*[-#:]?\s*(\d+)""")
-    private val EPISODE_NUMBER = Regex("""(?i)(?:الحلقة|episode)\s*[-#:]?\s*(\d+)""")
-    private val SLUG_EPISODE_NUMBER = Regex("""(?i)(?:episode|الحلقة)[^0-9]{0,12}(\d+)""")
+    private val EPISODE_NUMBER = Regex("""(?i)(?:الحلقة|episode|ep)\s*[-#:]?\s*(\d+)""")
+    private val SLUG_EPISODE_NUMBER = Regex("""(?i)(?:episode|ep|الحلقة)[^0-9]{0,12}(\d+)""")
     private val IMAGE_URL_ATTRIBUTES = listOf(
         "data-image", "data-image-url", "data-poster", "data-poster-url", "data-cover", "data-thumb",
         "data-thumb-url", "data-flickity-lazyload", "data-src", "data-lazy-src",

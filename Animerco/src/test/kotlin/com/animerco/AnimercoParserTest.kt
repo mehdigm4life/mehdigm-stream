@@ -107,6 +107,51 @@ class AnimercoParserTest {
     }
 
     @Test
+    fun removesEpisodeListNavigationAndKeepsEpisodeOneAndTheFullSeason() {
+        val firstEpisodeUrl = "/episodes/%d8%a7%d9%86%d9%85%d9%8a-%d8%a8%d9%88%d8%b1%d9%88%d8%aa%d9%88-%d8%a7%d9%84%d8%ad%d9%84%d9%82%d8%a9-1-boruto-naruto-next-generations/"
+        val html = buildString {
+            append("<a href=\"/episodes/\">قائمة الحلقات</a>")
+            append("<ul class=\"episodes-lists\">")
+            append("<li><a href=\"/episodes/\">قائمة الحلقات</a></li>")
+            append("<li><a href=\"$firstEpisodeUrl\" title=\"قائمة الحلقات\"><img src=\"/covers/boruto.jpg\"></a></li>")
+            for (number in 1..293) {
+                val episodeUrl = if (number == 1) firstEpisodeUrl else "/episodes/boruto-episode-$number/"
+                val title = if (number == 1) "الحلقة 1: بوروتو اوزوماكي!" else "الحلقة $number: بوروتو"
+                append("<li><a href=\"$episodeUrl\" title=\"$title\">")
+                append("<h3>$title</h3><img data-src=\"/covers/boruto-$number.jpg\"></a></li>")
+            }
+            append("</ul>")
+        }
+        val document = Jsoup.parse(html, baseUrl)
+
+        val episodes = AnimercoParser.parseEpisodes(document, baseUrl, 1)
+
+        assertEquals((1..293).toList(), episodes.map { it.number })
+        assertEquals("الحلقة 1: بوروتو اوزوماكي!", episodes.first().title)
+        assertEquals(1, episodes.first().season)
+        assertFalse(episodes.any { it.title.contains("قائمة الحلقات") })
+    }
+
+    @Test
+    fun followsOnlyNextPagesForTheCurrentSeries() {
+        val seasonUrl = "${baseUrl}seasons/fool-night-season-1/"
+        val pageOne = Jsoup.parse(
+            """<nav class="pagination"><a class="next" href="/seasons/fool-night-season-1/page/2/">التالي</a></nav>""",
+            seasonUrl,
+        )
+        val unrelatedPage = Jsoup.parse(
+            """<nav class="pagination"><a class="next" href="/seasons/another-show-season-1/page/2/">التالي</a></nav>""",
+            seasonUrl,
+        )
+
+        assertEquals(
+            "https://jet.animerco.org/seasons/fool-night-season-1/page/2/",
+            AnimercoParser.nextPageUrl(pageOne, seasonUrl),
+        )
+        assertNull(AnimercoParser.nextPageUrl(unrelatedPage, seasonUrl))
+    }
+
+    @Test
     fun parsesAllPlayerTabsAndFindsPageNonce() {
         val document = Jsoup.parse(
             """
