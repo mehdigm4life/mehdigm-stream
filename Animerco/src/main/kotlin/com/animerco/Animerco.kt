@@ -188,11 +188,21 @@ class Animerco : MainAPI() {
                 ),
             )
         } else {
-            AnimercoParser.parseSeasonRefs(document, pageUrl)
+            collectPagedRecords(
+                firstDocument = document,
+                firstUrl = pageUrl,
+                parsePage = { page, pageUrl -> AnimercoParser.parseSeasonRefs(page, pageUrl) },
+                key = { it.url },
+            )
         }
 
         val episodeRefs = if (seasonRefs.isEmpty()) {
-            AnimercoParser.parseEpisodes(document, pageUrl, 1)
+            collectPagedRecords(
+                firstDocument = document,
+                firstUrl = pageUrl,
+                parsePage = { page, pageUrl -> AnimercoParser.parseEpisodes(page, pageUrl, 1) },
+                key = { it.url },
+            )
         } else {
             val semaphore = Semaphore(MAX_PARALLEL_SEASONS)
             coroutineScope {
@@ -204,7 +214,14 @@ class Animerco : MainAPI() {
                             } else {
                                 getDocument(season.url, pageUrl)
                             } ?: return@withPermit emptyList()
-                            AnimercoParser.parseEpisodes(seasonDocument, season.url, season.number)
+                            collectPagedRecords(
+                                firstDocument = seasonDocument,
+                                firstUrl = season.url,
+                                parsePage = { page, pageUrl ->
+                                    AnimercoParser.parseEpisodes(page, pageUrl, season.number)
+                                },
+                                key = { it.url },
+                            )
                         }
                     }
                 }.awaitAll().flatten()
@@ -236,6 +253,37 @@ class Animerco : MainAPI() {
             }
             metadata.score?.let { this.score = Score.from10(it) }
         }
+    }
+
+    private suspend fun <T> collectPagedRecords(
+        firstDocument: Document,
+        firstUrl: String,
+        parsePage: (Document, String) -> List<T>,
+        key: (T) -> String,
+    ): List<T> {
+        val collected = LinkedHashMap<String, T>()
+        val visited = HashSet<String>()
+        var currentDocument = firstDocument
+        var currentUrl = firstDocument.baseUri().ifBlank { firstUrl }
+        var pagesRead = 0
+
+        while (pagesRead < MAX_SERIES_PAGES) {
+            val currentKey = currentUrl.substringBefore('#')
+            if (!visited.add(currentKey)) break
+            pagesRead++
+
+            for (record in parsePage(currentDocument, currentUrl)) {
+                val recordKey = key(record)
+                if (recordKey !in collected) collected[recordKey] = record
+            }
+
+            val nextUrl = AnimercoParser.nextPageUrl(currentDocument, currentUrl) ?: break
+            if (nextUrl.substringBefore('#') in visited) break
+            val nextDocument = getDocument(nextUrl, currentUrl) ?: break
+            currentUrl = nextDocument.baseUri().ifBlank { nextUrl }
+            currentDocument = nextDocument
+        }
+        return collected.values.toList()
     }
 
     override suspend fun loadLinks(
@@ -649,6 +697,7 @@ class Animerco : MainAPI() {
                 "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
         private const val PAGE_SIZE_HINT = 20
         private const val MAX_LISTING_PAGES = 40
+        private const val MAX_SERIES_PAGES = 100
         private const val MAX_PARALLEL_SEASONS = 3
         private const val MAX_DOWNLOAD_OPTIONS = 24
         private const val MAX_DOWNLOAD_REDIRECT_STEPS = 4
