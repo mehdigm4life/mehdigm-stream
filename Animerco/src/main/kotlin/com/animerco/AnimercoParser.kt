@@ -1,5 +1,6 @@
 package com.animerco
 
+import org.json.JSONArray
 import org.json.JSONObject
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
@@ -41,6 +42,12 @@ internal object AnimercoParser {
         val name: String,
         val quality: Int?,
         val directUrl: String?,
+    )
+
+    data class PlayerTarget(
+        val url: String,
+        val quality: Int? = null,
+        val qualityLabel: String? = null,
     )
 
     data class DownloadOption(
@@ -336,7 +343,11 @@ internal object AnimercoParser {
             val postId = attr("data-post").ifBlank { attr("data-post-id") }
             val number = attr("data-nume").ifBlank { attr("data-index") }
             val type = attr("data-type").ifBlank { defaultType }
-            val directUrl = sequenceOf("data-url", "data-src", "data-embed", "data-href", "href")
+            // Animerco now places a short-lived signed player URL directly on each server tab.
+            // Prefer it over the older player_ajax endpoint so mirror links still work when AJAX is blocked.
+            val directUrl = sequenceOf(
+                "data-embed-url", "data-url", "data-src", "data-embed", "data-href", "href",
+            )
                 .mapNotNull { attr(it).takeIf(String::isNotBlank) }
                 .mapNotNull { absoluteUrl(it, document.baseUri().ifBlank { "https://$SITE_HOST/" }) }
                 .firstOrNull()
@@ -473,6 +484,41 @@ internal object AnimercoParser {
         }
         parseEmbedUrl(normalized + configurationText, baseUrl)?.let(candidates::add)
         return candidates.toList()
+    }
+
+    /**
+     * Extract player targets with quality metadata from custom Animerco player pages. The HAR
+     * shows the Mirai player publishing signed Vidrco streams in a `data-variants` JSON array;
+     * the default `<video src>` is only one quality, so retain every advertised variant.
+     */
+    fun parsePlayerTargetDetails(html: String, baseUrl: String): List<PlayerTarget> {
+        val parsedTargets = parsePlayerTargets(html, baseUrl).map { PlayerTarget(url = it) }
+        val document = Jsoup.parse(html.replace("\\/", "/").replace("&amp;", "&"), baseUrl)
+        val variants = LinkedHashMap<String, PlayerTarget>()
+
+        for (group in document.select("[data-variants]")) {
+            val rawVariants = unescapeJsonString(group.attr("data-variants"))
+            val array = runCatching { JSONArray(rawVariants) }.getOrNull() ?: continue
+            for (index in 0 until array.length()) {
+                val item = array.optJSONObject(index) ?: continue
+                val rawUrl = sequenceOf("file", "src", "url", "source")
+                    .mapNotNull { key -> item.optString(key).takeIf { it.isNotBlank() && it != "null" } }
+                    .firstOrNull()
+                    ?: continue
+                val url = absoluteUrl(unescapeJsonString(rawUrl), baseUrl) ?: continue
+                val label = sequenceOf("label", "quality", "name")
+                    .mapNotNull { key -> item.optString(key).takeIf { it.isNotBlank() && it != "null" } }
+                    .firstOrNull()
+                    ?.let(::cleanText)
+                val target = PlayerTarget(url, qualityFromText(label.orEmpty()), label)
+                val key = "$url|${target.quality ?: label.orEmpty()}"
+                if (variants[key] == null) variants[key] = target
+            }
+        }
+
+        if (variants.isEmpty()) return parsedTargets.distinctBy { it.url }
+        val variantUrls = variants.values.mapTo(HashSet<String>()) { it.url }
+        return parsedTargets.filterNot { it.url in variantUrls } + variants.values
     }
 
     /** Finds redirect/embed URLs in the light-weight download interstitial without executing its scripts. */

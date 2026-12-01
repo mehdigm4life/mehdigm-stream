@@ -178,6 +178,66 @@ class AnimercoParserTest {
     }
 
     @Test
+    fun readsSignedEmbedUrlDirectlyFromPlayerTabs() {
+        val document = Jsoup.parse(
+            """
+            <ul class="server-list">
+              <li><a class="option" data-post="353623" data-nume="1" data-type="tv"
+                     data-embed-url="https://jet.animerco.org/player/26534793?e=1796162400&amp;t=signed-token">
+                <span class="server">Vidrco</span>
+              </a></li>
+            </ul>
+            """.trimIndent(),
+            baseUrl,
+        )
+
+        val option = AnimercoParser.parsePlayerOptions(document, "episode").single()
+
+        assertEquals(
+            "https://jet.animerco.org/player/26534793?e=1796162400&t=signed-token",
+            option.directUrl,
+        )
+        assertEquals("1", option.number)
+    }
+
+    @Test
+    fun parsesAllMiraiQualityVariantsFromTheVidrcoPlayer() {
+        val html = """
+            <video id="mirai-video" src="https://video.vidrco.com/video/720?token=middle&amp;expires=123"></video>
+            <mirai-quality-group data-variants='[
+              {&quot;file&quot;:&quot;https://video.vidrco.com/video/1080?token=high&amp;expires=123&quot;,&quot;label&quot;:&quot;1080p&quot;},
+              {&quot;file&quot;:&quot;https://video.vidrco.com/video/720?token=middle&amp;expires=123&quot;,&quot;label&quot;:&quot;720p&quot;},
+              {&quot;file&quot;:&quot;https://video.vidrco.com/video/480?token=low&amp;expires=123&quot;,&quot;label&quot;:&quot;480p&quot;}
+            ]'></mirai-quality-group>
+        """.trimIndent()
+
+        val targets = AnimercoParser.parsePlayerTargetDetails(html, "https://jet.animerco.org/player/uuid")
+
+        assertEquals(3, targets.size)
+        assertEquals(listOf(1080, 720, 480), targets.map { it.quality })
+        assertEquals(listOf("1080p", "720p", "480p"), targets.map { it.qualityLabel })
+        assertTrue(targets.all { it.url.startsWith("https://video.vidrco.com/video/") })
+    }
+
+    @Test
+    fun extractsJavaScriptStreamUrlsFromCapturedEmbedProviders() {
+        val targets = AnimercoParser.parsePlayerTargets(
+            """
+            <script>
+              player.src({ type: "video/mp4", src: "https://a3.mp4upload.com:183/d/signed/video.mp4" });
+              jwplayer("player").setup({ file: "https://prx.vmpx.online/hls/master.m3u8?token=stream" });
+              jwplayer("upload").setup({ file: "https://vidcache.net:8161/signed/video.mp4" });
+            </script>
+            """.trimIndent(),
+            "https://www.mp4upload.com/embed-file.html",
+        )
+
+        assertTrue(targets.contains("https://a3.mp4upload.com:183/d/signed/video.mp4"))
+        assertTrue(targets.contains("https://prx.vmpx.online/hls/master.m3u8?token=stream"))
+        assertTrue(targets.contains("https://vidcache.net:8161/signed/video.mp4"))
+    }
+
+    @Test
     fun resolvesSignedPlayerWrappersAndScriptRedirects() {
         val targets = AnimercoParser.parsePlayerTargets(
             """
