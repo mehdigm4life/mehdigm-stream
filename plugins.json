@@ -432,6 +432,29 @@
         "description": "أنمي رِفت (AnimeRift) — التطبيق الرسمي: مترجم ومدبلج عربي بجميع الجودات ومصادر المشاهدة والتحميل."
     },
     {
+        "iconUrl": "https://jet.animerco.org/wp-content/uploads/2022/09/New-Logo-1.png",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/mehdigm4life/mehdigm-stream",
+        "fileSize": 0,
+        "status": 1,
+        "language": "ar",
+        "authors": [
+            "mehdigm4life"
+        ],
+        "tvTypes": [
+            "Anime",
+            "AnimeMovie",
+            "Movie",
+            "TvSeries",
+            "OVA"
+        ],
+        "version": 1,
+        "internalName": "Animerco",
+        "url": "https://github.com/mehdigm4life/mehdigm-stream/raw/refs/heads/main/build/Animerco.cs3",
+        "name": "أنيمركو (Animerco)",
+        "description": "أنيمركو (Animerco) — تصفح ومشاهدة وتحميل الأنمي والأفلام والمواسم والحلقات من جميع السيرفرات المتاحة."
+    },
+    {
         "iconUrl": "https://shooflive.watch/wp-content/uploads/2026/09/favicon.png",
         "apiVersion": 1,
         "repositoryUrl": "https://github.com/mehdigm4life/mehdigm-stream",
