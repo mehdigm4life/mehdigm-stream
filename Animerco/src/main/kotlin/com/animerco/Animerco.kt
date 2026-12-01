@@ -305,7 +305,8 @@ class Animerco : MainAPI() {
         if (isInternalBridgeUrl(pageUrl)) return false
         val document = getDocument(pageUrl, pageUrl) ?: return false
         val pageKind = AnimercoParser.pageKind(pageUrl)
-        val defaultType = if (pageKind == AnimercoParser.PageKind.MOVIE) "movie" else "episode"
+        // DooPlay routes TV episodes through player_ajax with type=tv, not type=episode.
+        val defaultType = if (pageKind == AnimercoParser.PageKind.MOVIE) "movie" else "tv"
         val playerOptions = AnimercoParser.parsePlayerOptions(document, defaultType)
         val emittedKeys = HashSet<String>()
         var found = false
@@ -324,6 +325,30 @@ class Animerco : MainAPI() {
                     referer = target.referer ?: pageUrl,
                     label = playerTargetLabel(option.name, target.qualityLabel),
                     quality = target.quality ?: option.quality,
+                    subtitleCallback = subtitleCallback,
+                    callback = callback,
+                    emittedKeys = emittedKeys,
+                    extraHeaders = target.headers,
+                )
+                if (emitted) found = true
+            }
+        }
+
+        // Some episode templates expose the active iframe/player only in the page container,
+        // without the older DooPlay server-tab classes or AJAX attributes.
+        for (inlineTarget in AnimercoParser.parseInlinePlayerTargets(document, pageUrl)) {
+            val targets = when {
+                isInternalPlayerPage(inlineTarget.url) -> resolvePlayerPage(inlineTarget.url, pageUrl)
+                isInternalDownloadPage(inlineTarget.url) -> resolveDownloadUrl(inlineTarget.url, pageUrl)
+                isInternalAnimercoUrl(inlineTarget.url) && !looksLikeDirectMedia(inlineTarget.url) -> emptyList()
+                else -> listOf(ResolvedTarget(inlineTarget.url, inlineTarget.quality, inlineTarget.qualityLabel))
+            }
+            for (target in targets) {
+                val emitted = emitTarget(
+                    target = target.url,
+                    referer = target.referer ?: pageUrl,
+                    label = playerTargetLabel("مشغل الصفحة", target.qualityLabel),
+                    quality = target.quality ?: inlineTarget.quality,
                     subtitleCallback = subtitleCallback,
                     callback = callback,
                     emittedKeys = emittedKeys,

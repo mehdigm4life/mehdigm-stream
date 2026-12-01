@@ -201,6 +201,44 @@ class AnimercoParserTest {
     }
 
     @Test
+    fun findsNestedEmbedUrlsOnDooPlayListItemsWithoutPostAttributes() {
+        val document = Jsoup.parse(
+            """
+            <div id="playeroptions">
+              <li class="dooplay_player_option">
+                <a data-embed-url="https://vidmoly.biz/embed-example.html">
+                  <span class="server">VidMoly</span><span class="quality">FHD</span>
+                </a>
+              </li>
+            </div>
+            """.trimIndent(),
+            baseUrl,
+        )
+
+        val option = AnimercoParser.parsePlayerOptions(document, "tv").single()
+
+        assertEquals("https://vidmoly.biz/embed-example.html", option.directUrl)
+        assertEquals("tv", option.type)
+        assertEquals("VidMoly", option.name)
+        assertEquals(1080, option.quality)
+    }
+
+    @Test
+    fun discoversInlineIframeInsideKnownPlayerContainer() {
+        val document = Jsoup.parse(
+            """
+            <div id="player"><iframe data-src="https://uqload.vc/e/inline-server"></iframe></div>
+            <iframe src="https://ads.example/not-a-player"></iframe>
+            """.trimIndent(),
+            baseUrl,
+        )
+
+        val targets = AnimercoParser.parseInlinePlayerTargets(document, baseUrl)
+
+        assertEquals(listOf("https://uqload.vc/e/inline-server"), targets.map { it.url })
+    }
+
+    @Test
     fun parsesAllMiraiQualityVariantsFromTheVidrcoPlayer() {
         val html = """
             <video id="mirai-video" src="https://video.vidrco.com/video/720?token=middle&amp;expires=123"></video>
