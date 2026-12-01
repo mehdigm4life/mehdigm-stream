@@ -1,0 +1,423 @@
+package com.animerco
+
+import org.json.JSONObject
+import org.jsoup.Jsoup
+import org.jsoup.nodes.Document
+import org.jsoup.parser.Parser
+import java.net.URL
+import java.net.URI
+import java.util.Locale
+
+/** Pure parsing helpers for the public DooPlay-style pages used by Animerco. */
+internal object AnimercoParser {
+    private const val SITE_HOST = "jet.animerco.org"
+
+    enum class PageKind { ANIME, SEASON, EPISODE, MOVIE, UNKNOWN }
+
+    data class CatalogCard(
+        val title: String,
+        val url: String,
+        val poster: String?,
+        val kind: PageKind,
+        val year: Int?,
+    )
+
+    data class SeasonRef(val title: String, val url: String, val number: Int)
+
+    data class EpisodeRef(
+        val title: String,
+        val url: String,
+        val number: Int,
+        val season: Int,
+        val poster: String?,
+    )
+
+    data class PlayerOption(
+        val postId: String,
+        val number: String,
+        val type: String,
+        val nonce: String,
+        val name: String,
+        val quality: Int?,
+        val directUrl: String?,
+    )
+
+    data class DownloadOption(
+        val url: String,
+        val server: String,
+        val qualityLabel: String,
+        val language: String,
+    ) {
+        val label: String
+            get() = listOf(server, qualityLabel, language)
+                .filter(String::isNotBlank)
+                .distinct()
+                .joinToString(" · ")
+                .ifBlank { "تحميل" }
+
+        val quality: Int? get() = qualityFromText(qualityLabel)
+    }
+
+    data class Metadata(
+        val title: String,
+        val poster: String?,
+        val plot: String?,
+        val year: Int?,
+        val tags: List<String>,
+        val status: String?,
+        val score: Double?,
+    )
+
+    fun pageKind(url: String): PageKind {
+        val uri = runCatching { URI(url) }.getOrNull() ?: return PageKind.UNKNOWN
+        val host = uri.host?.lowercase(Locale.ROOT)
+        if (host != SITE_HOST && host != "www.$SITE_HOST") return PageKind.UNKNOWN
+        val path = uri.path.orEmpty()
+        return when (path.trim('/').substringBefore('/').lowercase(Locale.ROOT)) {
+            "animes" -> PageKind.ANIME
+            "seasons" -> PageKind.SEASON
+            "episodes" -> PageKind.EPISODE
+            "movies" -> PageKind.MOVIE
+            else -> PageKind.UNKNOWN
+        }
+    }
+
+    fun absoluteUrl(raw: String?, baseUrl: String): String? {
+        val value = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        if (value.startsWith("#") || value.startsWith("javascript:", ignoreCase = true)) return null
+        val unescaped = Parser.unescapeEntities(value, true).trim()
+        if (unescaped.startsWith("//")) {
+            val scheme = runCatching { URI(baseUrl).scheme }.getOrNull() ?: "https"
+            return "$scheme:$unescaped"
+        }
+        if (unescaped.startsWith("http://", true) || unescaped.startsWith("https://", true)) return unescaped
+        return runCatching { URL(URL(baseUrl), unescaped).toExternalForm() }.getOrNull()
+    }
+
+    fun parseCatalogCards(document: Document, baseUrl: String): List<CatalogCard> {
+        val selected = LinkedHashMap<String, Pair<Int, CatalogCard>>()
+        for (anchor in document.select("a[href]")) {
+            val href = anchor.attr("href")
+            val url = absoluteUrl(href, baseUrl) ?: continue
+            val kind = pageKind(url)
+            if (kind == PageKind.UNKNOWN || isArchiveRoot(url)) continue
+
+            val cardRoot = anchor.closest("article, .item, .media-block, .poster, .episode, .video")
+            val heading = anchor.selectFirst("h1, h2, h3, h4, .title, .name")
+                ?: cardRoot?.selectFirst("h1, h2, h3, h4, .title, .name")
+            val title = sequenceOf(
+                anchor.attr("title"),
+                heading?.text().orEmpty(),
+                anchor.text(),
+                cardRoot?.text().orEmpty(),
+            ).map(::cleanText).firstOrNull { it.isNotBlank() }
+                ?.takeUnless(::isNavigationLabel)
+                ?: continue
+
+            val image = anchor.selectFirst("img") ?: cardRoot?.selectFirst("img")
+            val poster = sequenceOf(
+                image?.attr("data-src"),
+                image?.attr("data-lazy-src"),
+                image?.attr("data-original"),
+                image?.attr("src"),
+                image?.attr("srcset")?.substringBefore(',')?.substringBefore(' '),
+            ).mapNotNull { absoluteUrl(it, baseUrl) }.firstOrNull()
+
+            val textForYear = listOf(title, anchor.text(), cardRoot?.text().orEmpty()).joinToString(" ")
+            val year = YEAR.find(textForYear)?.value?.toIntOrNull()
+            val rank = (if (anchor.attr("title").isNotBlank()) 2 else 0) +
+                (if (poster != null) 4 else 0) +
+                (if (heading != null) 2 else 0) +
+                (if (anchor.text().isNotBlank()) 1 else 0)
+            val card = CatalogCard(title, url, poster, kind, year)
+            val old = selected[url]
+            if (old == null || rank > old.first) selected[url] = rank to card
+        }
+        return selected.values.map { it.second }
+    }
+
+    fun parseMetadata(document: Document, fallbackTitle: String): Metadata {
+        val pageTitle = document.selectFirst("h1")?.text()?.let(::cleanText)
+            .orEmpty()
+            .ifBlank {
+                cleanText(document.selectFirst("meta[property=og:title]")?.attr("content")
+                    .orEmpty().substringBefore(" - Animerco"))
+            }
+            .ifBlank { cleanText(document.title().substringBefore(" - ")) }
+            .ifBlank { fallbackTitle }
+
+        val poster = sequenceOf(
+            document.selectFirst("meta[property=og:image]")?.attr("content"),
+            document.selectFirst("a.poster img")?.attr("data-src"),
+            document.selectFirst("a.poster img")?.attr("src"),
+            document.selectFirst(".poster img")?.attr("data-src"),
+            document.selectFirst(".poster img")?.attr("src"),
+        ).mapNotNull { absoluteUrl(it, document.baseUri().ifBlank { "https://$SITE_HOST/" }) }.firstOrNull()
+
+        val plot = sequenceOf(
+            document.selectFirst("meta[property=og:description]")?.attr("content"),
+            document.selectFirst("div.media-story p")?.text(),
+            document.selectFirst(".wp-content p")?.text(),
+            document.selectFirst(".description, .story, .overview")?.text(),
+        ).filterNotNull().map(::cleanText).firstOrNull { it.isNotBlank() }
+
+        val tags = document.select("nav.Nvgnrs a, .genres a, .genre a, ul.media-info li:contains(النوع) a")
+            .map { cleanText(it.text()) }
+            .filter(String::isNotBlank)
+            .distinct()
+
+        val status = document.select("ul.episodes-lists span.badge, .media-info .badge, .status")
+            .eachText()
+            .map(::cleanText)
+            .firstOrNull { it.contains("مكتمل") || it.contains("يعرض الأن") || it.contains("يعرض الآن") }
+
+        val scoreText = sequenceOf(
+            document.selectFirst(".media-rating .score")?.text(),
+            document.selectFirst("[itemprop=ratingValue]")?.attr("content"),
+        ).firstOrNull { !it.isNullOrBlank() }
+        val score = scoreText?.let { SCORE.find(it)?.value?.toDoubleOrNull() }
+            ?.takeIf { it in 0.0..10.0 }
+        val year = YEAR.find(document.text())?.value?.toIntOrNull()
+
+        return Metadata(pageTitle, poster, plot, year, tags, status, score)
+    }
+
+    fun parseSeasonRefs(document: Document, baseUrl: String): List<SeasonRef> {
+        val seen = HashSet<String>()
+        return document.select("a[href*='/seasons/']")
+            .mapNotNull { anchor ->
+                val url = absoluteUrl(anchor.attr("href"), baseUrl) ?: return@mapNotNull null
+                if (!seen.add(url)) return@mapNotNull null
+                val title = cleanText(anchor.attr("title").ifBlank { anchor.text() })
+                    .ifBlank { url.substringAfterLast('/', "Season") }
+                val number = seasonNumber("$title ${anchor.parent()?.text().orEmpty()}") ?: (seen.size)
+                SeasonRef(title, url, number)
+            }
+            .sortedBy { it.number }
+    }
+
+    fun parseEpisodes(document: Document, baseUrl: String, seasonNumber: Int): List<EpisodeRef> {
+        val seen = HashSet<String>()
+        val anchors = document.select("ul.episodes-lists a[href*='/episodes/'], a[href*='/episodes/']")
+        return anchors.mapNotNull { anchor ->
+            val url = absoluteUrl(anchor.attr("href"), baseUrl) ?: return@mapNotNull null
+            if (!seen.add(url)) return@mapNotNull null
+
+            val label = sequenceOf(
+                anchor.selectFirst("h3")?.ownText(),
+                anchor.selectFirst("h3")?.text(),
+                anchor.selectFirst(".title, .episode-title, span")?.text(),
+                anchor.attr("title"),
+                anchor.text(),
+            ).filterNotNull().map(::cleanText).firstOrNull { it.isNotBlank() }.orEmpty()
+            val number = episodeNumber("$label ${anchor.attr("title")} $url") ?: (seen.size)
+            val title = label.ifBlank { "الحلقة $number" }
+            val cardRoot = anchor.closest("li, article, .item, .episode")
+            val image = anchor.selectFirst("img") ?: cardRoot?.selectFirst("img")
+            val poster = sequenceOf(
+                image?.attr("data-src"), image?.attr("data-lazy-src"), image?.attr("src"),
+            ).mapNotNull { absoluteUrl(it, baseUrl) }.firstOrNull()
+            EpisodeRef(title, url, number, seasonNumber, poster)
+        }.sortedBy { it.number }
+    }
+
+    fun parsePlayerOptions(document: Document, defaultType: String): List<PlayerOption> {
+        val options = LinkedHashMap<String, PlayerOption>()
+        val selector = "ul.server-list > li > a, li.dooplay_player_option, a.dooplay_player_option, .dooplay_player_option, [data-post][data-nume]"
+        for (element in document.select(selector)) {
+            val candidates = listOfNotNull(
+                element,
+                element.selectFirst("[data-post], [data-nume], [data-nonce]"),
+                element.closest("li"),
+                element.parent(),
+                element.closest("[data-post], [data-nume], [data-nonce]"),
+            ).distinct()
+            fun attr(name: String): String = candidates.firstNotNullOfOrNull { it.attr(name).takeIf(String::isNotBlank) }.orEmpty()
+
+            val postId = attr("data-post").ifBlank { attr("data-post-id") }
+            val number = attr("data-nume").ifBlank { attr("data-index") }
+            val type = attr("data-type").ifBlank { defaultType }
+            val directUrl = sequenceOf("data-url", "data-src", "data-embed", "data-href", "href")
+                .mapNotNull { attr(it).takeIf(String::isNotBlank) }
+                .mapNotNull { absoluteUrl(it, document.baseUri().ifBlank { "https://$SITE_HOST/" }) }
+                .firstOrNull()
+
+            if ((postId.isBlank() || number.isBlank()) && directUrl == null) continue
+
+            val label = sequenceOf(
+                element.selectFirst("span.server")?.text(),
+                element.selectFirst(".server, .title, .name")?.text(),
+                element.attr("title"),
+                element.text(),
+            ).filterNotNull().map(::cleanText).firstOrNull(String::isNotBlank)
+                .orEmpty()
+                .ifBlank { "سيرفر ${number.ifBlank { options.size + 1 }}" }
+            val qualityText = listOf(label, element.selectFirst(".quality")?.text().orEmpty()).joinToString(" ")
+            val option = PlayerOption(
+                postId = postId,
+                number = number,
+                type = type,
+                nonce = attr("data-nonce")
+                    .ifBlank { attr("data-security") }
+                    .ifBlank { document.selectFirst("[data-nonce]")?.attr("data-nonce").orEmpty() },
+                name = label,
+                quality = qualityFromText(qualityText),
+                directUrl = directUrl,
+            )
+            val key = if (postId.isNotBlank() && number.isNotBlank()) "$postId|$number|$type" else directUrl.orEmpty()
+            val old = options[key]
+            if (old == null || (old.nonce.isBlank() && option.nonce.isNotBlank())) options[key] = option
+        }
+        return options.values.toList()
+    }
+
+    fun parseDownloadOptions(document: Document, baseUrl: String): List<DownloadOption> {
+        val seen = HashSet<String>()
+        val anchors = document.select(
+            "a[href*='/download/start/'], a[href*='/links/'], a.download-link, a[href*='/download/']"
+        )
+        return anchors.mapNotNull { anchor ->
+            val url = absoluteUrl(anchor.attr("href").ifBlank { anchor.attr("data-href") }, baseUrl)
+                ?: return@mapNotNull null
+            if (!seen.add(url)) return@mapNotNull null
+            val cells = anchor.closest("tr")?.select("td").orEmpty()
+            val server = cells.getOrNull(1)?.let { cell ->
+                cleanText(cell.text().ifBlank { cell.selectFirst("img")?.attr("alt").orEmpty() })
+            }.orEmpty().ifBlank { cleanText(anchor.attr("data-server")) }
+            val quality = cells.getOrNull(2)?.let { cleanText(it.text()) }
+                .orEmpty().ifBlank { cleanText(anchor.attr("data-quality")) }
+            val language = cells.getOrNull(3)?.let { cleanText(it.text()) }
+                .orEmpty().ifBlank { cleanText(anchor.attr("data-language")) }
+            DownloadOption(
+                url = url,
+                server = server,
+                qualityLabel = quality,
+                language = language,
+            )
+        }
+    }
+
+    /** Reads DooPlay's player_ajax response, whether returned as JSON or raw iframe HTML. */
+    fun parseEmbedUrl(response: String, baseUrl: String): String? {
+        val raw = response.trim()
+        if (raw.isBlank()) return null
+
+        val jsonValue = runCatching {
+            val objectValue = JSONObject(raw)
+            sequenceOf("embed_url", "embedUrl", "url", "src", "embed")
+                .mapNotNull { key -> objectValue.optString(key).takeIf { it.isNotBlank() && it != "null" } }
+                .firstOrNull()
+        }.getOrNull()
+
+        val rawCandidate = jsonValue
+            ?: EMBED_VALUE.find(raw)?.groupValues?.getOrNull(1)?.let(::unescapeJsonString)
+            ?: raw.removeSurrounding("\"").removeSurrounding("'")
+        val normalized = unescapeJsonString(rawCandidate).replace("&amp;", "&")
+        val embeddedDocument = Jsoup.parse(normalized, baseUrl)
+        val iframe = embeddedDocument.selectFirst("iframe[src], video[src], source[src]")
+            ?.let { element -> element.absUrl("src").ifBlank { element.attr("src") } }
+        val candidate = iframe?.takeIf(String::isNotBlank)
+            ?: normalized.takeIf {
+                it.startsWith("http://", true) || it.startsWith("https://", true) ||
+                    it.startsWith("//") || it.startsWith('/')
+            }
+            ?: IFRAME_SRC.find(normalized)?.groupValues?.getOrNull(1)?.let(::unescapeJsonString)
+            ?: return null
+        return absoluteUrl(candidate, baseUrl)
+    }
+
+    /** Finds redirect/embed URLs in the light-weight download interstitial without executing its scripts. */
+    fun parseDownloadTargets(html: String, baseUrl: String): List<String> {
+        val normalized = html.replace("\\/", "/").replace("&amp;", "&")
+        val document = Jsoup.parse(normalized, baseUrl)
+        val candidates = LinkedHashSet<String>()
+
+        document.select("iframe[src], video[src], source[src], meta[http-equiv=refresh]").forEach { element ->
+            val raw = if (element.normalName() == "meta") {
+                REFRESH_URL.find(element.attr("content"))?.groupValues?.getOrNull(1)
+            } else {
+                element.attr("src")
+            }
+            absoluteUrl(raw, baseUrl)?.let(candidates::add)
+        }
+        document.select("a[href]").forEach { anchor ->
+            val raw = anchor.attr("href")
+            val text = cleanText(anchor.text())
+            val url = absoluteUrl(raw, baseUrl) ?: return@forEach
+            val path = runCatching { URI(url).path.orEmpty() }.getOrDefault(url)
+            if (isExternalToSite(url) || text.contains("متابعة") || text.contains("continue", true) ||
+                path.contains("/download/") || path.contains("/links/")
+            ) candidates.add(url)
+        }
+        LOCATION_REDIRECT.findAll(normalized).forEach { match ->
+            val target = match.groupValues.drop(1).firstOrNull(String::isNotBlank)
+            absoluteUrl(target?.let(::unescapeJsonString), baseUrl)?.let(candidates::add)
+        }
+        return candidates.toList()
+    }
+
+    fun qualityFromText(text: String): Int? {
+        val value = text.uppercase(Locale.ROOT)
+        return when {
+            "2160" in value || "4K" in value || "UHD" in value -> 2160
+            "1440" in value -> 1440
+            "1080" in value || Regex("""\bFHD\b""").containsMatchIn(value) -> 1080
+            "720" in value || Regex("""\bHD\b""").containsMatchIn(value) -> 720
+            "480" in value || Regex("""\bSD\b""").containsMatchIn(value) -> 480
+            "360" in value -> 360
+            else -> null
+        }
+    }
+
+    fun seasonNumber(value: String): Int? = SEASON_NUMBER.find(asciiDigits(value))?.groupValues?.getOrNull(1)?.toIntOrNull()
+
+    private fun episodeNumber(value: String): Int? {
+        val ascii = asciiDigits(value)
+        return EPISODE_NUMBER.find(ascii)?.groupValues?.getOrNull(1)?.toIntOrNull()
+            ?: SLUG_EPISODE_NUMBER.find(ascii)?.groupValues?.getOrNull(1)?.toIntOrNull()
+    }
+
+    private fun isArchiveRoot(url: String): Boolean {
+        val path = runCatching { URI(url).path }.getOrNull()?.trim('/').orEmpty()
+        return path in setOf("animes", "movies", "episodes", "seasons")
+    }
+
+    private fun isNavigationLabel(value: String): Boolean =
+        cleanText(value).lowercase(Locale.ROOT) in setOf("الرئيسية", "أنميات", "الأنمي", "الأفلام", "الحلقات", "عرض الكل", "عرض الكل")
+
+    private fun isExternalToSite(url: String): Boolean =
+        runCatching { URI(url).host?.lowercase(Locale.ROOT) }.getOrNull()
+            ?.let { it != SITE_HOST && !it.endsWith(".$SITE_HOST") } == true
+
+    private fun cleanText(value: String): String =
+        value.replace(Regex("\\s+"), " ").trim()
+
+    private fun asciiDigits(value: String): String = buildString(value.length) {
+        value.forEach { char ->
+            append(
+                when (char) {
+                    in '٠'..'٩' -> ('0'.code + (char.code - '٠'.code)).toChar()
+                    in '۰'..'۹' -> ('0'.code + (char.code - '۰'.code)).toChar()
+                    else -> char
+                }
+            )
+        }
+    }
+
+    private fun unescapeJsonString(value: String): String = value
+        .replace("\\/", "/")
+        .replace("\\\"", "\"")
+        .replace("\\u0026", "&", ignoreCase = true)
+        .replace("\\\\", "\\")
+        .replace("&amp;", "&")
+
+    private val YEAR = Regex("""(?<!\d)(?:19|20)\d{2}(?!\d)""")
+    private val SCORE = Regex("""(?<!\d)(?:10(?:\.0+)?|[0-9](?:\.[0-9]+)?)(?!\d)""")
+    private val SEASON_NUMBER = Regex("""(?i)(?:season|الموسم)\s*[-#:]?\s*(\d+)""")
+    private val EPISODE_NUMBER = Regex("""(?i)(?:الحلقة|episode)\s*[-#:]?\s*(\d+)""")
+    private val SLUG_EPISODE_NUMBER = Regex("""(?i)(?:episode|الحلقة)[^0-9]{0,12}(\d+)""")
+    private val EMBED_VALUE = Regex("""(?is)["'](?:embed_url|embedUrl|url|src|embed)["']\s*:\s*["']((?:\\.|[^"'])*)["']""")
+    private val IFRAME_SRC = Regex("""(?is)<(?:iframe|video|source)[^>]+(?:src|href)=["']([^"']+)["']""")
+    private val REFRESH_URL = Regex("""(?i)url\s*=\s*['"]?([^'";]+)""")
+    private val LOCATION_REDIRECT = Regex("""(?is)(?:window\.)?location(?:\.href)?\s*=\s*["']([^"']+)["']|location\.replace\(\s*["']([^"']+)["']""")
+}
