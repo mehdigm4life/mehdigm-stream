@@ -435,7 +435,7 @@
         "iconUrl": "https://jet.animerco.org/wp-content/uploads/2022/09/New-Logo-1.png",
         "apiVersion": 1,
         "repositoryUrl": "https://github.com/mehdigm4life/mehdigm-stream",
-        "fileSize": 75901,
+        "fileSize": 87519,
         "status": 1,
         "language": "ar",
         "authors": [
@@ -448,7 +448,7 @@
             "TvSeries",
             "OVA"
         ],
-        "version": 4,
+        "version": 5,
         "internalName": "Animerco",
         "url": "https://github.com/mehdigm4life/mehdigm-stream/raw/refs/heads/main/build/Animerco.cs3",
         "name": "أنيمركو (Animerco)",

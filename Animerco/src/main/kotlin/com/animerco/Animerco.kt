@@ -413,6 +413,7 @@ class Animerco : MainAPI() {
                 ?.takeIf(String::isNotBlank)
                 ?.let { AnimercoParser.absoluteUrl(it, responseUrl) }
             if (location != null) {
+                if (AnimercoProviderParser.isIgnoredTarget(location)) return emptyList()
                 if (isExternalUrl(location)) return listOf(ResolvedTarget(location, referer = playerOriginReferer()))
                 if (isInternalDownloadPage(location)) return resolveDownloadUrl(location, responseUrl, depth + 1)
                 if (looksLikeDirectMedia(location) && !isInternalBridgeUrl(location)) {
@@ -424,7 +425,9 @@ class Animerco : MainAPI() {
                 continue
             }
 
-            if (isExternalUrl(responseUrl) || (looksLikeDirectMedia(responseUrl) && !isInternalBridgeUrl(responseUrl))) {
+            if (!AnimercoProviderParser.isIgnoredTarget(responseUrl) &&
+                (isExternalUrl(responseUrl) || (looksLikeDirectMedia(responseUrl) && !isInternalBridgeUrl(responseUrl)))
+            ) {
                 return listOf(ResolvedTarget(responseUrl, referer = playerOriginReferer()))
             }
             if (!sameResource(responseUrl, currentUrl)) {
@@ -436,7 +439,8 @@ class Animerco : MainAPI() {
 
             val targets = AnimercoParser.parsePlayerTargetDetails(response.text, responseUrl)
             val playableTargets = targets.filter {
-                isExternalUrl(it.url) || (looksLikeDirectMedia(it.url) && !isInternalBridgeUrl(it.url))
+                !AnimercoProviderParser.isIgnoredTarget(it.url) &&
+                    (isExternalUrl(it.url) || (looksLikeDirectMedia(it.url) && !isInternalBridgeUrl(it.url)))
             }
             if (playableTargets.isNotEmpty()) {
                 return playableTargets.distinctBy { "${it.url}|${it.quality ?: it.qualityLabel.orEmpty()}" }
@@ -492,6 +496,7 @@ class Animerco : MainAPI() {
                 ?.takeIf(String::isNotBlank)
                 ?.let { AnimercoParser.absoluteUrl(it, responseUrl) }
             if (location != null) {
+                if (AnimercoProviderParser.isIgnoredTarget(location)) return emptyList()
                 if (isExternalUrl(location) || (looksLikeDirectMedia(location) && !isInternalBridgeUrl(location))) {
                     return listOf(ResolvedTarget(location))
                 }
@@ -502,7 +507,9 @@ class Animerco : MainAPI() {
                 continue
             }
 
-            if (isExternalUrl(responseUrl) || (looksLikeDirectMedia(responseUrl) && !isInternalBridgeUrl(responseUrl))) {
+            if (!AnimercoProviderParser.isIgnoredTarget(responseUrl) &&
+                (isExternalUrl(responseUrl) || (looksLikeDirectMedia(responseUrl) && !isInternalBridgeUrl(responseUrl)))
+            ) {
                 return listOf(ResolvedTarget(responseUrl))
             }
             if (!sameResource(responseUrl, currentUrl)) {
@@ -514,7 +521,8 @@ class Animerco : MainAPI() {
 
             val targets = AnimercoParser.parseDownloadTargets(response.text, responseUrl)
             val playableTargets = targets.filter {
-                isExternalUrl(it) || (looksLikeDirectMedia(it) && !isInternalBridgeUrl(it))
+                !AnimercoProviderParser.isIgnoredTarget(it) &&
+                    (isExternalUrl(it) || (looksLikeDirectMedia(it) && !isInternalBridgeUrl(it)))
             }.distinct()
             if (playableTargets.isNotEmpty()) return playableTargets.map { ResolvedTarget(it) }
 
@@ -538,6 +546,7 @@ class Animerco : MainAPI() {
         extraHeaders: Map<String, String> = emptyMap(),
     ): Boolean {
         val url = AnimercoParser.absoluteUrl(target, referer) ?: return false
+        if (AnimercoProviderParser.isIgnoredTarget(url)) return false
         if (isInternalBridgeUrl(url) || (isInternalAnimercoUrl(url) && !looksLikeDirectMedia(url))) return false
         val qualityValue = quality ?: AnimercoParser.qualityFromText(label)?.toQualityValue()
         val directType = directMediaType(url)
@@ -556,6 +565,25 @@ class Animerco : MainAPI() {
                 },
             )
             return true
+        }
+
+        val strictProviderTargets = resolveStrictProviderMedia(url, referer)
+        if (strictProviderTargets != null) {
+            var emittedFromProvider = false
+            for (media in strictProviderTargets) {
+                val emitted = emitTarget(
+                    target = media.url,
+                    referer = media.referer ?: referer,
+                    label = playerTargetLabel(label, media.qualityLabel),
+                    quality = media.quality ?: quality,
+                    subtitleCallback = subtitleCallback,
+                    callback = callback,
+                    emittedKeys = emittedKeys,
+                    extraHeaders = media.headers,
+                )
+                if (emitted) emittedFromProvider = true
+            }
+            return emittedFromProvider
         }
 
         val extractedLinks = ArrayList<ExtractorLink>()
@@ -594,7 +622,7 @@ class Animerco : MainAPI() {
         // A few servers captured in the HAR expose their stream URL in the embed page's player
         // config. Try that lightweight path when the installed CloudStream extractor has no handler.
         var resolvedFromProvider = false
-        for (media in resolveKnownProviderMedia(url, referer)) {
+        for (media in resolveConfiguredProviderMedia(url, referer)) {
             val emittedFromProvider = emitTarget(
                 target = media.url,
                 referer = media.referer ?: referer,
@@ -609,29 +637,231 @@ class Animerco : MainAPI() {
         }
         if (resolvedFromProvider) return true
 
-        // Preserve unsupported provider pages too; the player can hand these to a WebView/browser.
-        val fallbackKey = "$url|${qualityValue ?: 0}"
-        if (!emittedKeys.add(fallbackKey)) return false
-        callback(
-            newExtractorLink(
-                source = name,
-                name = listOf(label, "فتح خارجي").filter(String::isNotBlank).joinToString(" · "),
-                url = url,
-                type = ExtractorLinkType.VIDEO,
-            ) {
-                this.referer = referer
-                this.quality = qualityValue ?: Qualities.Unknown.value
-                this.headers = pageHeaders + extraHeaders
-            },
-        )
-        return true
+        // An unresolved embed page is HTML, not a playable stream. Never emit it as a VIDEO link:
+        // ExoPlayer reports ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED for those false positives.
+        return false
     }
 
-    private suspend fun resolveKnownProviderMedia(embedUrl: String, referer: String): List<ResolvedTarget> {
+    /**
+     * Bypass extractors known to fail on these Animerco embeds: Vidmoly's `sources` is not valid
+     * JSON, Uqload.vc is not covered by CloudStream's legacy domains, and SibNet's old source
+     * regex is too strict. Returning an empty list for a recognized-but-broken page is intentional;
+     * its HTML must never be offered to ExoPlayer as a video.
+     */
+    private suspend fun resolveStrictProviderMedia(embedUrl: String, referer: String): List<ResolvedTarget>? {
+        val host = runCatching { URI(embedUrl).host?.lowercase(Locale.ROOT)?.removePrefix("www.") }
+            .getOrNull() ?: return null
+        return when {
+            isUqloadHost(host) -> resolveUqloadMedia(embedUrl, referer)
+            isVidmolyHost(host) -> resolveVidmolyMedia(embedUrl, referer)
+            host == "video.sibnet.ru" -> resolveSibnetMedia(embedUrl)
+            (host == "drive.google.com" || host == "drive.usercontent.google.com") &&
+                AnimercoProviderParser.googleDriveFileId(embedUrl) != null -> resolveGoogleDriveMedia(embedUrl)
+            else -> null
+        }
+    }
+
+    private suspend fun resolveUqloadMedia(embedUrl: String, referer: String): List<ResolvedTarget> {
+        val response = try {
+            app.get(
+                embedUrl,
+                headers = pageHeaders + mapOf("Sec-Fetch-Dest" to "iframe"),
+                referer = referer.ifBlank { originReferer(embedUrl) },
+                allowRedirects = true,
+            )
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            return emptyList()
+        }
+        if (!response.isSuccessful) return emptyList()
+
+        val responseUrl = response.url.ifBlank { embedUrl }
+        val providerOrigin = originReferer(embedUrl)
+        val headers = mapOf(
+            "User-Agent" to BROWSER_UA,
+            "Accept" to "*/*",
+            "Referer" to responseUrl,
+            "Origin" to providerOrigin.trimEnd('/'),
+        )
+        val pageSources = AnimercoProviderParser.parseUqloadMedia(response.text, responseUrl)
+        if (pageSources.isNotEmpty()) {
+            return pageSources.map { mediaUrl -> ResolvedTarget(mediaUrl, referer = responseUrl, headers = headers) }
+        }
+
+        // Newer XFS mirrors expose their packed player config only through POST /dl.
+        val fileCode = runCatching {
+            URI(embedUrl).path.orEmpty().trim('/').substringAfterLast('/')
+                .removePrefix("embed-").removeSuffix(".html")
+        }.getOrDefault("")
+        if (fileCode.isBlank()) return emptyList()
+        val formResponse = try {
+            app.post(
+                "${providerOrigin.trimEnd('/')}/dl",
+                data = mapOf(
+                    "op" to "embed",
+                    "file_code" to fileCode,
+                    "auto" to "1",
+                    "referer" to referer,
+                ),
+                headers = pageHeaders + mapOf("Origin" to providerOrigin.trimEnd('/')),
+                referer = "$providerOrigin/e/$fileCode.html",
+            )
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            return emptyList()
+        }
+        if (!formResponse.isSuccessful) return emptyList()
+        val formUrl = formResponse.url.ifBlank { "${providerOrigin.trimEnd('/')}/dl" }
+        return AnimercoProviderParser.parseUqloadMedia(formResponse.text, formUrl).map { mediaUrl ->
+            ResolvedTarget(mediaUrl, referer = "$providerOrigin/e/$fileCode.html", headers = headers)
+        }
+    }
+
+    private suspend fun resolveVidmolyMedia(embedUrl: String, referer: String): List<ResolvedTarget> {
+        val requestUrl = vidmolyEmbedUrl(embedUrl)
+        val response = try {
+            app.get(
+                requestUrl,
+                headers = pageHeaders + mapOf("Sec-Fetch-Dest" to "iframe"),
+                referer = referer.ifBlank { originReferer(requestUrl) },
+                allowRedirects = true,
+            )
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            return emptyList()
+        }
+        if (!response.isSuccessful) return emptyList()
+
+        val responseUrl = response.url.ifBlank { requestUrl }
+        val providerOrigin = originReferer(requestUrl)
+        val headers = mapOf(
+            "User-Agent" to BROWSER_UA,
+            "Accept" to "*/*",
+            "Referer" to responseUrl,
+            "Origin" to providerOrigin.trimEnd('/'),
+        )
+        return AnimercoProviderParser.parseVidmolyMedia(response.text, responseUrl).map { mediaUrl ->
+            ResolvedTarget(mediaUrl, referer = responseUrl, headers = headers)
+        }
+    }
+
+    private suspend fun resolveSibnetMedia(embedUrl: String): List<ResolvedTarget> {
+        val providerOrigin = originReferer(embedUrl)
+        val response = try {
+            app.get(
+                embedUrl,
+                headers = pageHeaders,
+                referer = providerOrigin,
+                allowRedirects = true,
+            )
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            return emptyList()
+        }
+        if (!response.isSuccessful) return emptyList()
+
+        val responseUrl = response.url.ifBlank { embedUrl }
+        val mediaUrl = AnimercoProviderParser.parseSibnetMedia(response.text, responseUrl) ?: return emptyList()
+        return listOf(
+            ResolvedTarget(
+                url = mediaUrl,
+                referer = responseUrl,
+                headers = mapOf(
+                    "User-Agent" to BROWSER_UA,
+                    "Accept" to "*/*",
+                    "Referer" to responseUrl,
+                    "Origin" to providerOrigin.trimEnd('/'),
+                ),
+            ),
+        )
+    }
+
+    private suspend fun resolveGoogleDriveMedia(embedUrl: String): List<ResolvedTarget> {
+        val fileId = AnimercoProviderParser.googleDriveFileId(embedUrl) ?: return emptyList()
+        var downloadUrl = AnimercoProviderParser.googleDriveDownloadUrl(embedUrl) ?: return emptyList()
+        val driveReferer = "https://drive.google.com/"
+
+        // Probe only two bytes, following Drive's redirect/confirmation dance without downloading the file.
+        repeat(2) {
+            val response = try {
+                app.get(
+                    downloadUrl,
+                    headers = mapOf("User-Agent" to BROWSER_UA, "Range" to "bytes=0-1"),
+                    referer = driveReferer,
+                    allowRedirects = true,
+                )
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                return emptyList()
+            }
+            if (!response.isSuccessful) return emptyList()
+
+            val responseUrl = response.url.ifBlank { downloadUrl }
+            val contentType = (response.headers["Content-Type"] ?: response.headers["content-type"])
+                .orEmpty()
+                .lowercase(Locale.ROOT)
+            val sample = response.text.trimStart()
+            val looksLikeHtml = contentType.contains("text/html") ||
+                sample.startsWith("<!doctype html", ignoreCase = true) ||
+                sample.startsWith("<html", ignoreCase = true)
+            if (looksLikeHtml) {
+                val confirmationUrl = AnimercoProviderParser.googleDriveConfirmationUrl(
+                    html = response.text,
+                    pageUrl = responseUrl,
+                    fileId = fileId,
+                ) ?: return emptyList()
+                if (confirmationUrl == downloadUrl) return emptyList()
+                downloadUrl = confirmationUrl
+                return@repeat
+            }
+
+            val mediaHost = runCatching { URI(responseUrl).host.orEmpty().lowercase(Locale.ROOT) }.getOrDefault("")
+            val textError = contentType.startsWith("text/") || contentType.contains("json") ||
+                contentType.contains("xml") || sample.startsWith("{") ||
+                sample.startsWith("Access denied", ignoreCase = true) ||
+                sample.startsWith("File not found", ignoreCase = true)
+            if (textError || (mediaHost != "drive.google.com" && mediaHost != "drive.usercontent.google.com" &&
+                    !mediaHost.endsWith(".googleusercontent.com")
+                )
+            ) {
+                return emptyList()
+            }
+            return listOf(
+                ResolvedTarget(
+                    url = responseUrl,
+                    referer = driveReferer,
+                    headers = mapOf("User-Agent" to BROWSER_UA, "Accept" to "*/*"),
+                ),
+            )
+        }
+        return emptyList()
+    }
+
+    private fun vidmolyEmbedUrl(url: String): String = runCatching {
+        val uri = URI(url)
+        if (!uri.rawPath.orEmpty().contains("/w/")) return@runCatching url
+        val embedPath = uri.rawPath.replaceFirst("/w/", "/embed-") + ".html"
+        url.replace(uri.rawPath, embedPath)
+    }.getOrDefault(url)
+
+    private fun isUqloadHost(host: String): Boolean =
+        listOf("uqload.vc", "uqload.is", "uqload.to", "uqload.net", "uqload.com", "uqload.co", "uqload.cx", "uqload.bz")
+            .any { host == it || host.endsWith(".$it") }
+
+    private fun isVidmolyHost(host: String): Boolean =
+        listOf("vidmoly.net", "vidmoly.biz", "vidmoly.to", "vidmoly.me")
+            .any { host == it || host.endsWith(".$it") }
+
+    private suspend fun resolveConfiguredProviderMedia(embedUrl: String, referer: String): List<ResolvedTarget> {
         val embedHost = runCatching { URI(embedUrl).host?.lowercase(Locale.ROOT)?.removePrefix("www.") }
             .getOrNull()
             ?: return emptyList()
-        val supportedProvider = setOf("mp4upload.com", "vidmoly.biz", "yourupload.com")
+        val supportedProvider = setOf("mp4upload.com", "yourupload.com")
             .any { embedHost == it || embedHost.endsWith(".$it") }
         if (!supportedProvider) return emptyList()
 
@@ -726,6 +956,9 @@ class Animerco : MainAPI() {
         return when {
             // Vidrco's signed media endpoint deliberately has no file extension.
             host == "video.vidrco.com" && path.startsWith("/video/") -> ExtractorLinkType.VIDEO
+            // Drive preview pages are HTML; only the resolved download endpoints are media.
+            host == "drive.google.com" && (path == "/uc" || path == "/download") -> ExtractorLinkType.VIDEO
+            host == "drive.usercontent.google.com" && path == "/download" -> ExtractorLinkType.VIDEO
             // Highload's captured URL ends in .mp4, but /e/ is an HTML embed, not the file itself.
             host == "highload.to" && path.startsWith("/e/") -> null
             path.endsWith(".m3u8") || path.endsWith(".m3u") -> ExtractorLinkType.M3U8
