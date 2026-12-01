@@ -3,6 +3,7 @@ package com.animerco
 import org.json.JSONObject
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
+import org.jsoup.nodes.Element
 import org.jsoup.parser.Parser
 import java.net.URL
 import java.net.URI
@@ -94,6 +95,68 @@ internal object AnimercoParser {
         return runCatching { URL(URL(baseUrl), unescaped).toExternalForm() }.getOrNull()
     }
 
+    /** Resolve the real cover from common lazy-image, srcset, and CSS-background conventions. */
+    fun imageUrl(root: Element?, baseUrl: String): String? {
+        if (root == null) return null
+        val candidates = LinkedHashSet<Element>()
+        candidates.addAll(
+            root.select(
+                "img, picture source, [style*=background], [data-srcset], [data-lazy-srcset], " +
+                    "[data-original-srcset], [data-src], [data-lazy-src], [data-original], [data-original-src], " +
+                    "[data-image], [data-image-url], [data-poster], [data-thumb], [data-bg], [data-background], " +
+                    "[data-background-image], [data-thumb-url], " +
+                    "[data-cover], [data-poster-url], [data-flickity-lazyload]",
+            ),
+        )
+        candidates.add(root)
+
+        for (element in candidates) {
+            val alt = element.attr("alt").trim()
+            if (alt.equals("logo", ignoreCase = true) || alt == "لوجو") continue
+
+            sequenceOf("data-srcset", "data-lazy-srcset", "data-original-srcset", "srcset")
+                .mapNotNull { bestSrcsetUrl(element.attr(it)) }
+                .mapNotNull { usableImageUrl(it, baseUrl) }
+                .firstOrNull()
+                ?.let { return it }
+
+            for (attribute in IMAGE_URL_ATTRIBUTES) {
+                val raw = element.attr(attribute)
+                val imageValue = BACKGROUND_URL.find(raw)?.groupValues?.get(1) ?: raw
+                val url = usableImageUrl(imageValue, baseUrl)
+                if (url != null) return url
+            }
+
+            BACKGROUND_URL.findAll(element.attr("style")).forEach { match ->
+                usableImageUrl(match.groupValues[1], baseUrl)?.let { return it }
+            }
+        }
+        return null
+    }
+
+    private fun usableImageUrl(raw: String?, baseUrl: String): String? {
+        val url = absoluteUrl(raw, baseUrl) ?: return null
+        if (url.startsWith("data:", ignoreCase = true) || url.startsWith("blob:", ignoreCase = true) ||
+            url.startsWith("about:", ignoreCase = true)
+        ) return null
+        val path = runCatching { URI(url).path.orEmpty() }.getOrDefault(url).lowercase(Locale.ROOT)
+        val decodedPath = runCatching { URI(url).rawPath.orEmpty() }.getOrDefault(path)
+        if (PLACEHOLDER_IMAGE.containsMatchIn(path) || PLACEHOLDER_IMAGE.containsMatchIn(decodedPath)) return null
+        return url
+    }
+
+    private fun bestSrcsetUrl(srcset: String): String? = srcset.split(',')
+        .mapNotNull { candidate ->
+            val tokens = candidate.trim().split(Regex("\\s+"))
+            val url = tokens.firstOrNull()?.takeIf(String::isNotBlank) ?: return@mapNotNull null
+            val size = tokens.getOrNull(1)?.removeSuffix("w")?.toDoubleOrNull()
+                ?: tokens.getOrNull(1)?.removeSuffix("x")?.toDoubleOrNull()
+                ?: 0.0
+            url to size
+        }
+        .maxByOrNull { it.second }
+        ?.first
+
     fun parseCatalogCards(document: Document, baseUrl: String): List<CatalogCard> {
         val selected = LinkedHashMap<String, Pair<Int, CatalogCard>>()
         for (anchor in document.select("a[href]")) {
@@ -102,7 +165,9 @@ internal object AnimercoParser {
             val kind = pageKind(url)
             if (kind == PageKind.UNKNOWN || isArchiveRoot(url)) continue
 
-            val cardRoot = anchor.closest("article, .item, .media-block, .poster, .episode, .video")
+            val cardRoot = anchor.closest(
+                "article, .item, .media-block, .poster, .episode, .video, .card, .film-poster, .movie-poster, .anime-card",
+            )
             val heading = anchor.selectFirst("h1, h2, h3, h4, .title, .name")
                 ?: cardRoot?.selectFirst("h1, h2, h3, h4, .title, .name")
             val title = sequenceOf(
@@ -114,14 +179,7 @@ internal object AnimercoParser {
                 ?.takeUnless(::isNavigationLabel)
                 ?: continue
 
-            val image = anchor.selectFirst("img") ?: cardRoot?.selectFirst("img")
-            val poster = sequenceOf(
-                image?.attr("data-src"),
-                image?.attr("data-lazy-src"),
-                image?.attr("data-original"),
-                image?.attr("src"),
-                image?.attr("srcset")?.substringBefore(',')?.substringBefore(' '),
-            ).mapNotNull { absoluteUrl(it, baseUrl) }.firstOrNull()
+            val poster = imageUrl(anchor, baseUrl) ?: imageUrl(cardRoot, baseUrl)
 
             val textForYear = listOf(title, anchor.text(), cardRoot?.text().orEmpty()).joinToString(" ")
             val year = YEAR.find(textForYear)?.value?.toIntOrNull()
@@ -146,13 +204,17 @@ internal object AnimercoParser {
             .ifBlank { cleanText(document.title().substringBefore(" - ")) }
             .ifBlank { fallbackTitle }
 
+        val baseUrl = document.baseUri().ifBlank { "https://$SITE_HOST/" }
         val poster = sequenceOf(
             document.selectFirst("meta[property=og:image]")?.attr("content"),
-            document.selectFirst("a.poster img")?.attr("data-src"),
-            document.selectFirst("a.poster img")?.attr("src"),
-            document.selectFirst(".poster img")?.attr("data-src"),
-            document.selectFirst(".poster img")?.attr("src"),
-        ).mapNotNull { absoluteUrl(it, document.baseUri().ifBlank { "https://$SITE_HOST/" }) }.firstOrNull()
+            document.selectFirst("meta[name=twitter:image]")?.attr("content"),
+        ).mapNotNull { usableImageUrl(it, baseUrl) }.firstOrNull()
+            ?: sequenceOf(
+                document.selectFirst("a.poster"),
+                document.selectFirst(".poster"),
+                document.selectFirst(".film-poster, .movie-poster, .anime-poster"),
+                document.selectFirst("img.wp-post-image"),
+            ).mapNotNull { imageUrl(it, baseUrl) }.firstOrNull()
 
         val plot = sequenceOf(
             document.selectFirst("meta[property=og:description]")?.attr("content"),
@@ -212,11 +274,8 @@ internal object AnimercoParser {
             ).filterNotNull().map(::cleanText).firstOrNull { it.isNotBlank() }.orEmpty()
             val number = episodeNumber("$label ${anchor.attr("title")} $url") ?: (seen.size)
             val title = label.ifBlank { "الحلقة $number" }
-            val cardRoot = anchor.closest("li, article, .item, .episode")
-            val image = anchor.selectFirst("img") ?: cardRoot?.selectFirst("img")
-            val poster = sequenceOf(
-                image?.attr("data-src"), image?.attr("data-lazy-src"), image?.attr("src"),
-            ).mapNotNull { absoluteUrl(it, baseUrl) }.firstOrNull()
+            val cardRoot = anchor.closest("li, article, .item, .episode, .card, .poster")
+            val poster = imageUrl(anchor, baseUrl) ?: imageUrl(cardRoot, baseUrl)
             EpisodeRef(title, url, number, seasonNumber, poster)
         }.sortedBy { it.number }
     }
@@ -274,7 +333,8 @@ internal object AnimercoParser {
     fun parseDownloadOptions(document: Document, baseUrl: String): List<DownloadOption> {
         val seen = HashSet<String>()
         val anchors = document.select(
-            "a[href*='/download/start/'], a[href*='/links/'], a.download-link, a[href*='/download/']"
+            "a[href*='/download/start/'], a[data-href*='/download/start/'], a[href*='/links/'], " +
+                "a[data-href*='/links/'], a.download-link, a[href*='/download/'], a[data-href*='/download/']"
         )
         return anchors.mapNotNull { anchor ->
             val url = absoluteUrl(anchor.attr("href").ifBlank { anchor.attr("data-href") }, baseUrl)
@@ -314,8 +374,14 @@ internal object AnimercoParser {
             ?: raw.removeSurrounding("\"").removeSurrounding("'")
         val normalized = unescapeJsonString(rawCandidate).replace("&amp;", "&")
         val embeddedDocument = Jsoup.parse(normalized, baseUrl)
-        val iframe = embeddedDocument.selectFirst("iframe[src], video[src], source[src]")
-            ?.let { element -> element.absUrl("src").ifBlank { element.attr("src") } }
+        val iframeElement = embeddedDocument.selectFirst(
+            "iframe[src], iframe[data-src], iframe[data-lazy-src], video[src], video[data-src], source[src], source[data-src]",
+        )
+        val iframe = iframeElement?.let { element ->
+            sequenceOf("src", "data-src", "data-lazy-src")
+                .mapNotNull { attribute -> absoluteUrl(element.attr(attribute), baseUrl) }
+                .firstOrNull()
+        }
         val candidate = iframe?.takeIf(String::isNotBlank)
             ?: normalized.takeIf {
                 it.startsWith("http://", true) || it.startsWith("https://", true) ||
@@ -326,32 +392,109 @@ internal object AnimercoParser {
         return absoluteUrl(candidate, baseUrl)
     }
 
+    /** Extracts the actual provider iframe/media URL from Animerco's signed /player/ pages. */
+    fun parsePlayerTargets(html: String, baseUrl: String): List<String> {
+        val normalized = html.replace("\\/", "/").replace("&amp;", "&")
+        val document = Jsoup.parse(normalized, baseUrl)
+        val candidates = LinkedHashSet<String>()
+
+        document.select(
+            "iframe[src], iframe[data-src], iframe[data-lazy-src], iframe[data-url], " +
+                "video[src], video[data-src], video[data-lazy-src], source[src], source[data-src], " +
+                "[data-embed], [data-player], [data-file]",
+        ).forEach { element ->
+            for (attribute in listOf("src", "data-src", "data-lazy-src", "data-url", "data-embed", "data-player", "data-file")) {
+                absoluteUrl(element.attr(attribute), baseUrl)?.let(candidates::add)
+            }
+        }
+
+        val scriptText = buildString {
+            document.select("script:not([src])").forEach { script ->
+                append('\n').append(script.data().ifBlank { script.html() })
+            }
+            document.select("[onclick], [onload]").forEach { element ->
+                append('\n').append(element.attr("onclick")).append(' ').append(element.attr("onload"))
+            }
+        }
+        val configurationText = document.select("[data-config], [data-player-config], [data-settings]")
+            .joinToString("\n") { element ->
+                listOf("data-config", "data-player-config", "data-settings")
+                    .joinToString(" ") { element.attr(it) }
+            }
+        IFRAME_SRC.findAll(normalized + scriptText + configurationText).forEach { match ->
+            absoluteUrl(unescapeJsonString(match.groupValues[1]), baseUrl)?.let(candidates::add)
+        }
+        PLAYER_URL_VALUE.findAll(scriptText + "\n" + configurationText).forEach { match ->
+            absoluteUrl(unescapeJsonString(match.groupValues[1]), baseUrl)?.let(candidates::add)
+        }
+        REDIRECT_URL.findAll(scriptText).forEach { match ->
+            val target = match.groupValues.drop(1).firstOrNull(String::isNotBlank)
+            absoluteUrl(target?.let(::unescapeJsonString), baseUrl)?.let(candidates::add)
+        }
+        parseEmbedUrl(normalized + configurationText, baseUrl)?.let(candidates::add)
+        return candidates.toList()
+    }
+
     /** Finds redirect/embed URLs in the light-weight download interstitial without executing its scripts. */
     fun parseDownloadTargets(html: String, baseUrl: String): List<String> {
         val normalized = html.replace("\\/", "/").replace("&amp;", "&")
         val document = Jsoup.parse(normalized, baseUrl)
         val candidates = LinkedHashSet<String>()
 
-        document.select("iframe[src], video[src], source[src], meta[http-equiv=refresh]").forEach { element ->
-            val raw = if (element.normalName() == "meta") {
+        document.select(
+            "iframe[src], iframe[data-src], iframe[data-lazy-src], video[src], video[data-src], " +
+                "source[src], source[data-src], meta[http-equiv=refresh], [data-url], [data-href], " +
+                "[data-download], [data-file], form[action], " +
+                "a[href*='/download/'], a[href*='/links/'], a[data-href*='/download/'], a[data-href*='/links/']",
+        ).forEach { element ->
+            if (element.normalName() == "meta") {
                 REFRESH_URL.find(element.attr("content"))?.groupValues?.getOrNull(1)
+                    ?.let { absoluteUrl(it, baseUrl) }
+                    ?.let(candidates::add)
             } else {
-                element.attr("src")
+                for (attribute in listOf("src", "data-src", "data-lazy-src", "data-url", "data-href", "data-download", "data-file", "action")) {
+                    absoluteUrl(element.attr(attribute), baseUrl)?.let(candidates::add)
+                }
             }
-            absoluteUrl(raw, baseUrl)?.let(candidates::add)
         }
+
         document.select("a[href]").forEach { anchor ->
             val raw = anchor.attr("href")
-            val text = cleanText(anchor.text())
             val url = absoluteUrl(raw, baseUrl) ?: return@forEach
             val path = runCatching { URI(url).path.orEmpty() }.getOrDefault(url)
-            if (isExternalToSite(url) || text.contains("متابعة") || text.contains("continue", true) ||
-                path.contains("/download/") || path.contains("/links/")
+            val label = cleanText(
+                listOf(anchor.text(), anchor.attr("title"), anchor.attr("aria-label"), anchor.attr("class"))
+                    .joinToString(" "),
+            )
+            val isContinueLink = listOf("متابعة", "تحميل", "تنزيل", "continue", "download", "get link")
+                .any { label.contains(it, ignoreCase = true) }
+            if (isContinueLink || path.contains("/download/", ignoreCase = true) ||
+                path.contains("/links/", ignoreCase = true) || (isExternalToSite(url) && looksLikeMediaPath(url))
             ) candidates.add(url)
         }
-        LOCATION_REDIRECT.findAll(normalized).forEach { match ->
+
+        val scriptText = buildString {
+            document.select("script:not([src])").forEach { script ->
+                append('\n').append(script.data().ifBlank { script.html() })
+            }
+            document.select("[onclick], [onload]").forEach { element ->
+                append('\n').append(element.attr("onclick")).append(' ').append(element.attr("onload"))
+            }
+        }
+        val configurationText = document.select("[data-config], [data-download-config], [data-settings]")
+            .joinToString("\n") { element ->
+                listOf("data-config", "data-download-config", "data-settings")
+                    .joinToString(" ") { element.attr(it) }
+            }
+        REDIRECT_URL.findAll(scriptText + configurationText).forEach { match ->
             val target = match.groupValues.drop(1).firstOrNull(String::isNotBlank)
             absoluteUrl(target?.let(::unescapeJsonString), baseUrl)?.let(candidates::add)
+        }
+        DOWNLOAD_URL_VALUE.findAll(scriptText + configurationText).forEach { match ->
+            val target = absoluteUrl(unescapeJsonString(match.groupValues[1]), baseUrl) ?: return@forEach
+            if (isExternalToSite(target) || isDownloadPath(target) || looksLikeMediaPath(target)) {
+                candidates.add(target)
+            }
         }
         return candidates.toList()
     }
@@ -386,8 +529,20 @@ internal object AnimercoParser {
         cleanText(value).lowercase(Locale.ROOT) in setOf("الرئيسية", "أنميات", "الأنمي", "الأفلام", "الحلقات", "عرض الكل", "عرض الكل")
 
     private fun isExternalToSite(url: String): Boolean =
-        runCatching { URI(url).host?.lowercase(Locale.ROOT) }.getOrNull()
+        runCatching { URI(url).host?.lowercase(Locale.ROOT)?.removePrefix("www.") }.getOrNull()
             ?.let { it != SITE_HOST && !it.endsWith(".$SITE_HOST") } == true
+
+    private fun isDownloadPath(url: String): Boolean = runCatching {
+        val path = URI(url).path.orEmpty().lowercase(Locale.ROOT)
+        path.startsWith("/download/") || path.startsWith("/links/") ||
+            path.startsWith("/wp-json/animerco/v1/media/")
+    }.getOrDefault(false)
+
+    private fun looksLikeMediaPath(url: String): Boolean = runCatching {
+        URI(url).path.orEmpty().lowercase(Locale.ROOT).let { path ->
+            listOf(".m3u8", ".m3u", ".mpd", ".mp4", ".mkv", ".webm", ".mov", ".avi").any(path::endsWith)
+        }
+    }.getOrDefault(false)
 
     private fun cleanText(value: String): String =
         value.replace(Regex("\\s+"), " ").trim()
@@ -416,8 +571,23 @@ internal object AnimercoParser {
     private val SEASON_NUMBER = Regex("""(?i)(?:season|الموسم)\s*[-#:]?\s*(\d+)""")
     private val EPISODE_NUMBER = Regex("""(?i)(?:الحلقة|episode)\s*[-#:]?\s*(\d+)""")
     private val SLUG_EPISODE_NUMBER = Regex("""(?i)(?:episode|الحلقة)[^0-9]{0,12}(\d+)""")
+    private val IMAGE_URL_ATTRIBUTES = listOf(
+        "data-image", "data-image-url", "data-poster", "data-poster-url", "data-cover", "data-thumb",
+        "data-thumb-url", "data-flickity-lazyload", "data-src", "data-lazy-src",
+        "data-original", "data-original-src", "data-url", "data-bg", "data-background", "data-background-image", "src",
+    )
+    private val BACKGROUND_URL = Regex("""(?i)url\(\s*['"]?([^'")]+)['"]?\s*\)""")
+    private val PLACEHOLDER_IMAGE = Regex("""(?:^|[/_.-])(?:no[-_]?image|no[-_]?poster|placeholder|blank|transparent|pixel|1x1|logo|default[-_]?poster|image[-_]?not[-_]?found|spacer)(?:[/_.-]|$)""")
     private val EMBED_VALUE = Regex("""(?is)["'](?:embed_url|embedUrl|url|src|embed)["']\s*:\s*["']((?:\\.|[^"'])*)["']""")
-    private val IFRAME_SRC = Regex("""(?is)<(?:iframe|video|source)[^>]+(?:src|href)=["']([^"']+)["']""")
+    private val PLAYER_URL_VALUE = Regex(
+        """(?is)["']?(?:file|src|url|embed|embed_url|embedUrl|iframe|player_url|playerUrl|video_url|stream)["']?\s*[:=]\s*["']((?:\\.|[^"'])*)["']""",
+    )
+    private val DOWNLOAD_URL_VALUE = Regex(
+        """(?is)["']?(?:download_url|downloadUrl|url|file|src|href)["']?\s*[:=]\s*["']((?:\\.|[^"'])*)["']""",
+    )
+    private val IFRAME_SRC = Regex("""(?is)<(?:iframe|video|source)[^>]+(?:src|href|data-src)=["']([^"']+)["']""")
     private val REFRESH_URL = Regex("""(?i)url\s*=\s*['"]?([^'";]+)""")
-    private val LOCATION_REDIRECT = Regex("""(?is)(?:window\.)?location(?:\.href)?\s*=\s*["']([^"']+)["']|location\.replace\(\s*["']([^"']+)["']""")
+    private val REDIRECT_URL = Regex(
+        """(?is)(?:window\.)?(?:top\.)?location(?:\.href)?\s*=\s*["']([^"']+)["']|(?:window\.)?location\.replace\(\s*["']([^"']+)["']\)|(?:window\.)?open\(\s*["']([^"']+)["']""",
+    )
 }
