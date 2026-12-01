@@ -593,7 +593,7 @@ class Animerco : MainAPI() {
 
         // A few servers captured in the HAR expose their stream URL in the embed page's player
         // config. Try that lightweight path when the installed CloudStream extractor has no handler.
-        var resolvedFromProviderPage = false
+        var resolvedFromProvider = false
         for (media in resolveKnownProviderMedia(url, referer)) {
             val emittedFromProvider = emitTarget(
                 target = media.url,
