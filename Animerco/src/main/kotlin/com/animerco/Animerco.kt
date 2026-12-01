@@ -409,32 +409,36 @@ class Animerco : MainAPI() {
             return true
         }
 
-        var extracted = false
+        val extractedLinks = ArrayList<ExtractorLink>()
         try {
             loadExtractor(url, referer, subtitleCallback) { link ->
-                val linkQuality = qualityValue ?: link.quality.takeIf { it > 0 } ?: Qualities.Unknown.value
-                val key = "${link.url}|$linkQuality"
-                if (emittedKeys.add(key)) {
-                    callback(
-                        newExtractorLink(
-                            source = link.source.ifBlank { name },
-                            name = decoratedName(label, link.name),
-                            url = link.url,
-                            type = link.type,
-                        ) {
-                            this.referer = link.referer.ifBlank { referer }
-                            this.quality = linkQuality
-                            this.headers = link.headers
-                            this.extractorData = link.extractorData
-                        },
-                    )
-                    extracted = true
-                }
+                extractedLinks.add(link)
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
             // Keep trying the remaining mirrors when one host is offline or unsupported.
+        }
+
+        var extracted = false
+        for (link in extractedLinks) {
+            val linkQuality = qualityValue ?: link.quality.takeIf { it > 0 } ?: Qualities.Unknown.value
+            val key = "${link.url}|$linkQuality"
+            if (!emittedKeys.add(key)) continue
+            callback(
+                newExtractorLink(
+                    source = link.source.ifBlank { name },
+                    name = decoratedName(label, link.name),
+                    url = link.url,
+                    type = link.type,
+                ) {
+                    this.referer = link.referer.ifBlank { referer }
+                    this.quality = linkQuality
+                    this.headers = link.headers
+                    this.extractorData = link.extractorData
+                },
+            )
+            extracted = true
         }
         if (extracted) return true
 
@@ -446,7 +450,7 @@ class Animerco : MainAPI() {
                 source = name,
                 name = listOf(label, "فتح خارجي").filter(String::isNotBlank).joinToString(" · "),
                 url = url,
-                type = ExtractorLinkType.INFERRED,
+                type = ExtractorLinkType.VIDEO,
             ) {
                 this.referer = referer
                 this.quality = qualityValue ?: Qualities.Unknown.value
