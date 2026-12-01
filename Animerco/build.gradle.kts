@@ -3,7 +3,7 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
-version = 4
+version = 5
 
 cloudstream {
     description = "أنيمركو — مشاهدة وتحميل الأنمي والأفلام المترجمة مع المواسم والحلقات وجميع السيرفرات المتاحة."
