@@ -15,11 +15,25 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
+import org.jsoup.Jsoup
 import org.json.JSONArray
 import org.json.JSONObject
 import javax.crypto.Cipher
 import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
+
+internal enum class DetailPresentation {
+    MOVIE,
+    EPISODE_LIST,
+    COMING_SOON,
+}
+
+/** Classifies a show's detail page from its actual episode count, not just its catalogue category. */
+internal fun detailPresentation(isMovie: Boolean, episodeCount: Int): DetailPresentation = when {
+    episodeCount <= 0 -> DetailPresentation.COMING_SOON
+    isMovie && episodeCount == 1 -> DetailPresentation.MOVIE
+    else -> DetailPresentation.EPISODE_LIST
+}
 
 /**
  * CloudStream provider for https://cartoony.net/ (with carateen.tv as an API fallback).
@@ -146,6 +160,15 @@ class Cartoony : MainAPI() {
     private val apiOrigins: List<String>
         get() = listOf(baseUrl, FALLBACK_MAIN_URL).distinct()
 
+    private fun episodeListType(show: Show): TvType = when {
+        show.isAnime -> TvType.Anime
+        show.isMovie -> TvType.TvSeries
+        else -> show.cloudStreamType
+    }
+
+    private fun comingSoonEpisodeData(source: CatalogSource, showId: Int): String =
+        "$COMING_SOON_DATA_PREFIX${source.key}:$showId"
+
     private fun requestHeaders(origin: String): Map<String, String> = mapOf(
         "User-Agent" to MOBILE_USER_AGENT,
         "Accept" to "application/json, text/plain, */*",
@@ -216,14 +239,18 @@ class Cartoony : MainAPI() {
         val catalogue = getCatalogue()
         val show = catalogue.firstOrNull { it.source == route.source && it.id == route.showId }
         val isMarkedAsMovie = url.contains("type=movie", ignoreCase = true)
-        val showInfo = show?.let { existing ->
+        val catalogueInfo = show?.let { existing ->
             if (isMarkedAsMovie && !existing.isMovie) existing.copy(isMovie = true) else existing
-        } ?: Show(
-            id = route.showId,
-            source = route.source,
-            title = "كرتوني ${route.showId}",
-            isMovie = isMarkedAsMovie,
-        )
+        }
+        val showInfo = catalogueInfo?.takeUnless { it.title.isBlank() || it.title == "غير معنون" }
+            ?: fetchShowPageInfo(route, isMarkedAsMovie)
+            ?: catalogueInfo
+            ?: Show(
+                id = route.showId,
+                source = route.source,
+                title = "كرتوني ${route.showId}",
+                isMovie = isMarkedAsMovie,
+            )
 
         // Support direct links copied from the website, e.g. /watch/453/4243.
         if (route.episodeId != null) {
@@ -251,49 +278,72 @@ class Cartoony : MainAPI() {
             }
         }
 
-        val isMovie = showInfo.isMovie
         val episodes = getEpisodes(route.source, route.showId)
-        if (episodes.isEmpty()) return null
-
-        if (isMovie) {
-            val first = episodes.first()
-            return newMovieLoadResponse(
-                name = showInfo.title,
-                url = url,
-                type = showInfo.cloudStreamType,
-                dataUrl = encodeMediaRef(route.source, route.showId, first.id, first.videoId),
-            ) {
-                this.posterUrl = showInfo.poster ?: first.poster
-                this.plot = showInfo.plot
-                this.tags = showInfo.tags
-                this.score = scoreFromHundred(showInfo.rating)
-                this.duration = showInfo.durationMinutes
-                this.year = showInfo.year
-                this.contentRating = ageRating(showInfo.minimumAge)
+        when (detailPresentation(showInfo.isMovie, episodes.size)) {
+            DetailPresentation.MOVIE -> {
+                val first = episodes.first()
+                return newMovieLoadResponse(
+                    name = showInfo.title,
+                    url = url,
+                    type = showInfo.cloudStreamType,
+                    dataUrl = encodeMediaRef(route.source, route.showId, first.id, first.videoId),
+                ) {
+                    this.posterUrl = showInfo.poster ?: first.poster
+                    this.plot = showInfo.plot
+                    this.tags = showInfo.tags
+                    this.score = scoreFromHundred(showInfo.rating)
+                    this.duration = showInfo.durationMinutes
+                    this.year = showInfo.year
+                    this.contentRating = ageRating(showInfo.minimumAge)
+                }
             }
-        }
 
-        val cloudStreamEpisodes = episodes.map { episode ->
-            newEpisode(encodeMediaRef(route.source, route.showId, episode.id, episode.videoId)) {
-                this.name = episode.title
-                this.episode = episode.number
-                this.posterUrl = episode.poster ?: showInfo.poster
+            DetailPresentation.EPISODE_LIST -> {
+                val cloudStreamEpisodes = episodes.map { episode ->
+                    newEpisode(encodeMediaRef(route.source, route.showId, episode.id, episode.videoId)) {
+                        this.name = episode.title
+                        this.episode = episode.number
+                        this.posterUrl = episode.poster ?: showInfo.poster
+                    }
+                }
+                return newTvSeriesLoadResponse(
+                    name = showInfo.title,
+                    url = url,
+                    type = episodeListType(showInfo),
+                    episodes = cloudStreamEpisodes,
+                ) {
+                    this.posterUrl = showInfo.poster
+                    this.plot = showInfo.plot
+                    this.tags = showInfo.tags
+                    this.score = scoreFromHundred(showInfo.rating)
+                    this.duration = showInfo.durationMinutes
+                    this.year = showInfo.year
+                    this.contentRating = ageRating(showInfo.minimumAge)
+                }
             }
-        }
 
-        return newTvSeriesLoadResponse(
-            name = showInfo.title,
-            url = url,
-            type = showInfo.cloudStreamType,
-            episodes = cloudStreamEpisodes,
-        ) {
-            this.posterUrl = showInfo.poster
-            this.plot = showInfo.plot
-            this.tags = showInfo.tags
-            this.score = scoreFromHundred(showInfo.rating)
-            this.duration = showInfo.durationMinutes
-            this.year = showInfo.year
-            this.contentRating = ageRating(showInfo.minimumAge)
+            DetailPresentation.COMING_SOON -> {
+                // Keep the page loadable even before the site publishes episodes. A non-playable
+                // marker gives the otherwise-empty episode list the same clear status as the site.
+                val comingSoon = newEpisode(comingSoonEpisodeData(route.source, route.showId)) {
+                    this.name = COMING_SOON_LABEL
+                    this.posterUrl = showInfo.poster
+                }
+                return newTvSeriesLoadResponse(
+                    name = showInfo.title,
+                    url = url,
+                    type = episodeListType(showInfo),
+                    episodes = listOf(comingSoon),
+                ) {
+                    this.posterUrl = showInfo.poster
+                    this.plot = showInfo.plot
+                    this.tags = showInfo.tags
+                    this.score = scoreFromHundred(showInfo.rating)
+                    this.duration = showInfo.durationMinutes
+                    this.year = showInfo.year
+                    this.contentRating = ageRating(showInfo.minimumAge)
+                }
+            }
         }
     }
 
@@ -303,6 +353,7 @@ class Cartoony : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit,
     ): Boolean {
+        if (data.startsWith(COMING_SOON_DATA_PREFIX)) return false
         val ref = decodeMediaRef(data) ?: return false
         val emittedUrls = mutableSetOf<String>()
         var found = false
@@ -423,6 +474,65 @@ class Cartoony : MainAPI() {
 
         Log.d(TAG, "loadLinks source=${ref.source.key} episode=${ref.episodeId} found=$found")
         return found
+    }
+
+    private suspend fun fetchShowPageInfo(route: WatchRoute, isMovie: Boolean): Show? {
+        val pathId = if (route.source == CatalogSource.SP) "sp/${route.showId}" else route.showId.toString()
+        val pageType = if (isMovie) "movie" else "series"
+
+        // The API catalogue normally supplies the full metadata. If it doesn't contain this
+        // record, fall back to the actual detail page so the card still opens with its title,
+        // artwork, and description (especially for new works with no episodes yet).
+        for (origin in apiOrigins.reversed()) {
+            val pageUrl = "$origin/watch/$pathId?type=$pageType"
+            val pageHeaders = requestHeaders(origin) + mapOf(
+                "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            )
+            val response = try {
+                withTimeoutOrNull(REQUEST_TIMEOUT_MS) {
+                    app.get(pageUrl, headers = pageHeaders, timeout = REQUEST_TIMEOUT_SECONDS)
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                Log.w(TAG, "Cartoony detail-page request failed: ${error.message}")
+                null
+            } ?: continue
+            if (response.code !in 200..299 || response.text.isBlank()) continue
+
+            val doc = Jsoup.parse(response.text, response.url)
+            val rawTitle = doc.selectFirst("h1")?.text()?.trim()?.takeIf { it.isNotBlank() }
+                ?: doc.selectFirst("meta[property=og:title]")?.attr("content")?.trim()?.takeIf { it.isNotBlank() }
+                ?: doc.title().trim().takeIf { it.isNotBlank() }
+                ?: continue
+            val title = rawTitle
+                .replace(Regex("(?i)^\\s*(?:شاهد|مشاهدة)\\s+"), "")
+                .replace(Regex("(?i)\\s*[-|–]\\s*(?:كراتين|cartoony).*$"), "")
+                .trim()
+                .ifBlank { rawTitle }
+            if (title.contains("error loading", ignoreCase = true)) continue
+
+            val plot = doc.selectFirst("meta[property=og:description], meta[name=description]")
+                ?.attr("content")?.trim()?.takeIf { it.isNotBlank() }
+                ?: doc.selectFirst(".description, .story, .show-description, .plot")
+                    ?.text()?.trim()?.takeIf { it.isNotBlank() }
+            val poster = doc.selectFirst("meta[property=og:image], meta[name=twitter:image]")
+                ?.attr("content")?.trim()?.takeIf { it.isNotBlank() }
+                ?.let { imageUrl(it, "posters", response.url) }
+            val tags = parseTags(doc.selectFirst("meta[name=keywords]")?.attr("content"))
+
+            return Show(
+                id = route.showId,
+                source = route.source,
+                title = title,
+                plot = plot,
+                poster = poster,
+                isMovie = isMovie,
+                tags = tags,
+                year = parseYear(title),
+            )
+        }
+        return null
     }
 
     private suspend fun getCatalogue(): List<Show> = catalogueMutex.withLock {
@@ -952,6 +1062,8 @@ class Cartoony : MainAPI() {
 
     companion object {
         private const val TAG = "Cartoony"
+        private const val COMING_SOON_LABEL = "Coming Soon"
+        private const val COMING_SOON_DATA_PREFIX = "cartoony-coming-soon:"
         private const val REQUEST_TIMEOUT_MS = 15_000L
         private const val REQUEST_TIMEOUT_SECONDS = 15L
         private const val PAGE_SIZE = 30

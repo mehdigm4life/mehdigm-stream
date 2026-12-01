@@ -35,10 +35,10 @@ jobs:
       - name: Configure Android SDK
         run: echo "sdk.dir=$ANDROID_HOME" > local.properties
 
-      - name: Build Cartoony
+      - name: Test and build Cartoony
         run: |
           chmod +x gradlew
-          ./gradlew :Cartoony:clean :Cartoony:make --no-daemon --stacktrace
+          ./gradlew :Cartoony:clean :Cartoony:testDebugUnitTest :Cartoony:make --no-daemon --stacktrace
           test -s Cartoony/build/Cartoony.cs3
 
       - name: Copy artifact and sync plugins.json fileSize
