@@ -29,8 +29,8 @@ import org.json.JSONObject
 /**
  * AnimeRift — واجهة عربية كاملة لتطبيق الأنمي الرسمي.
  *
- * تعتمد الإضافة على نفس بوابة الـ API التي يستخدمها التطبيق الأصلي
- * (`gateway.anime-rift.com/api/v4`)، وتعرض لكل حلقة كل المصادر المتاحة مع
+ * تعتمد الإضافة على بروتوكول بوابة API v5 الحالي الذي يستخدمه التطبيق الأصلي
+ * (`gateway.kindlewick.xyz/api/v5`)، وتعرض لكل حلقة كل المصادر المتاحة مع
  * التمييز الواضح بين **المترجم** و**المدبلج** العربية وبجودة كل مصدر.
  */
 class AnimeRift(private val context: android.content.Context) : MainAPI() {

@@ -13,15 +13,12 @@ import kotlin.random.Random
 
 /**
  * Client of the official AnimeRift gateway — the very same API the Android
- * application talks to (`gateway.anime-rift.com/api/v4`).
+ * application talks to (`gateway.kindlewick.xyz/api/v5`, captured from app
+ * version 3.16.1).
  *
- * The gateway only answers requests that look like they come from the
- * official Flutter client, so the following are required:
- *
- *  - a Dart user agent (`Dart/3.10 (dart:io)`),
- *  - the device headers: `x-os`, `x-device-language`, `x-installation-source`,
- *    `x-device-release-version`, `x-device-timezone`,
- *  - a registered device: `x-firebase-id` + `x-device-id`.
+ * The gateway expects the current Flutter-client protocol: the Dart 3.13 user
+ * agent, anonymous `Authorization: Bearer null`, an endpoint-specific `x-scope`,
+ * the device headers, and a device registered through `/auth/register/device`.
  *
  * The device id is generated once per installation and registered through
  * `/auth/register/device` exactly the way the app does it on first launch.
@@ -50,10 +47,11 @@ class RiftApi(context: Context) {
 
     companion object {
         const val TAG = "AnimeRift"
-        const val APP_VERSION = "3.13.13"
-        const val CLIENT_UA = "Dart/3.10 (dart:io)"
-        const val DEVICE_OS_ID = "UQ1A.240205.004"
+        const val APP_VERSION = RiftApiProtocol.APP_VERSION
+        const val CLIENT_UA = RiftApiProtocol.CLIENT_USER_AGENT
+        const val DEVICE_OS_ID = RiftApiProtocol.DEVICE_OS_ID
         const val STREAMTAPE_API = "https://api.streamtape.com"
+        private const val REGISTERED_API_VERSION_KEY = "registered_api_version"
 
         /** أقصى عدد محاولات لكل طلب (مع تراجع عشوائي). */
         private const val MAX_ATTEMPTS = 3
@@ -63,10 +61,7 @@ class RiftApi(context: Context) {
         private const val CACHE_TTL_SOURCES = 5 * 60_000L
         private const val CACHE_TTL_SEARCH = 15 * 60_000L
 
-        val GATEWAYS = listOf(
-            "https://gateway.anime-rift.com/api/v4",
-            "https://gateway.embrassme.top/api/v4",
-        )
+        val GATEWAYS = RiftApiProtocol.gateways
     }
 
     private val prefs = context.applicationContext
@@ -203,38 +198,38 @@ class RiftApi(context: Context) {
         "tags" to "release-keys",
         "type" to "user",
         "buildId" to DEVICE_OS_ID,
+        "fingerprint" to "Xiaomi/angelica/angelica:14/$DEVICE_OS_ID/unknown:user/release-keys",
+        "host" to "android-build",
+        "securityPatch" to "2024-02-05",
     )
 
-    private fun headers(): Map<String, String> = mapOf(
-        "User-Agent" to CLIENT_UA,
-        "Accept" to "application/json",
-        "Content-Type" to "application/json; charset=UTF-8",
-        "x-os" to "android",
-        "x-platform" to "Mobile",
-        "x-device-language" to "ar",
-        "x-installation-source" to "IS_INSTALLED_FROM_OTHER_SOURCE",
-        "x-device-release-version" to APP_VERSION,
-        "x-device-os-id" to DEVICE_OS_ID,
-        "x-device-timezone" to isoTimestamp(),
-        "x-firebase-app-check" to "null",
-        "x-firebase-id" to firebaseId,
-        "x-device-id" to deviceId,
-    )
+    private fun headers(path: String): Map<String, String> = buildMap {
+        put("User-Agent", CLIENT_UA)
+        put("Accept", "application/json")
+        put("Content-Type", "application/json; charset=UTF-8")
+        put("Authorization", RiftApiProtocol.ANONYMOUS_AUTHORIZATION)
+        put("x-os", "android")
+        put("x-platform", "Mobile")
+        put("x-device-language", "ar")
+        put("x-installation-source", RiftApiProtocol.INSTALL_SOURCE)
+        put("x-device-release-version", APP_VERSION)
+        put("x-device-os-id", DEVICE_OS_ID)
+        put("x-device-timezone", isoTimestamp())
+        put("x-firebase-app-check", "null")
+        put("x-firebase-id", firebaseId)
+        put("x-device-id", deviceId)
+        RiftApiProtocol.scopeFor(path)?.let { put("x-scope", it) }
+    }
 
     private fun isoTimestamp(): String =
         SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSSSSS", Locale.US).format(Date())
 
-    /**
-     * Registers the generated device on every gateway, so the same id keeps
-     * working no matter which host answers the next request.
-     */
+    /** Registers the generated device using the v5 registration payload from the current app. */
     private suspend fun registerDevice(): Boolean {
-        val body = mapOf(
-            "deviceId" to deviceId,
-            "current_app_version" to APP_VERSION,
-            "device_os" to "android",
-            "device_environment" to "production",
-            "device_info" to JSONObject(deviceInfo()).toString(),
+        val body = RiftApiProtocol.registrationBody(
+            firebaseInstallationId = firebaseId,
+            deviceId = deviceId,
+            deviceInfoJson = JSONObject(deviceInfo()).toString(),
         )
         var ok = false
         for ((index, base) in GATEWAYS.withIndex()) {
@@ -242,7 +237,11 @@ class RiftApi(context: Context) {
             try {
                 limiter.pace()
                 val res = withContext(Dispatchers.IO) {
-                    app.post("$base/auth/register/device", headers = headers(), json = body)
+                    app.post(
+                        "$base${RiftApiProtocol.REGISTER_DEVICE_PATH}",
+                        headers = headers(RiftApiProtocol.REGISTER_DEVICE_PATH),
+                        json = body,
+                    )
                 }
                 if (res.code in 200..299) {
                     ok = true
@@ -252,15 +251,25 @@ class RiftApi(context: Context) {
                     return false
                 }
             } catch (_: Exception) {
-                // try the next gateway
+                // try the next configured gateway
             }
         }
-        if (ok) prefs.edit().putBoolean("registered", true).apply()
+        if (ok) {
+            prefs.edit()
+                .putBoolean("registered", true)
+                .putString(REGISTERED_API_VERSION_KEY, RiftApiProtocol.API_VERSION)
+                .apply()
+        }
         return ok
     }
 
     private suspend fun ensureRegistered() {
-        if (prefs.getBoolean("registered", false)) return
+        if (
+            RiftApiProtocol.isRegisteredForCurrentApi(
+                registered = prefs.getBoolean("registered", false),
+                registeredApiVersion = prefs.getString(REGISTERED_API_VERSION_KEY, null),
+            )
+        ) return
         // لا نلمس البوابة أثناء الحظر: أي طلب إضافي قد يطيله.
         if (isBanned()) return
         registerDevice()
@@ -271,8 +280,8 @@ class RiftApi(context: Context) {
     // =====================================================================
 
     /**
-     * Performs a request against the gateway, transparently falling back to the
-     * second host when the first one fails, and never bursting: every call is
+     * Performs a request against the configured v5 gateways, transparently
+     * trying the next host if one is added and never bursting: every call is
      * spaced by the adaptive limiter and every rate limit answer is retried
      * with a backoff.
      */
@@ -305,9 +314,9 @@ class RiftApi(context: Context) {
                 val res = try {
                     withContext(Dispatchers.IO) {
                         if (method.equals("GET", true)) {
-                            app.get("$base$path", headers = headers())
+                            app.get("$base$path", headers = headers(path))
                         } else {
-                            app.post("$base$path", headers = headers(), json = body ?: emptyMap<String, Any?>())
+                            app.post("$base$path", headers = headers(path), json = body ?: emptyMap<String, Any?>())
                         }
                     }
                 } catch (e: Exception) {
@@ -417,7 +426,7 @@ class RiftApi(context: Context) {
 
     suspend fun details(animeId: String): JSONObject? {
         (detailsCache.get(animeId) as? JSONObject)?.let { return it }
-        val result = get("/library/details/$animeId")
+        val result = get("/library/details/$animeId?with_reviewed=1")
         if (result != null) detailsCache.put(animeId, result)
         return result
     }
