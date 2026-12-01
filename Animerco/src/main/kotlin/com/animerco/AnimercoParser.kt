@@ -329,11 +329,20 @@ internal object AnimercoParser {
 
     fun parsePlayerOptions(document: Document, defaultType: String): List<PlayerOption> {
         val options = LinkedHashMap<String, PlayerOption>()
-        val selector = "ul.server-list > li > a, li.dooplay_player_option, a.dooplay_player_option, .dooplay_player_option, [data-post][data-nume]"
+        val selector = "ul.server-list > li > a, li.dooplay_player_option, a.dooplay_player_option, " +
+            ".dooplay_player_option, [data-post][data-nume], #playeroptions [data-embed-url], " +
+            "#playeroptions [data-url], #playeroptions [data-src], .player-options [data-embed-url], " +
+            ".server-list [data-embed-url], .server-list [data-url], .server-list [data-src], " +
+            "#player iframe[src], #player iframe[data-src], #playeroptions iframe[src], " +
+            "#playeroptions iframe[data-src], .player-container iframe[src], .video-player iframe[src], " +
+            ".player-embed iframe[src], [data-embed-url][data-server]"
         for (element in document.select(selector)) {
             val candidates = listOfNotNull(
                 element,
-                element.selectFirst("[data-post], [data-nume], [data-nonce]"),
+                element.selectFirst(
+                    "[data-post], [data-nume], [data-nonce], [data-embed-url], [data-url], [data-src], " +
+                        "[data-embed], [data-player], iframe[src], iframe[data-src]",
+                ),
                 element.closest("li"),
                 element.parent(),
                 element.closest("[data-post], [data-nume], [data-nonce]"),
@@ -346,7 +355,8 @@ internal object AnimercoParser {
             // Animerco now places a short-lived signed player URL directly on each server tab.
             // Prefer it over the older player_ajax endpoint so mirror links still work when AJAX is blocked.
             val directUrl = sequenceOf(
-                "data-embed-url", "data-url", "data-src", "data-embed", "data-href", "href",
+                "data-embed-url", "data-url", "data-src", "data-embed", "data-href", "data-player", "data-file",
+                "src", "href",
             )
                 .mapNotNull { attr(it).takeIf(String::isNotBlank) }
                 .mapNotNull { absoluteUrl(it, document.baseUri().ifBlank { "https://$SITE_HOST/" }) }
@@ -376,9 +386,31 @@ internal object AnimercoParser {
             )
             val key = if (postId.isNotBlank() && number.isNotBlank()) "$postId|$number|$type" else directUrl.orEmpty()
             val old = options[key]
-            if (old == null || (old.nonce.isBlank() && option.nonce.isNotBlank())) options[key] = option
+            options[key] = if (old == null) {
+                option
+            } else {
+                old.copy(
+                    postId = old.postId.ifBlank { option.postId },
+                    number = old.number.ifBlank { option.number },
+                    type = old.type.ifBlank { option.type },
+                    nonce = old.nonce.ifBlank { option.nonce },
+                    name = if (old.name.startsWith("سيرفر ") && !option.name.startsWith("سيرفر ")) option.name else old.name,
+                    quality = old.quality ?: option.quality,
+                    directUrl = old.directUrl ?: option.directUrl,
+                )
+            }
         }
         return options.values.toList()
+    }
+
+    /** Last-resort page-level player discovery, deliberately scoped to known player containers. */
+    fun parseInlinePlayerTargets(document: Document, baseUrl: String): List<PlayerTarget> {
+        val containers = document.select(
+            "#player, #playeroptions, .player-options, .player-container, .video-player, .player-embed",
+        )
+        if (containers.isEmpty()) return emptyList()
+        val markup = containers.joinToString("\n") { it.outerHtml() }
+        return parsePlayerTargetDetails(markup, baseUrl).distinctBy { it.url }
     }
 
     fun parseDownloadOptions(document: Document, baseUrl: String): List<DownloadOption> {
