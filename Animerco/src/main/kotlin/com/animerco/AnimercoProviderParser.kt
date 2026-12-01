@@ -65,7 +65,8 @@ internal object AnimercoProviderParser {
             .firstOrNull { candidate ->
                 val host = runCatching { URI(candidate).host.orEmpty().lowercase(Locale.ROOT) }.getOrDefault("")
                 (host == "drive.google.com" || host.endsWith(".googleusercontent.com")) &&
-                    candidate.contains("/download", true) && candidate.contains("id=", true)
+                    (candidate.contains("/download", true) || candidate.contains("/uc?", true)) &&
+                    candidate.contains("id=", true)
             }
         if (href != null) return href
 
