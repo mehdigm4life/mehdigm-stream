@@ -1062,7 +1062,7 @@ class Cartoony : MainAPI() {
 
     companion object {
         private const val TAG = "Cartoony"
-        private const val COMING_SOON_LABEL = "Coming Soon"
+        private const val COMING_SOON_LABEL = "لا توجد حلقات حاليا"
         private const val COMING_SOON_DATA_PREFIX = "cartoony-coming-soon:"
         private const val REQUEST_TIMEOUT_MS = 15_000L
         private const val REQUEST_TIMEOUT_SECONDS = 15L
