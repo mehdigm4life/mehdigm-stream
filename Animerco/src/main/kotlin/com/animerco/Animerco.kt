@@ -802,9 +802,7 @@ class Animerco : MainAPI() {
             if (!response.isSuccessful) return emptyList()
 
             val responseUrl = response.url.ifBlank { downloadUrl }
-            val contentType = response.headers.entries
-                .firstOrNull { it.key.equals("Content-Type", ignoreCase = true) }
-                ?.value
+            val contentType = (response.headers["Content-Type"] ?: response.headers["content-type"])
                 .orEmpty()
                 .lowercase(Locale.ROOT)
             val sample = response.text.trimStart()
