@@ -1,0 +1,98 @@
+name: Build AnimeRift Plugin
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'AnimeRift/**'
+      - 'plugins.json'
+      - 'gradle/**'
+      - 'build.gradle.kts'
+      - 'settings.gradle'
+      - 'settings.gradle.kts'
+      - 'gradlew'
+      - '.github/workflows/build-animerift.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    if: github.event_name != 'push' || (!contains(github.event.head_commit.message, '[skip ci]') && !contains(github.event.head_commit.message, '🤖'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+
+      - name: Configure Android SDK
+        run: echo "sdk.dir=$ANDROID_HOME" > local.properties
+
+      - name: Test AnimeRift
+        run: |
+          chmod +x gradlew
+          mkdir -p build
+          set -o pipefail
+          ./gradlew :AnimeRift:clean :AnimeRift:testDebugUnitTest --no-daemon --stacktrace --console=plain 2>&1 | tee build/animerift-gradle.log
+
+      - name: Build AnimeRift
+        run: |
+          set -o pipefail
+          ./gradlew :AnimeRift:make --no-daemon --stacktrace --console=plain 2>&1 | tee -a build/animerift-gradle.log
+          test -s AnimeRift/build/AnimeRift.cs3
+
+      - name: Report Gradle failure details
+        if: failure()
+        run: |
+          if [ -s build/animerift-gradle.log ]; then
+            python3 - <<'PY'
+          from pathlib import Path
+          details = "".join(Path("build/animerift-gradle.log").read_text(errors="replace").splitlines(keepends=True)[-80:])
+          details = details.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+          print(f"::error file=.github/workflows/build-animerift.yml,title=AnimeRift Gradle failure::{details}")
+          PY
+          fi
+
+      - name: Copy artifact and sync AnimeRift manifest
+        run: |
+          mkdir -p build
+          cp -f AnimeRift/build/AnimeRift.cs3 build/AnimeRift.cs3
+          python3 - <<'PY'
+          import json
+          import re
+          from pathlib import Path
+
+          manifest_path = Path("plugins.json")
+          manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+          matches = [plugin for plugin in manifest if plugin.get("internalName") == "AnimeRift"]
+          if len(matches) != 1:
+              raise SystemExit(f"Expected exactly one AnimeRift manifest entry, found {len(matches)}")
+
+          gradle = Path("AnimeRift/build.gradle.kts").read_text(encoding="utf-8")
+          version_match = re.search(r"(?m)^version\s*=\s*(\d+)\s*$", gradle)
+          if not version_match:
+              raise SystemExit("AnimeRift version was not found in build.gradle.kts")
+
+          matches[0]["version"] = int(version_match.group(1))
+          matches[0]["fileSize"] = Path("build/AnimeRift.cs3").stat().st_size
+          manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=4) + "\n", encoding="utf-8")
+          PY
+
+      - name: Commit and push built AnimeRift artifact
+        run: |
+          git config --local user.email "github-actions[bot]@users.noreply.github.com"
+          git config --local user.name "github-actions[bot]"
+          git add -f build/AnimeRift.cs3 plugins.json
+          if ! git diff --cached --quiet; then
+            git commit -m "🤖 Build AnimeRift.cs3 [skip ci]"
+            git pull --rebase origin "$GITHUB_REF_NAME"
+            git push origin "$GITHUB_REF_NAME"
+          fi
