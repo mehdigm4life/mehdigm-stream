@@ -2,6 +2,7 @@ package com.animerco
 
 import org.jsoup.Jsoup
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -41,6 +42,41 @@ class AnimercoParserTest {
         assertEquals("https://jet.animerco.org/images/fool-night.jpg", cards[0].poster)
         assertEquals(AnimercoParser.PageKind.ANIME, cards[0].kind)
         assertEquals(AnimercoParser.PageKind.MOVIE, cards[1].kind)
+    }
+
+    @Test
+    fun catalogCardsResolveLazySrcsetAndCssBackgroundPosters() {
+        val document = Jsoup.parse(
+            """
+            <div class="item">
+              <a href="/animes/fool-night/">
+                <div class="poster" style="background-image: url('/covers/fool-night.jpg')"></div>
+                <h3>Fool Night</h3>
+              </a>
+            </div>
+            <div class="item">
+              <a href="/animes/dreamland/">
+                <img src="/images/placeholder.svg"
+                     data-srcset="/covers/dreamland-small.jpg 320w, /covers/dreamland.webp 960w">
+                <h3>Dreamland</h3>
+              </a>
+            </div>
+            <div class="item">
+              <a href="/animes/placeholder-only/">
+                <img src="/images/placeholder.svg">
+                <h3>Placeholder Only</h3>
+              </a>
+            </div>
+            """.trimIndent(),
+            baseUrl,
+        )
+
+        val cards = AnimercoParser.parseCatalogCards(document, baseUrl)
+
+        assertEquals(3, cards.size)
+        assertEquals("https://jet.animerco.org/covers/fool-night.jpg", cards[0].poster)
+        assertEquals("https://jet.animerco.org/covers/dreamland.webp", cards[1].poster)
+        assertNull(cards[2].poster)
     }
 
     @Test
@@ -97,6 +133,24 @@ class AnimercoParserTest {
     }
 
     @Test
+    fun resolvesSignedPlayerWrappersAndScriptRedirects() {
+        val targets = AnimercoParser.parsePlayerTargets(
+            """
+            <iframe data-src="/jwplayer/outer/"></iframe>
+            <script>
+              const player = {"file":"https://cdn.example/video/1080.m3u8"};
+              setTimeout(() => { window.location.href = 'https://dood.to/e/episode-3'; }, 2000);
+            </script>
+            """.trimIndent(),
+            "https://jet.animerco.org/player/?pnonce=nonce&exp=1&sig=signed",
+        )
+
+        assertTrue(targets.contains("https://jet.animerco.org/jwplayer/outer/"))
+        assertTrue(targets.contains("https://cdn.example/video/1080.m3u8"))
+        assertTrue(targets.contains("https://dood.to/e/episode-3"))
+    }
+
+    @Test
     fun parsesDownloadRowsWithoutCollapsingMirrors() {
         val document = Jsoup.parse(
             """
@@ -130,11 +184,17 @@ class AnimercoParserTest {
             """
             <meta http-equiv="refresh" content="0;url=https://files.example/video.mp4">
             <a href="https://drive.google.com/file/d/abc/view">متابعة</a>
+            <a href="https://ads.example/tracker">Sponsored</a>
+            <a href="/download/signed-id?expires=100&amp;signature=abc">المتابعة</a>
+            <script>setTimeout(() => { window.location.href = 'https://cdn.example/final.mp4'; }, 2000);</script>
             """.trimIndent(),
             "https://jet.animerco.org/download/uuid",
         )
         assertTrue(targets.contains("https://files.example/video.mp4"))
         assertTrue(targets.contains("https://drive.google.com/file/d/abc/view"))
+        assertFalse(targets.contains("https://ads.example/tracker"))
+        assertTrue(targets.contains("https://jet.animerco.org/download/signed-id?expires=100&signature=abc"))
+        assertTrue(targets.contains("https://cdn.example/final.mp4"))
         assertNull(AnimercoParser.parseEmbedUrl("", baseUrl))
     }
 

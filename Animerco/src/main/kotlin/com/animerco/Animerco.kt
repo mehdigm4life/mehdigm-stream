@@ -70,6 +70,9 @@ class Animerco : MainAPI() {
         "Upgrade-Insecure-Requests" to "1",
     )
 
+    private val imageHeaders: Map<String, String>
+        get() = mapOf("User-Agent" to BROWSER_UA, "Referer" to "$mainUrl/")
+
     override val mainPage = mainPageOf(
         "$mainUrl/" to "الرئيسية",
         "$mainUrl/animes/" to "الأنمي",
@@ -147,6 +150,7 @@ class Animerco : MainAPI() {
                 pageUrl,
             ) {
                 this.posterUrl = metadata.poster
+                this.posterHeaders = imageHeaders
                 this.plot = metadata.plot
                 this.year = metadata.year
                 this.tags = metadata.tags
@@ -159,6 +163,7 @@ class Animerco : MainAPI() {
                 pageUrl,
             ) {
                 this.posterUrl = metadata.poster
+                this.posterHeaders = imageHeaders
                 this.plot = metadata.plot
                 this.year = metadata.year
                 this.tags = metadata.tags
@@ -214,12 +219,13 @@ class Animerco : MainAPI() {
                     this.name = item.title
                     this.episode = item.number
                     this.season = item.season
-                    this.posterUrl = item.poster
+                    this.posterUrl = item.poster ?: metadata.poster
                 }
             }
 
         return newTvSeriesLoadResponse(metadata.title, pageUrl, TvType.Anime, uniqueEpisodes) {
             this.posterUrl = metadata.poster
+            this.posterHeaders = imageHeaders
             this.plot = metadata.plot
             this.year = metadata.year
             this.tags = metadata.tags
@@ -239,6 +245,7 @@ class Animerco : MainAPI() {
         callback: (ExtractorLink) -> Unit,
     ): Boolean {
         val pageUrl = AnimercoParser.absoluteUrl(data, "$mainUrl/")?.substringBefore('#') ?: return false
+        if (isInternalBridgeUrl(pageUrl)) return false
         val document = getDocument(pageUrl, pageUrl) ?: return false
         val pageKind = AnimercoParser.pageKind(pageUrl)
         val defaultType = if (pageKind == AnimercoParser.PageKind.MOVIE) "movie" else "episode"
@@ -248,23 +255,30 @@ class Animerco : MainAPI() {
 
         for (option in playerOptions) {
             val rawTarget = option.directUrl ?: getPlayerAjaxUrl(option, pageUrl) ?: continue
-            val target = unwrapPlayerPage(rawTarget, pageUrl) ?: rawTarget
-            val emitted = emitTarget(
-                target = target,
-                referer = pageUrl,
-                label = option.name,
-                quality = option.quality,
-                subtitleCallback = subtitleCallback,
-                callback = callback,
-                emittedKeys = emittedKeys,
-            )
-            if (emitted) found = true
+            val targets = when {
+                isInternalPlayerPage(rawTarget) -> resolvePlayerPage(rawTarget, pageUrl)
+                isInternalDownloadPage(rawTarget) -> resolveDownloadUrl(rawTarget, pageUrl)
+                isInternalAnimercoUrl(rawTarget) && !looksLikeDirectMedia(rawTarget) -> emptyList()
+                else -> listOf(rawTarget)
+            }
+            for (target in targets) {
+                val emitted = emitTarget(
+                    target = target,
+                    referer = pageUrl,
+                    label = option.name,
+                    quality = option.quality,
+                    subtitleCallback = subtitleCallback,
+                    callback = callback,
+                    emittedKeys = emittedKeys,
+                )
+                if (emitted) found = true
+            }
         }
 
-        // The site publishes additional quality-specific download rows outside its player tabs.
-        // Keep each row (including repeated 1080p/720p/480p entries) rather than picking one server.
+        // The site publishes quality-specific download rows behind a countdown/redirect page.
+        // Never pass those Animerco HTML endpoints to ExoPlayer as if they were media files.
         for (download in AnimercoParser.parseDownloadOptions(document, pageUrl).take(MAX_DOWNLOAD_OPTIONS)) {
-            val targets = resolveDownloadTargets(download, pageUrl).ifEmpty { listOf(download.url) }
+            val targets = resolveDownloadUrl(download.url, pageUrl)
             for (target in targets) {
                 val emitted = emitTarget(
                     target = target,
@@ -310,46 +324,29 @@ class Animerco : MainAPI() {
         }
     }
 
-    /** The current site sometimes wraps an external player in its own /jwplayer/ page. */
-    private suspend fun unwrapPlayerPage(rawUrl: String, pageUrl: String): String? {
-        if (!rawUrl.contains("/jwplayer/", ignoreCase = true)) return rawUrl
-        return try {
-            val response = app.get(rawUrl, headers = pageHeaders, referer = pageUrl, allowRedirects = true)
-            val finalUrl = response.url.ifBlank { rawUrl }
-            val frame = Jsoup.parse(response.text, finalUrl)
-                .selectFirst("iframe[src], video[src], source[src]")
-                ?.let { element -> element.absUrl("src").ifBlank { element.attr("src") } }
-            AnimercoParser.absoluteUrl(frame, finalUrl)
-                ?: finalUrl.takeIf { !it.contains("/jwplayer/", ignoreCase = true) }
-                ?: rawUrl
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (_: Exception) {
-            rawUrl
-        }
-    }
+    /** Resolve the site's signed player wrapper before handing anything to CloudStream's extractors. */
+    private suspend fun resolvePlayerPage(startUrl: String, pageUrl: String): List<String> =
+        resolvePlayerPage(startUrl, pageUrl, 0)
 
-    private suspend fun resolveDownloadTargets(
-        option: AnimercoParser.DownloadOption,
-        pageUrl: String,
-    ): List<String> {
+    private suspend fun resolvePlayerPage(startUrl: String, pageUrl: String, depth: Int): List<String> {
+        if (depth >= MAX_BRIDGE_CHAIN_STEPS) return emptyList()
+        var currentUrl = AnimercoParser.absoluteUrl(startUrl, pageUrl) ?: return emptyList()
+        var requestReferer = pageUrl
         val visited = HashSet<String>()
-        var currentUrl = option.url
-        var lastInternalTarget: String? = null
 
-        for (step in 0 until MAX_DOWNLOAD_REDIRECT_STEPS) {
-            if (!visited.add(currentUrl)) break
+        for (step in 0 until MAX_PLAYER_UNWRAP_STEPS) {
+            if (!visited.add(currentUrl)) return emptyList()
             val response = try {
                 app.get(
                     currentUrl,
                     headers = pageHeaders,
-                    referer = pageUrl,
+                    referer = requestReferer,
                     allowRedirects = false,
                 )
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
-                break
+                return emptyList()
             }
 
             val responseUrl = response.url.ifBlank { currentUrl }
@@ -357,27 +354,106 @@ class Animerco : MainAPI() {
                 ?.takeIf(String::isNotBlank)
                 ?.let { AnimercoParser.absoluteUrl(it, responseUrl) }
             if (location != null) {
-                if (isExternalUrl(location) || looksLikeDirectMedia(location)) return listOf(location)
-                lastInternalTarget = location
-                if (sameResource(location, currentUrl)) break
+                if (isExternalUrl(location)) return listOf(location)
+                if (isInternalDownloadPage(location)) return resolveDownloadUrl(location, responseUrl, depth + 1)
+                if (looksLikeDirectMedia(location) && !isInternalBridgeUrl(location)) return listOf(location)
+                if (!isInternalBridgeUrl(location) || sameResource(location, currentUrl)) return emptyList()
+                requestReferer = currentUrl
                 currentUrl = location
                 continue
             }
 
-            val targets = AnimercoParser.parseDownloadTargets(response.text, responseUrl)
-            val externalTargets = targets.filter(::isExternalUrl)
-            if (externalTargets.isNotEmpty()) return externalTargets
+            if (isExternalUrl(responseUrl) || (looksLikeDirectMedia(responseUrl) && !isInternalBridgeUrl(responseUrl))) {
+                return listOf(responseUrl)
+            }
+            if (!sameResource(responseUrl, currentUrl)) {
+                if (!isInternalBridgeUrl(responseUrl)) return emptyList()
+                requestReferer = currentUrl
+                currentUrl = responseUrl
+                continue
+            }
 
-            val internalTarget = targets.firstOrNull { target ->
-                val path = runCatching { URI(target).path.orEmpty() }.getOrDefault(target)
-                path.contains("/download/") || path.contains("/links/")
-            } ?: break
-            lastInternalTarget = internalTarget
-            if (sameResource(internalTarget, currentUrl)) break
-            currentUrl = internalTarget
+            val targets = AnimercoParser.parsePlayerTargets(response.text, responseUrl)
+            val playableTargets = targets.filter {
+                isExternalUrl(it) || (looksLikeDirectMedia(it) && !isInternalBridgeUrl(it))
+            }.distinct()
+            if (playableTargets.isNotEmpty()) return playableTargets
+
+            val nextBridge = targets.firstOrNull(::isInternalBridgeUrl) ?: return emptyList()
+            if (sameResource(nextBridge, currentUrl)) return emptyList()
+            if (isInternalDownloadPage(nextBridge)) {
+                return resolveDownloadUrl(nextBridge, responseUrl, depth + 1)
+            }
+            requestReferer = responseUrl
+            currentUrl = nextBridge
         }
+        return emptyList()
+    }
 
-        return listOfNotNull(lastInternalTarget)
+    /** Resolve /download/start and its signed countdown page; unresolved HTML is never a media link. */
+    private suspend fun resolveDownloadUrl(startUrl: String, pageUrl: String): List<String> =
+        resolveDownloadUrl(startUrl, pageUrl, 0)
+
+    private suspend fun resolveDownloadUrl(startUrl: String, pageUrl: String, depth: Int): List<String> {
+        if (depth >= MAX_BRIDGE_CHAIN_STEPS) return emptyList()
+        var currentUrl = AnimercoParser.absoluteUrl(startUrl, pageUrl) ?: return emptyList()
+        if (isInternalPlayerPage(currentUrl)) return resolvePlayerPage(currentUrl, pageUrl, depth + 1)
+        var requestReferer = pageUrl
+        val visited = HashSet<String>()
+
+        for (step in 0 until MAX_DOWNLOAD_REDIRECT_STEPS) {
+            if (!visited.add(currentUrl)) return emptyList()
+            val response = try {
+                app.get(
+                    currentUrl,
+                    headers = pageHeaders,
+                    referer = requestReferer,
+                    allowRedirects = false,
+                )
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                return emptyList()
+            }
+
+            val responseUrl = response.url.ifBlank { currentUrl }
+            val location = (response.headers["Location"] ?: response.headers["location"])
+                ?.takeIf(String::isNotBlank)
+                ?.let { AnimercoParser.absoluteUrl(it, responseUrl) }
+            if (location != null) {
+                if (isExternalUrl(location) || (looksLikeDirectMedia(location) && !isInternalBridgeUrl(location))) {
+                    return listOf(location)
+                }
+                if (!isInternalBridgeUrl(location) || sameResource(location, currentUrl)) return emptyList()
+                if (isInternalPlayerPage(location)) return resolvePlayerPage(location, responseUrl, depth + 1)
+                requestReferer = currentUrl
+                currentUrl = location
+                continue
+            }
+
+            if (isExternalUrl(responseUrl) || (looksLikeDirectMedia(responseUrl) && !isInternalBridgeUrl(responseUrl))) {
+                return listOf(responseUrl)
+            }
+            if (!sameResource(responseUrl, currentUrl)) {
+                if (!isInternalBridgeUrl(responseUrl)) return emptyList()
+                requestReferer = currentUrl
+                currentUrl = responseUrl
+                continue
+            }
+
+            val targets = AnimercoParser.parseDownloadTargets(response.text, responseUrl)
+            val playableTargets = targets.filter {
+                isExternalUrl(it) || (looksLikeDirectMedia(it) && !isInternalBridgeUrl(it))
+            }.distinct()
+            if (playableTargets.isNotEmpty()) return playableTargets
+
+            val nextBridge = targets.firstOrNull(::isInternalBridgeUrl) ?: return emptyList()
+            if (sameResource(nextBridge, currentUrl)) return emptyList()
+            if (isInternalPlayerPage(nextBridge)) return resolvePlayerPage(nextBridge, responseUrl, depth + 1)
+            requestReferer = responseUrl
+            currentUrl = nextBridge
+        }
+        return emptyList()
     }
 
     private suspend fun emitTarget(
@@ -390,6 +466,7 @@ class Animerco : MainAPI() {
         emittedKeys: MutableSet<String>,
     ): Boolean {
         val url = AnimercoParser.absoluteUrl(target, referer) ?: return false
+        if (isInternalBridgeUrl(url) || (isInternalAnimercoUrl(url) && !looksLikeDirectMedia(url))) return false
         val qualityValue = quality ?: AnimercoParser.qualityFromText(label)?.toQualityValue()
         val directType = directMediaType(url)
         if (directType != null) {
@@ -464,11 +541,13 @@ class Animerco : MainAPI() {
         return if (card.kind == AnimercoParser.PageKind.MOVIE) {
             newMovieSearchResponse(card.title, card.url, TvType.AnimeMovie) {
                 this.posterUrl = card.poster
+                this.posterHeaders = imageHeaders
                 this.year = card.year
             }
         } else {
             newAnimeSearchResponse(card.title, card.url, TvType.Anime) {
                 this.posterUrl = card.poster
+                this.posterHeaders = imageHeaders
                 this.year = card.year
             }
         }
@@ -507,9 +586,38 @@ class Animerco : MainAPI() {
 
     private fun looksLikeDirectMedia(url: String): Boolean = directMediaType(url) != null
 
-    private fun isExternalUrl(url: String): Boolean = runCatching {
-        URI(url).host?.lowercase(Locale.ROOT)?.let { host -> host != "jet.animerco.org" && !host.endsWith(".jet.animerco.org") } == true
-    }.getOrDefault(false)
+    private fun isInternalAnimercoUrl(url: String): Boolean {
+        val host = runCatching { URI(url).host?.lowercase(Locale.ROOT)?.removePrefix("www.") }.getOrNull()
+            ?: return false
+        val siteHost = runCatching { URI(mainUrl).host?.lowercase(Locale.ROOT)?.removePrefix("www.") }.getOrNull()
+            ?: return false
+        return host == siteHost || host.endsWith(".$siteHost")
+    }
+
+    private fun isInternalPlayerPage(url: String): Boolean {
+        if (!isInternalAnimercoUrl(url)) return false
+        val path = runCatching { URI(url).path.orEmpty().lowercase(Locale.ROOT) }.getOrDefault("")
+        return path.startsWith("/player/") || path == "/player" ||
+            path.startsWith("/jwplayer/") || path == "/jwplayer"
+    }
+
+    private fun isInternalDownloadPage(url: String): Boolean {
+        if (!isInternalAnimercoUrl(url)) return false
+        val path = runCatching { URI(url).path.orEmpty().lowercase(Locale.ROOT) }.getOrDefault("")
+        val isStartPage = path == "/download/start" || path.startsWith("/download/start/")
+        val isDownloadPath = path.startsWith("/download/") || path.startsWith("/links/")
+        val isMediaApi = path.startsWith("/wp-json/animerco/v1/media/") &&
+            (path.endsWith("/play") || path.endsWith("/download"))
+        return isStartPage || (isDownloadPath && !looksLikeDirectMedia(url)) || isMediaApi
+    }
+
+    private fun isInternalBridgeUrl(url: String): Boolean =
+        isInternalPlayerPage(url) || isInternalDownloadPage(url)
+
+    private fun isExternalUrl(url: String): Boolean {
+        val host = runCatching { URI(url).host }.getOrNull() ?: return false
+        return !isInternalAnimercoUrl(url) && host.isNotBlank()
+    }
 
     private fun sameResource(first: String, second: String): Boolean {
         fun key(value: String): String = runCatching {
@@ -543,6 +651,8 @@ class Animerco : MainAPI() {
         private const val MAX_LISTING_PAGES = 40
         private const val MAX_PARALLEL_SEASONS = 3
         private const val MAX_DOWNLOAD_OPTIONS = 24
-        private const val MAX_DOWNLOAD_REDIRECT_STEPS = 2
+        private const val MAX_DOWNLOAD_REDIRECT_STEPS = 4
+        private const val MAX_PLAYER_UNWRAP_STEPS = 4
+        private const val MAX_BRIDGE_CHAIN_STEPS = 4
     }
 }
