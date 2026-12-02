@@ -62,6 +62,15 @@ class AnimercoLiveE2ETest {
             watch.any(::isReachableMedia),
         )
 
+        val megaFhd = watch.filter {
+            it.name.contains("mega", ignoreCase = true) && it.name.contains("fhd", ignoreCase = true)
+        }
+        assertTrue("The live Mega FHD tab must resolve to a CloudStream link. Resolved: $summary", megaFhd.isNotEmpty())
+        assertTrue(
+            "Mega FHD must return decrypted video bytes, not just an embed or HTML page",
+            megaFhd.any(::isReachableMedia),
+        )
+
         val downloads = links.filter { it.name.contains("تحميل") }
         assertTrue("The live page should resolve at least one download row. Resolved: $summary", downloads.isNotEmpty())
         assertTrue(

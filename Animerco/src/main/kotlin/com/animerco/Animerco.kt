@@ -1,6 +1,7 @@
 package com.animerco
 
 import android.content.Context
+import android.util.Log
 import com.lagradost.cloudstream3.HomePageList
 import com.lagradost.cloudstream3.HomePageResponse
 import com.lagradost.cloudstream3.LoadResponse
@@ -308,11 +309,21 @@ class Animerco : MainAPI() {
         // DooPlay routes TV episodes through player_ajax with type=tv, not type=episode.
         val defaultType = if (pageKind == AnimercoParser.PageKind.MOVIE) "movie" else "tv"
         val playerOptions = AnimercoParser.parsePlayerOptions(document, defaultType)
+        Log.i(
+            LOG_TAG,
+            "Parsed player options: total=${playerOptions.size}, ajax=${playerOptions.count { it.postId.isNotBlank() && it.number.isNotBlank() }}",
+        )
         val emittedKeys = HashSet<String>()
         var found = false
 
         for (option in playerOptions) {
-            val rawTarget = option.directUrl ?: getPlayerAjaxUrl(option, pageUrl) ?: continue
+            val rawTarget = option.directUrl ?: getPlayerAjaxUrl(option, pageUrl)
+            if (rawTarget == null) {
+                Log.i(LOG_TAG, "No target for server '${option.name}'")
+                continue
+            }
+            val targetHost = runCatching { URI(rawTarget).host.orEmpty() }.getOrDefault("unknown")
+            Log.i(LOG_TAG, "Server '${option.name}' target host=$targetHost")
             val targets = when {
                 isInternalPlayerPage(rawTarget) -> resolvePlayerPage(rawTarget, pageUrl)
                 isInternalDownloadPage(rawTarget) -> resolveDownloadUrl(rawTarget, pageUrl)
@@ -383,7 +394,10 @@ class Animerco : MainAPI() {
     }
 
     private suspend fun getPlayerAjaxUrl(option: AnimercoParser.PlayerOption, pageUrl: String): String? {
-        if (option.postId.isBlank() || option.number.isBlank()) return null
+        if (option.postId.isBlank() || option.number.isBlank()) {
+            Log.i(LOG_TAG, "Skip AJAX for '${option.name}': missing post/number metadata")
+            return null
+        }
         val form = mapOf(
             "action" to "player_ajax",
             "security" to option.nonce,
@@ -402,11 +416,17 @@ class Animerco : MainAPI() {
                 ),
                 referer = pageUrl,
             )
-            if (!response.isSuccessful) return null
-            AnimercoParser.parseEmbedUrl(response.text, pageUrl)
+            val target = if (response.isSuccessful) {
+                AnimercoParser.parseEmbedUrl(response.text, pageUrl)
+            } else {
+                null
+            }
+            Log.i(LOG_TAG, "AJAX '${option.name}': success=${response.isSuccessful}, target=${target != null}")
+            target
         } catch (cancelled: CancellationException) {
             throw cancelled
-        } catch (_: Exception) {
+        } catch (error: Exception) {
+            Log.i(LOG_TAG, "AJAX '${option.name}' failed: ${error::class.simpleName}")
             null
         }
     }
@@ -671,15 +691,19 @@ class Animerco : MainAPI() {
     }
 
     /**
-     * Bypass extractors known to fail on these Animerco embeds: Vidmoly's `sources` is not valid
-     * JSON, Uqload.vc is not covered by CloudStream's legacy domains, and SibNet's old source
-     * regex is too strict. Returning an empty list for a recognized-but-broken page is intentional;
-     * its HTML must never be offered to ExoPlayer as a video.
+     * Resolve provider-specific gaps before generic extractors. Mega needs file-key decryption,
+     * Vidmoly's `sources` is not valid JSON, Uqload.vc is not covered by legacy extractors, and
+     * SibNet's old source regex is too strict. A recognized but unresolved HTML page is never
+     * offered to ExoPlayer as a video.
      */
     private suspend fun resolveStrictProviderMedia(embedUrl: String, referer: String): List<ResolvedTarget>? {
         val host = runCatching { URI(embedUrl).host?.lowercase(Locale.ROOT)?.removePrefix("www.") }
             .getOrNull() ?: return null
         return when {
+            AnimercoMegaServer.isMegaEmbedUrl(embedUrl) -> {
+                val localStreamUrl = AnimercoMegaServer.registerMegaStream(embedUrl) ?: return emptyList()
+                listOf(ResolvedTarget(localStreamUrl, referer = referer))
+            }
             isUqloadHost(host) -> resolveUqloadMedia(embedUrl, referer)
             isVidmolyHost(host) -> resolveVidmolyMedia(embedUrl, referer)
             host == "video.sibnet.ru" -> resolveSibnetMedia(embedUrl)
@@ -1003,7 +1027,9 @@ class Animerco : MainAPI() {
             host == "highload.to" && path.startsWith("/e/") -> null
             path.endsWith(".m3u8") || path.endsWith(".m3u") -> ExtractorLinkType.M3U8
             path.endsWith(".mpd") -> ExtractorLinkType.DASH
-            path.endsWith(".mp4") || path.endsWith(".mkv") || path.endsWith(".webm") || path.endsWith(".mov") -> ExtractorLinkType.VIDEO
+            path.endsWith(".mp4") || path.endsWith(".mkv") || path.endsWith(".webm") ||
+                path.endsWith(".mov") || path.endsWith(".avi") || path.endsWith(".flv") ||
+                path.endsWith(".ts") || path.endsWith(".mpg") || path.endsWith(".mpeg") -> ExtractorLinkType.VIDEO
             else -> null
         }
     }
@@ -1068,6 +1094,7 @@ class Animerco : MainAPI() {
     }
 
     companion object {
+        private const val LOG_TAG = "Animerco"
         private const val BROWSER_UA =
             "Mozilla/5.0 (Linux; Android 14; K) AppleWebKit/537.36 " +
                 "(KHTML, like Gecko) Chrome/150.0.7871.63 Mobile Safari/537.36"

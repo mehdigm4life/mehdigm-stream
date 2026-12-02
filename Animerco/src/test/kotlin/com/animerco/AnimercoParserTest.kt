@@ -179,6 +179,56 @@ class AnimercoParserTest {
     }
 
     @Test
+    fun findsDynamicServerTabsOutsideLegacySelectors() {
+        val document = Jsoup.parse(
+            """
+            <html><body class="single-episode">
+              <script>var playerSettings = {post_id: 73125, security: 'nonce-live'};</script>
+              <div id="player"><iframe src="https://sfastwish.com/e/default"></iframe></div>
+              <div class="custom-player-switcher">
+                <button data-nume="1">Google FHD</button>
+                <button data-nume="2">Mega FHD</button>
+                <button data-nume="3">Sfastwish FHD</button>
+                <button data-nume="4">Mp4upload FHD</button>
+              </div>
+            </body></html>
+            """.trimIndent(),
+            baseUrl,
+        )
+
+        val tabs = AnimercoParser.parsePlayerOptions(document, "tv")
+            .filter { it.number.isNotBlank() }
+
+        assertEquals(listOf("Google FHD", "Mega FHD", "Sfastwish FHD", "Mp4upload FHD"), tabs.map { it.name })
+        assertEquals(listOf("1", "2", "3", "4"), tabs.map { it.number })
+        assertTrue(tabs.all { it.postId == "73125" })
+        assertTrue(tabs.all { it.nonce == "nonce-live" })
+        assertTrue(tabs.all { it.directUrl == null })
+    }
+
+    @Test
+    fun readsServerNumberFromInlinePlayerHandler() {
+        val document = Jsoup.parse(
+            """
+            <html><body class="single-episode">
+              <script>var playerSettings = {post_id: 73125, security: 'nonce-live'};</script>
+              <div class="server-tabs">
+                <button onclick="loadPlayer({nume: 2})">Mega FHD</button>
+              </div>
+            </body></html>
+            """.trimIndent(),
+            baseUrl,
+        )
+
+        val option = AnimercoParser.parsePlayerOptions(document, "tv").single()
+
+        assertEquals("73125", option.postId)
+        assertEquals("2", option.number)
+        assertEquals("nonce-live", option.nonce)
+        assertEquals("Mega FHD", option.name)
+    }
+
+    @Test
     fun inheritsDooPlayAjaxMetadataFromPlayerContainerAndReadsDataLink() {
         val document = Jsoup.parse(
             """
@@ -396,6 +446,23 @@ class AnimercoParserTest {
         val targets = AnimercoParser.parseDownloadTargets(html, "https://jet.animerco.org/links/example/")
 
         assertEquals(listOf(target), targets)
+    }
+
+    @Test
+    fun decodesCountdownDataSafeMegaFileTargetForTheMegaResolver() {
+        val keyToken = Base64.getUrlEncoder().withoutPadding()
+            .encodeToString(ByteArray(32) { index -> (index + 1).toByte() })
+        val target = "https://mega.nz/file/fixtureMega2#$keyToken"
+        val dataSafe = Base64.getEncoder().encodeToString(target.reversed().toByteArray(Charsets.UTF_8))
+        val html = """
+            <span id="counter">3</span>
+            <a id="link" href="#" data-safe="$dataSafe">المتابعة</a>
+        """.trimIndent()
+
+        val targets = AnimercoParser.parseDownloadTargets(html, "https://jet.animerco.org/links/example/")
+
+        assertEquals(listOf(target), targets)
+        assertTrue(AnimercoMegaServer.isMegaEmbedUrl(targets.single()))
     }
 
     @Test

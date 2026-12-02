@@ -329,9 +329,14 @@ internal object AnimercoParser {
 
     fun parsePlayerOptions(document: Document, defaultType: String): List<PlayerOption> {
         val options = LinkedHashMap<String, PlayerOption>()
+        // Do not rely solely on DooPlay's historical classes: Animerco's current server tabs
+        // can be plain buttons with data-nume, outside #playeroptions or .server-list.
         val selector = "ul.server-list > li > a, li.dooplay_player_option, a.dooplay_player_option, " +
-            ".dooplay_player_option, #playeroptions li, #playeroptions [data-nume], " +
-            ".player-options li, .server-list li, .server-tabs li, .servers li, [data-post][data-nume], " +
+            ".dooplay_player_option, #playeroptions li, #playeroptions [data-nume], [data-nume], " +
+            "[data-server-index], [data-player-index], .player-options li, .server-list li, " +
+            ".server-tabs li, .servers li, [data-post][data-nume], " +
+            "#playeroptions [onclick], .player-options [onclick], .server-list [onclick], " +
+            ".server-tabs [onclick], .servers [onclick], " +
             "#playeroptions [data-embed-url], " +
             "#playeroptions [data-url], #playeroptions [data-src], #playeroptions [data-link], " +
             "#playeroptions [data-player-url], #playeroptions [data-server-url], " +
@@ -343,22 +348,51 @@ internal object AnimercoParser {
             "#player iframe[src], #player iframe[data-src], #playeroptions iframe[src], " +
             "#playeroptions iframe[data-src], .player-container iframe[src], .video-player iframe[src], " +
             ".player-embed iframe[src], [data-embed-url][data-server]"
+        val inlineScripts = document.select("script:not([src])")
+            .joinToString("\n") { it.data().ifBlank { it.html() } }
+        val pagePostId = document.select("[data-post], [data-post-id], [data-post_id]")
+            .asSequence()
+            .mapNotNull { element ->
+                sequenceOf("data-post", "data-post-id", "data-post_id")
+                    .map { element.attr(it).trim() }
+                    .firstOrNull { it.matches(Regex("\\d+")) }
+            }
+            .firstOrNull()
+            ?: POST_ID_FROM_BODY_CLASS.find(document.body()?.className().orEmpty())?.groupValues?.getOrNull(1)
+            ?: PLAYER_POST_ID.find(inlineScripts)?.groupValues?.getOrNull(1)
+            ?: ""
+        val pageNonce = document.select("[data-nonce], [data-security], [data-token]")
+            .asSequence()
+            .mapNotNull { element ->
+                sequenceOf("data-nonce", "data-security", "data-token")
+                    .map { element.attr(it).trim() }
+                    .firstOrNull(String::isNotBlank)
+            }
+            .firstOrNull()
+            ?: PLAYER_NONCE.find(inlineScripts)?.groupValues?.getOrNull(1)
+            ?: ""
+
         for (element in document.select(selector)) {
-            val candidateElements = listOfNotNull(
-                element,
-                element.selectFirst(
-                    "[data-post], [data-nume], [data-nonce], [data-security], [data-embed-url], [data-player-url], " +
-                        "[data-server-url], [data-link], [data-url], [data-src], [data-embed], [data-player], " +
-                        "iframe[src], iframe[data-src]",
-                ),
-                element.closest("li"),
-                element.parent(),
-            ) + element.parents().toList()
-            val candidates = candidateElements.distinct()
-            fun attr(name: String): String = candidates.firstNotNullOfOrNull { it.attr(name).takeIf(String::isNotBlank) }.orEmpty()
+            val nestedControl = element.selectFirst(
+                "[data-post], [data-nume], [data-nonce], [data-security], [data-embed-url], [data-player-url], " +
+                    "[data-server-url], [data-link], [data-url], [data-src], [data-embed], [data-player], " +
+                    "iframe[src], iframe[data-src]",
+            )
+            val directCandidates = listOfNotNull(element, nestedControl, element.closest("li, a, button"), element.parent())
+                .distinct()
+            val metadataCandidates = (directCandidates + element.parents().toList()).distinct()
+            fun attr(name: String): String =
+                metadataCandidates.firstNotNullOfOrNull { it.attr(name).takeIf(String::isNotBlank) }.orEmpty()
+            fun directAttr(name: String): String =
+                directCandidates.firstNotNullOfOrNull { it.attr(name).takeIf(String::isNotBlank) }.orEmpty()
 
             val postId = attr("data-post").ifBlank { attr("data-post-id") }
+                .ifBlank { attr("data-post_id") }.ifBlank { pagePostId }
+            val serverHandler = directCandidates.joinToString(" ") { it.attr("onclick") }
             val number = attr("data-nume").ifBlank { attr("data-index") }
+                .ifBlank { attr("data-server-index") }.ifBlank { attr("data-player-index") }
+                .ifBlank { element.attr("data-id").takeIf { it.matches(Regex("\\d+")) }.orEmpty() }
+                .ifBlank { PLAYER_NUMBER_FROM_HANDLER.find(serverHandler)?.groupValues?.getOrNull(1).orEmpty() }
             val rawType = attr("data-type").ifBlank { defaultType }
             // The server controls store their ajax metadata on different ancestors. Older
             // templates may label a TV episode "episode", while DooPlay expects "tv".
@@ -366,14 +400,19 @@ internal object AnimercoParser {
                 rawType.equals("episode", ignoreCase = true)
             ) "tv" else rawType
             // Some Animerco templates expose an expiring /player URL directly on each tab.
-            // Read it dynamically; never bake a signed URL into the plugin.
+            // Read only the control itself (not unrelated player ancestors), never bake a
+            // signed URL into the plugin or accidentally copy the active iframe to every tab.
             val directUrl = sequenceOf(
                 "data-embed-url", "data-player-url", "data-server-url", "data-url", "data-src", "data-link",
                 "data-embed", "data-href", "data-player", "data-file", "data-iframe", "src", "href",
             )
-                .mapNotNull { attr(it).takeIf(String::isNotBlank) }
+                .mapNotNull { directAttr(it).takeIf(String::isNotBlank) }
                 .mapNotNull { absoluteUrl(it, document.baseUri().ifBlank { "https://$SITE_HOST/" }) }
                 .firstOrNull()
+                ?: sequenceOf(element, nestedControl)
+                    .filterNotNull()
+                    .mapNotNull { control -> parseEmbedUrl(control.attr("onclick"), document.baseUri()) }
+                    .firstOrNull()
 
             if ((postId.isBlank() || number.isBlank()) && directUrl == null) continue
 
@@ -397,7 +436,7 @@ internal object AnimercoParser {
                 nonce = attr("data-nonce")
                     .ifBlank { attr("data-security") }
                     .ifBlank { attr("data-token") }
-                    .ifBlank { document.selectFirst("[data-nonce]")?.attr("data-nonce").orEmpty() },
+                    .ifBlank { pageNonce },
                 name = label,
                 quality = qualityFromText(qualityText),
                 directUrl = directUrl,
@@ -807,4 +846,9 @@ internal object AnimercoParser {
     private val REDIRECT_URL = Regex(
         """(?is)(?:window\.)?(?:top\.)?location(?:\.href)?\s*=\s*["']([^"']+)["']|(?:window\.)?location\.replace\(\s*["']([^"']+)["']\)|(?:window\.)?open\(\s*["']([^"']+)["']""",
     )
+    private val PLAYER_NUMBER_FROM_HANDLER = Regex("""(?i)(?:data[-_]?nume|nume)\s*[:=]\s*['"]?(\d+)""")
+    private val POST_ID_FROM_BODY_CLASS = Regex("""(?:^|\s)postid-(\d+)(?:\s|$)""", RegexOption.IGNORE_CASE)
+    private val PLAYER_POST_ID = Regex("""(?is)["']?(?:post|post_id|postId)["']?\s*[:=]\s*["']?(\d+)""")
+    private val PLAYER_NONCE = Regex("""(?is)["']?(?:security|nonce|player_nonce|playerNonce)["']?\s*[:=]\s*["']([^"']+)["']""")
+
 }
