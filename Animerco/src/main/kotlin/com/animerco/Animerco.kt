@@ -691,15 +691,19 @@ class Animerco : MainAPI() {
     }
 
     /**
-     * Bypass extractors known to fail on these Animerco embeds: Vidmoly's `sources` is not valid
-     * JSON, Uqload.vc is not covered by CloudStream's legacy domains, and SibNet's old source
-     * regex is too strict. Returning an empty list for a recognized-but-broken page is intentional;
-     * its HTML must never be offered to ExoPlayer as a video.
+     * Resolve provider-specific gaps before generic extractors. Mega needs file-key decryption,
+     * Vidmoly's `sources` is not valid JSON, Uqload.vc is not covered by legacy extractors, and
+     * SibNet's old source regex is too strict. A recognized but unresolved HTML page is never
+     * offered to ExoPlayer as a video.
      */
     private suspend fun resolveStrictProviderMedia(embedUrl: String, referer: String): List<ResolvedTarget>? {
         val host = runCatching { URI(embedUrl).host?.lowercase(Locale.ROOT)?.removePrefix("www.") }
             .getOrNull() ?: return null
         return when {
+            AnimercoMegaServer.isMegaEmbedUrl(embedUrl) -> {
+                val localStreamUrl = AnimercoMegaServer.registerMegaStream(embedUrl) ?: return emptyList()
+                listOf(ResolvedTarget(localStreamUrl, referer = referer))
+            }
             isUqloadHost(host) -> resolveUqloadMedia(embedUrl, referer)
             isVidmolyHost(host) -> resolveVidmolyMedia(embedUrl, referer)
             host == "video.sibnet.ru" -> resolveSibnetMedia(embedUrl)
@@ -1023,7 +1027,9 @@ class Animerco : MainAPI() {
             host == "highload.to" && path.startsWith("/e/") -> null
             path.endsWith(".m3u8") || path.endsWith(".m3u") -> ExtractorLinkType.M3U8
             path.endsWith(".mpd") -> ExtractorLinkType.DASH
-            path.endsWith(".mp4") || path.endsWith(".mkv") || path.endsWith(".webm") || path.endsWith(".mov") -> ExtractorLinkType.VIDEO
+            path.endsWith(".mp4") || path.endsWith(".mkv") || path.endsWith(".webm") ||
+                path.endsWith(".mov") || path.endsWith(".avi") || path.endsWith(".flv") ||
+                path.endsWith(".ts") || path.endsWith(".mpg") || path.endsWith(".mpeg") -> ExtractorLinkType.VIDEO
             else -> null
         }
     }

@@ -361,7 +361,7 @@ internal object AnimercoParser {
             ?: POST_ID_FROM_BODY_CLASS.find(document.body()?.className().orEmpty())?.groupValues?.getOrNull(1)
             ?: PLAYER_POST_ID.find(inlineScripts)?.groupValues?.getOrNull(1)
             ?: ""
-        val pageNonce = document.select("[data-nonce], [data-security]")
+        val pageNonce = document.select("[data-nonce], [data-security], [data-token]")
             .asSequence()
             .mapNotNull { element ->
                 sequenceOf("data-nonce", "data-security", "data-token")
