@@ -134,6 +134,57 @@ class AnimercoParserTest {
     }
 
     @Test
+    fun seasonEpisodeListExcludesOtherSeriesAndSeasonsAndUsesTheCardThumbnail() {
+        val seasonUrl = "${baseUrl}seasons/shingeki-no-kyojin-season-1/"
+        val document = Jsoup.parse(
+            """
+            <main>
+              <ul class="episodes-lists">
+                <li class="episode">
+                  <a href="/episodes/shingeki-no-kyojin-episode-5/"
+                     data-url="/covers/wrong-linked-image.jpg"><h3>الحلقة 5</h3></a>
+                  <div class="poster"><img data-src="/covers/shingeki-episode-5.jpg"></div>
+                </li>
+                <li class="episode">
+                  <a href="/episodes/shingeki-no-kyojin-episode-6/"><h3>الحلقة 6</h3></a>
+                  <div class="poster"><img data-original="/covers/shingeki-episode-6.jpg"></div>
+                </li>
+                <li class="episode">
+                  <a href="/episodes/shingeki-no-kyojin-season-2-episode-1/">
+                    <h3>الموسم 2 الحلقة 1</h3>
+                  </a>
+                  <img src="/covers/other-season.jpg">
+                </li>
+                <li class="episode">
+                  <a href="/episodes/another-anime-episode-3/"><h3>الحلقة 3</h3></a>
+                  <img src="/covers/other-series.jpg">
+                </li>
+                <li class="episode">
+                  <a href="/episodes/shingeki-no-kyojin-special/"><h3>Special</h3></a>
+                  <img src="/covers/not-numbered.jpg">
+                </li>
+              </ul>
+              <aside class="related">
+                <a href="/episodes/shingeki-no-kyojin-episode-99/"><h3>الحلقة 99</h3></a>
+              </aside>
+            </main>
+            """.trimIndent(),
+            seasonUrl,
+        )
+
+        val episodes = AnimercoParser.parseEpisodes(document, seasonUrl, 1)
+
+        assertEquals(listOf(5, 6), episodes.map { it.number })
+        assertEquals(
+            listOf(
+                "https://jet.animerco.org/covers/shingeki-episode-5.jpg",
+                "https://jet.animerco.org/covers/shingeki-episode-6.jpg",
+            ),
+            episodes.map { it.poster },
+        )
+    }
+
+    @Test
     fun followsOnlyNextPagesForTheCurrentSeries() {
         val seasonUrl = "${baseUrl}seasons/fool-night-season-1/"
         val pageOne = Jsoup.parse(

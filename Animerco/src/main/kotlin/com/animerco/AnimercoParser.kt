@@ -267,19 +267,38 @@ internal object AnimercoParser {
     }
 
     fun parseEpisodes(document: Document, baseUrl: String, seasonNumber: Int): List<EpisodeRef> {
-        val selected = LinkedHashMap<String, Pair<Int, EpisodeRef>>()
-        val episodeListAnchors = document.select(".episodes-lists a[href*='/episodes/']")
-        val anchors = if (episodeListAnchors.isNotEmpty()) {
-            episodeListAnchors
+        val listContainers = document.select(
+            ".episodes-lists, .episodes-list, .episode-list, .season-episodes, .episodes-container, " +
+                ".episode-container, #episodes-list, [data-episodes-list]",
+        )
+        val anchors = LinkedHashSet<Element>()
+        if (listContainers.isNotEmpty()) {
+            listContainers.forEach { container ->
+                anchors.addAll(container.select("a[href*='/episodes/']"))
+            }
         } else {
-            document.select("a[href*='/episodes/']")
+            // Fail closed instead of scraping every episode link in a page's recommendations,
+            // footer, or neighboring seasons when the dedicated list markup changes.
+            document.select(
+                "main a[href*='/episodes/'], #content a[href*='/episodes/'], .content a[href*='/episodes/']",
+            ).filter { anchor ->
+                anchor.closest("li, article, .item, .episode, .episode-item, .episode-card, .card") != null
+            }.forEach(anchors::add)
         }
+
+        val expectedSeriesSlug = seriesSlugForPage(baseUrl)
+        val expectedSeasonNumber = if (pageKind(baseUrl) == PageKind.SEASON) {
+            AnimercoParser.seasonNumber(baseUrl)
+        } else {
+            null
+        }
+        val selected = LinkedHashMap<String, Pair<Int, EpisodeRef>>()
         for (anchor in anchors) {
             val url = absoluteUrl(anchor.attr("href"), baseUrl) ?: continue
             if (pageKind(url) != PageKind.EPISODE || isArchiveRoot(url)) continue
+            if (expectedSeriesSlug != null && !episodeBelongsToSeries(url, expectedSeriesSlug)) continue
 
             val label = sequenceOf(
-                anchor.selectFirst("h3")?.ownText(),
                 anchor.selectFirst("h3")?.text(),
                 anchor.selectFirst(".title, .episode-title, span")?.text(),
                 anchor.attr("title"),
@@ -287,26 +306,70 @@ internal object AnimercoParser {
             ).filterNotNull().map(::cleanText).firstOrNull { it.isNotBlank() }.orEmpty()
             if (isEpisodeListLabel(label)) continue
 
-            val urlKey = url.substringBefore('#')
-            val previous = selected[urlKey]?.second
-            val cardRoot = anchor.closest("li, article, .item, .episode, .card, .poster")
+            val cardRoot = anchor.closest(
+                "li, article, .item, .episode, .episode-item, .episode-card, .card, .poster",
+            )
             val parsedNumber = episodeNumber("$label ${anchor.attr("title")} $url")
                 ?: episodeNumberFromElement(anchor)
                 ?: cardRoot?.let { episodeNumberFromElement(it) }
-            val number = parsedNumber ?: previous?.number ?: (selected.size + 1)
-            if (number <= 0) continue
+                ?: continue
+            val explicitSeasonNumber = AnimercoParser.seasonNumber("$label ${anchor.attr("title")} $url")
+            if (expectedSeasonNumber != null && explicitSeasonNumber != null &&
+                explicitSeasonNumber != expectedSeasonNumber
+            ) continue
 
-            val title = label.ifBlank { "الحلقة $number" }
-            val poster = imageUrl(anchor, baseUrl) ?: imageUrl(cardRoot, baseUrl)
-            val episode = EpisodeRef(title, url, number, seasonNumber, poster)
-            val rank = (if (parsedNumber != null) 4 else 0) +
-                (if (label.isNotBlank()) 2 else 0) +
-                (if (poster != null) 1 else 0)
+            val title = label.ifBlank { "الحلقة $parsedNumber" }
+            val poster = episodePosterUrl(cardRoot, anchor, baseUrl)
+            val episode = EpisodeRef(title, url, parsedNumber, seasonNumber, poster)
+            val rank = 4 + (if (label.isNotBlank()) 2 else 0) + (if (poster != null) 1 else 0)
+            val urlKey = url.substringBefore('#')
             val old = selected[urlKey]
             if (old == null || rank > old.first) selected[urlKey] = rank to episode
         }
         return selected.values.map { it.second }.sortedBy { it.number }
     }
+
+    private fun seriesSlugForPage(pageUrl: String): String? {
+        val kind = pageKind(pageUrl)
+        if (kind != PageKind.ANIME && kind != PageKind.SEASON) return null
+        val uri = runCatching { URI(pageUrl) }.getOrNull() ?: return null
+        val segments = uri.path.orEmpty().trim('/').split('/').filter(String::isNotBlank)
+        val section = if (kind == PageKind.SEASON) "seasons" else "animes"
+        val sectionIndex = segments.indexOfFirst { it.equals(section, ignoreCase = true) }
+        val slug = segments.getOrNull(sectionIndex + 1)?.lowercase(Locale.ROOT) ?: return null
+        val seriesSlug = if (kind == PageKind.SEASON) {
+            slug.replace(Regex("(?i)(?:-|_)(?:season|الموسم)(?:-|_)?[0-9٠-٩۰-۹]+$"), "")
+        } else {
+            slug
+        }
+        return seriesSlug.takeIf(String::isNotBlank)
+    }
+
+    private fun episodeBelongsToSeries(episodeUrl: String, seriesSlug: String): Boolean {
+        val pathSegments = runCatching { URI(episodeUrl).path.orEmpty().trim('/').split('/') }.getOrNull()
+            ?: return false
+        val episodeSlug = pathSegments.getOrNull(1)?.lowercase(Locale.ROOT) ?: return false
+        return episodeSlug == seriesSlug || episodeSlug.startsWith("$seriesSlug-") ||
+            episodeSlug.startsWith("$seriesSlug_")
+    }
+
+    /** Only inspect image-bearing elements inside one episode card; a link's data-url is not a poster. */
+    private fun episodePosterUrl(cardRoot: Element?, anchor: Element, baseUrl: String): String? {
+        val scopes = listOfNotNull(cardRoot, anchor).distinct()
+        for (scope in scopes) {
+            val candidates = LinkedHashSet<Element>()
+            if (isEpisodeImageElement(scope)) candidates.add(scope)
+            candidates.addAll(scope.select(EPISODE_IMAGE_SELECTOR))
+            for (candidate in candidates) {
+                imageUrl(candidate, baseUrl)?.let { return it }
+            }
+        }
+        return null
+    }
+
+    private fun isEpisodeImageElement(element: Element): Boolean =
+        element.normalName() == "img" || element.normalName() == "source" || element.hasAttr("style") ||
+            EPISODE_IMAGE_ATTRIBUTES.any(element::hasAttr)
 
     /** Returns the next same-resource archive page, never a neighboring title or episode. */
     fun nextPageUrl(document: Document, baseUrl: String): String? {
@@ -765,7 +828,7 @@ internal object AnimercoParser {
     }
 
     private fun episodeNumberFromElement(element: Element): Int? =
-        sequenceOf("data-episode", "data-episode-number", "data-number", "data-index")
+        sequenceOf("data-episode", "data-episode-number", "data-number")
             .mapNotNull { attribute -> asciiDigits(element.attr(attribute)).toIntOrNull()?.takeIf { it > 0 } }
             .firstOrNull()
 
@@ -831,6 +894,17 @@ internal object AnimercoParser {
         "data-image", "data-image-url", "data-poster", "data-poster-url", "data-cover", "data-thumb",
         "data-thumb-url", "data-flickity-lazyload", "data-src", "data-lazy-src",
         "data-original", "data-original-src", "data-url", "data-bg", "data-background", "data-background-image", "src",
+    )
+    private const val EPISODE_IMAGE_SELECTOR =
+        "img, picture source, [style*=background], [data-srcset], [data-lazy-srcset], [data-original-srcset], " +
+            "[data-image], [data-image-url], [data-poster], [data-poster-url], [data-cover], [data-thumb], " +
+            "[data-thumb-url], [data-flickity-lazyload], [data-src], [data-lazy-src], [data-original], " +
+            "[data-original-src], [data-bg], [data-background], [data-background-image]"
+    private val EPISODE_IMAGE_ATTRIBUTES = listOf(
+        "data-srcset", "data-lazy-srcset", "data-original-srcset", "srcset", "data-image", "data-image-url",
+        "data-poster", "data-poster-url", "data-cover", "data-thumb", "data-thumb-url", "data-flickity-lazyload",
+        "data-src", "data-lazy-src", "data-original", "data-original-src", "data-bg", "data-background",
+        "data-background-image", "src",
     )
     private val BACKGROUND_URL = Regex("""(?i)url\(\s*['"]?([^'")]+)['"]?\s*\)""")
     private val PLACEHOLDER_IMAGE = Regex("""(?:^|[/_.-])(?:no[-_]?image|no[-_]?poster|placeholder|blank|transparent|pixel|1x1|logo|default[-_]?poster|image[-_]?not[-_]?found|spacer)(?:[/_.-]|$)""")
