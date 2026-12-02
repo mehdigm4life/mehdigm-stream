@@ -75,10 +75,7 @@ class AnimercoLiveE2ETest {
             .url(link.url)
             .get()
             .header("Range", "bytes=0-63")
-            .header(
-                "User-Agent",
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36",
-            )
+            .header("User-Agent", LIVE_BROWSER_UA)
         if (link.referer.isNotBlank()) builder.header("Referer", link.referer)
         link.headers.forEach { (key, value) -> builder.header(key, value) }
 
@@ -108,7 +105,7 @@ class AnimercoLiveE2ETest {
         val request = Request.Builder()
             .url(url)
             .get()
-            .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36")
+            .header("User-Agent", LIVE_BROWSER_UA)
             .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
             .header("Accept-Language", "ar,en-US;q=0.9,en;q=0.8")
             .header("Referer", "https://jet.animerco.org/")
@@ -128,4 +125,10 @@ class AnimercoLiveE2ETest {
 
     private fun host(url: String): String =
         runCatching { URI(url).host.orEmpty().lowercase() }.getOrDefault("unknown host")
+
+    private companion object {
+        const val LIVE_BROWSER_UA =
+            "Mozilla/5.0 (Linux; Android 14; K) AppleWebKit/537.36 " +
+                "(KHTML, like Gecko) Chrome/150.0.7871.63 Mobile Safari/537.36"
+    }
 }
