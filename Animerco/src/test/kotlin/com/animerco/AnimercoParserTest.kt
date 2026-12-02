@@ -178,6 +178,34 @@ class AnimercoParserTest {
     }
 
     @Test
+    fun inheritsDooPlayAjaxMetadataFromPlayerContainerAndReadsDataLink() {
+        val document = Jsoup.parse(
+            """
+            <div id="playeroptions" data-post="73125" data-type="episode" data-nonce="nonce-from-container">
+              <ul class="server-list">
+                <li data-nume="3">
+                  <a href="#" data-link="/player/?server=mega">
+                    <span class="server">Mega</span><span class="quality">FHD</span>
+                  </a>
+                </li>
+              </ul>
+            </div>
+            """.trimIndent(),
+            baseUrl,
+        )
+
+        val option = AnimercoParser.parsePlayerOptions(document, "tv").single()
+
+        assertEquals("73125", option.postId)
+        assertEquals("3", option.number)
+        assertEquals("tv", option.type)
+        assertEquals("nonce-from-container", option.nonce)
+        assertEquals("https://jet.animerco.org/player/?server=mega", option.directUrl)
+        assertEquals("Mega", option.name)
+        assertEquals(1080, option.quality)
+    }
+
+    @Test
     fun readsSignedEmbedUrlDirectlyFromPlayerTabs() {
         val document = Jsoup.parse(
             """
@@ -258,6 +286,16 @@ class AnimercoParserTest {
     }
 
     @Test
+    fun keepsMegaEmbedKeyWhenUnwrappingAnimercoPlayerPage() {
+        val targets = AnimercoParser.parsePlayerTargetDetails(
+            """<iframe src="https://mega.nz/embed/test-file#test-key-fixture"></iframe>""",
+            "https://jet.animerco.org/player/",
+        )
+
+        assertEquals(listOf("https://mega.nz/embed/test-file#test-key-fixture"), targets.map { it.url })
+    }
+
+    @Test
     fun extractsJavaScriptStreamUrlsFromCapturedEmbedProviders() {
         val targets = AnimercoParser.parsePlayerTargets(
             """
@@ -302,6 +340,8 @@ class AnimercoParserTest {
                 <td><a href="/links/one/?_token=1">تحميل</a></td></tr>
               <tr><td>2</td><td>Mega</td><td>1080p</td><td>مترجم</td>
                 <td><a href="/links/two/?_token=2">تحميل</a></td></tr>
+              <tr><td>3</td><td>Mp4Upload</td><td>1080p</td><td>مترجم</td>
+                <td><a data-link="/links/three/">تحميل</a></td></tr>
             </table>
             """.trimIndent(),
             baseUrl,
@@ -309,10 +349,12 @@ class AnimercoParserTest {
 
         val downloads = AnimercoParser.parseDownloadOptions(document, baseUrl)
 
-        assertEquals(2, downloads.size)
+        assertEquals(3, downloads.size)
         assertEquals("Google Drive · 1080p · مترجم", downloads[0].label)
         assertEquals(1080, downloads[0].quality)
         assertEquals("https://jet.animerco.org/links/two/?_token=2", downloads[1].url)
+        assertEquals("Mp4Upload · 1080p · مترجم", downloads[2].label)
+        assertEquals("https://jet.animerco.org/links/three/", downloads[2].url)
     }
 
     @Test

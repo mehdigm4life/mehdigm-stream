@@ -366,7 +366,10 @@ class Animerco : MainAPI() {
                 val emitted = emitTarget(
                     target = target.url,
                     referer = target.referer ?: pageUrl,
-                    label = playerTargetLabel(download.label, target.qualityLabel),
+                    label = playerTargetLabel(
+                        if (download.label.equals("تحميل", ignoreCase = true)) "تحميل" else "تحميل · ${download.label}",
+                        target.qualityLabel,
+                    ),
                     quality = target.quality ?: download.quality,
                     subtitleCallback = subtitleCallback,
                     callback = callback,
