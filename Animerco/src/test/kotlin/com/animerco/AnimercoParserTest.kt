@@ -185,6 +185,31 @@ class AnimercoParserTest {
     }
 
     @Test
+    fun episodeFallbackStaysInsideMainCardMarkupAndSkipsUnnumberedLinks() {
+        val seasonUrl = "${baseUrl}seasons/shingeki-no-kyojin-season-1/"
+        val document = Jsoup.parse(
+            """
+            <main>
+              <article class="episode-card">
+                <a href="/episodes/shingeki-no-kyojin-episode-7/"><h3>Episode 7</h3></a>
+              </article>
+              <article class="episode-card">
+                <a href="/episodes/shingeki-no-kyojin-special/"><h3>Special</h3></a>
+              </article>
+            </main>
+            <aside class="related">
+              <a href="/episodes/shingeki-no-kyojin-episode-99/"><h3>Episode 99</h3></a>
+            </aside>
+            """.trimIndent(),
+            seasonUrl,
+        )
+
+        val episodes = AnimercoParser.parseEpisodes(document, seasonUrl, 1)
+
+        assertEquals(listOf(7), episodes.map { it.number })
+    }
+
+    @Test
     fun followsOnlyNextPagesForTheCurrentSeries() {
         val seasonUrl = "${baseUrl}seasons/fool-night-season-1/"
         val pageOne = Jsoup.parse(
