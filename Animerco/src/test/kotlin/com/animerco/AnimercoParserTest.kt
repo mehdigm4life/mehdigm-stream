@@ -191,6 +191,72 @@ class AnimercoParserTest {
     }
 
     @Test
+    fun parsesAnimercoSeasonListAndLazyPosterOnEpisodeAnchor() {
+        val seasonUrl = "${baseUrl}seasons/shingeki-no-kyojin-season-1/"
+        val posterNames = listOf(
+            "4Ucsb3p1dedDCjcFtnY25txxRpA",
+            "3l0CkbEdnBeYvpEm9nSVIQXs237",
+            "6oanyZQ4OdHIeuQuJuSkq2pkIaB",
+            "jsrRlhhfWbpMgqCHjgGUNamPbnC",
+            "o1HKzfQjNqJHKuGuTwA3nbX1leU",
+            "m7Yzfqhvv3SAwiLwI0iWtj8px9v",
+            "z2QHfSCLIO7PuVnI8hcVUAGgaJl",
+            "w7URwYFNTSqQhqtgoTZk3wUu1TA",
+            "wnZ2XNmROpeYIdNVnQ7zz1Gsx5M",
+            "iM0ZnpWE0pzZdNh2dDF5f0O6jK1",
+            "4Y8Xl6JQBUyYWd5hNWbgxlvB2yL",
+            "cBtdJdd921et4kxndc3neeCjKja",
+            "29704CwCHFPQvbjFJJmhMM6m0uG",
+            "i5LwCRuHRuQxPVJPbOAIIkRKiQo",
+            "zoXVaoSqxlXpUoq5g5opNCTGUSB",
+            "imyHAoRf7yeVMal0UCvmSQulovr",
+            "biJWsiI2CzKxWlLJqyPPGj9Krbq",
+            "qytiWM8NAn3EzdLaoigJTJgLuD5",
+            "1Uxxm7lpMdHOQ8ebTdfCGQYBL5d",
+            "c7QdL0rYuiRmINbxK6UksUP8mGB",
+            "eN3cAd2hKITV7ZswnTjqHFMkVnV",
+            "zvgLwsXPh2WMAfIQOyFhNUAhyx0",
+            "sbCqrEPFm6n012E3NZcgODsHy9",
+            "36TL36zTiN4GnYuBgqCPfHjsrWE",
+            "2euk86Y2huYGUHuuAAczyLydNWE",
+        )
+        val document = Jsoup.parse(
+            buildString {
+                append("<ul class=\"episodes-lists\" id=\"filter\">")
+                for (number in 1..25) {
+                    val episodeSuffix = if (number == 25) "-والاخيرة" else ""
+                    val episodeTitle = if (number == 25) "الحلقة 25 والاخيرة" else "الحلقة $number"
+                    val episodeUrl = "/episodes/shingeki-no-kyojin-الحلقة-$number$episodeSuffix/"
+                    val posterUrl = "/wp-content/uploads/2023/10/${posterNames[number - 1]}-300x170.jpg"
+                    append(
+                        """
+                        <li data-number="$number">
+                          <a class="image lazyactive" href="$episodeUrl" title="$episodeTitle" data-src="$posterUrl"></a>
+                          <a class="title" href="$episodeUrl"><h3><span>$episodeTitle</span> Shingeki no Kyojin</h3></a>
+                          <a class="read-btn tooltip-start" href="$episodeUrl" title="$episodeTitle"></a>
+                        </li>
+                        """.trimIndent(),
+                    )
+                }
+                append("</ul>")
+            },
+            seasonUrl,
+        )
+
+        val episodes = AnimercoParser.parseEpisodes(document, seasonUrl, 1)
+
+        assertEquals((1..25).toList(), episodes.map { it.number })
+        assertEquals(
+            (1..25).map { if (it == 25) "الحلقة 25 والاخيرة" else "الحلقة $it" },
+            episodes.map { it.title },
+        )
+        assertEquals(
+            posterNames.map { "${baseUrl}wp-content/uploads/2023/10/$it-300x170.jpg" },
+            episodes.map { it.poster },
+        )
+    }
+
+    @Test
     fun episodeFallbackStaysInsideMainCardMarkupAndSkipsUnnumberedLinks() {
         val seasonUrl = "${baseUrl}seasons/shingeki-no-kyojin-season-1/"
         val document = Jsoup.parse(
