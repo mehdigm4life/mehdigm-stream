@@ -179,6 +179,56 @@ class AnimercoParserTest {
     }
 
     @Test
+    fun findsDynamicServerTabsOutsideLegacySelectors() {
+        val document = Jsoup.parse(
+            """
+            <html><body class="single-episode">
+              <script>var playerSettings = {post_id: 73125, security: 'nonce-live'};</script>
+              <div id="player"><iframe src="https://sfastwish.com/e/default"></iframe></div>
+              <div class="custom-player-switcher">
+                <button data-nume="1">Google FHD</button>
+                <button data-nume="2">Mega FHD</button>
+                <button data-nume="3">Sfastwish FHD</button>
+                <button data-nume="4">Mp4upload FHD</button>
+              </div>
+            </body></html>
+            """.trimIndent(),
+            baseUrl,
+        )
+
+        val tabs = AnimercoParser.parsePlayerOptions(document, "tv")
+            .filter { it.number.isNotBlank() }
+
+        assertEquals(listOf("Google FHD", "Mega FHD", "Sfastwish FHD", "Mp4upload FHD"), tabs.map { it.name })
+        assertEquals(listOf("1", "2", "3", "4"), tabs.map { it.number })
+        assertTrue(tabs.all { it.postId == "73125" })
+        assertTrue(tabs.all { it.nonce == "nonce-live" })
+        assertTrue(tabs.all { it.directUrl == null })
+    }
+
+    @Test
+    fun readsServerNumberFromInlinePlayerHandler() {
+        val document = Jsoup.parse(
+            """
+            <html><body class="single-episode">
+              <script>var playerSettings = {post_id: 73125, security: 'nonce-live'};</script>
+              <div class="server-tabs">
+                <button onclick="loadPlayer({nume: 2})">Mega FHD</button>
+              </div>
+            </body></html>
+            """.trimIndent(),
+            baseUrl,
+        )
+
+        val option = AnimercoParser.parsePlayerOptions(document, "tv").single()
+
+        assertEquals("73125", option.postId)
+        assertEquals("2", option.number)
+        assertEquals("nonce-live", option.nonce)
+        assertEquals("Mega FHD", option.name)
+    }
+
+    @Test
     fun inheritsDooPlayAjaxMetadataFromPlayerContainerAndReadsDataLink() {
         val document = Jsoup.parse(
             """
