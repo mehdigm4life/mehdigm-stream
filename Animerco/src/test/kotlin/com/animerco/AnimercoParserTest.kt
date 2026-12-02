@@ -7,6 +7,7 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.Base64
 
 class AnimercoParserTest {
     private val baseUrl = "https://jet.animerco.org/"
@@ -381,6 +382,20 @@ class AnimercoParserTest {
         assertTrue(targets.contains("https://jet.animerco.org/download/signed-id?expires=100&signature=abc"))
         assertTrue(targets.contains("https://cdn.example/final.mp4"))
         assertNull(AnimercoParser.parseEmbedUrl("", baseUrl))
+    }
+
+    @Test
+    fun decodesAnimercoCountdownDataSafeTarget() {
+        val target = "https://www.mediafire.com/file/example123/episode.mp4/file"
+        val dataSafe = Base64.getEncoder().encodeToString(target.reversed().toByteArray(Charsets.UTF_8))
+        val html = """
+            <span id="counter">3</span>
+            <a id="link" href="#" data-safe="$dataSafe">المتابعة</a>
+        """.trimIndent()
+
+        val targets = AnimercoParser.parseDownloadTargets(html, "https://jet.animerco.org/links/example/")
+
+        assertEquals(listOf(target), targets)
     }
 
     @Test

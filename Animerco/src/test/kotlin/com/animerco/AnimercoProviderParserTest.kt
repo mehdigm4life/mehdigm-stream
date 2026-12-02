@@ -69,6 +69,27 @@ class AnimercoProviderParserTest {
     }
 
     @Test
+    fun mediafirePageExposesOnlyItsDirectMediaUrl() {
+        val mediaUrl = "https://download123.mediafire.com/test/episode.mp4"
+        val html = """
+            <a id="downloadButton" href="#">Download</a>
+            <script>window.downloadUrl = "$mediaUrl";</script>
+            <a href="https://ads.example/promo.mp4">Ad</a>
+        """.trimIndent()
+
+        assertEquals(
+            mediaUrl,
+            AnimercoProviderParser.parseMediafireDownloadUrl(html, "https://www.mediafire.com/file/example/episode/file"),
+        )
+        assertNull(
+            AnimercoProviderParser.parseMediafireDownloadUrl(
+                "<a href=\"#\">Download</a>",
+                "https://www.mediafire.com/",
+            ),
+        )
+    }
+
+    @Test
     fun googleDrivePreviewIsConvertedToDownloadUrl() {
         val preview = "https://drive.google.com/file/d/AbCd_123-token/preview"
 

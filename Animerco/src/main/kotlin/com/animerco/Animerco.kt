@@ -889,7 +889,8 @@ class Animerco : MainAPI() {
         val embedHost = runCatching { URI(embedUrl).host?.lowercase(Locale.ROOT)?.removePrefix("www.") }
             .getOrNull()
             ?: return emptyList()
-        val supportedProvider = setOf("mp4upload.com", "yourupload.com")
+        val isMediafire = embedHost == "mediafire.com" || embedHost.endsWith(".mediafire.com")
+        val supportedProvider = isMediafire || setOf("mp4upload.com", "yourupload.com")
             .any { embedHost == it || embedHost.endsWith(".$it") }
         if (!supportedProvider) return emptyList()
 
@@ -901,13 +902,24 @@ class Animerco : MainAPI() {
             return emptyList()
         }
         val responseUrl = response.url.ifBlank { embedUrl }
-        val providerReferer = originReferer(embedUrl)
-        val providerHeaders = mapOf("Origin" to providerReferer.trimEnd('/'))
         if (!response.isSuccessful) return emptyList()
         if (isExternalUrl(responseUrl) && directMediaType(responseUrl) != null) {
-            return listOf(ResolvedTarget(responseUrl, referer = providerReferer, headers = providerHeaders))
+            return listOf(
+                ResolvedTarget(
+                    responseUrl,
+                    referer = if (isMediafire) embedUrl else originReferer(embedUrl),
+                    headers = if (isMediafire) emptyMap() else mapOf("Origin" to originReferer(embedUrl).trimEnd('/')),
+                ),
+            )
+        }
+        if (isMediafire) {
+            val mediaUrl = AnimercoProviderParser.parseMediafireDownloadUrl(response.text, responseUrl)
+                ?: return emptyList()
+            return listOf(ResolvedTarget(mediaUrl, referer = responseUrl))
         }
 
+        val providerReferer = originReferer(embedUrl)
+        val providerHeaders = mapOf("Origin" to providerReferer.trimEnd('/'))
         return AnimercoParser.parsePlayerTargetDetails(response.text, responseUrl)
             .filter { isExternalUrl(it.url) && directMediaType(it.url) != null }
             .map { target ->

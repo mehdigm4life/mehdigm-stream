@@ -619,6 +619,11 @@ internal object AnimercoParser {
             ) candidates.add(url)
         }
 
+        // Animerco's countdown page stores its destination as Base64(reversed URL) in data-safe.
+        document.select("[data-safe]").forEach { element ->
+            decodeSafeTarget(element.attr("data-safe"), baseUrl)?.let(candidates::add)
+        }
+
         val scriptText = buildString {
             document.select("script:not([src])").forEach { script ->
                 append('\n').append(script.data().ifBlank { script.html() })
@@ -643,6 +648,60 @@ internal object AnimercoParser {
             }
         }
         return candidates.toList()
+    }
+
+    private fun decodeSafeTarget(encodedValue: String, baseUrl: String): String? {
+        val encoded = encodedValue.filterNot { it.isWhitespace() }
+        if (encoded.isEmpty() || encoded.length > 8192) return null
+
+        val firstPadding = encoded.indexOf('=')
+        val payload = if (firstPadding >= 0) encoded.substring(0, firstPadding) else encoded
+        val padding = encoded.length - payload.length
+        if (firstPadding >= 0 && encoded.substring(firstPadding).any { it != '=' }) return null
+        if (padding > 2 || (padding > 0 && encoded.length % 4 != 0)) return null
+        if (payload.length % 4 == 1) return null
+        if ((padding == 1 && payload.length % 4 != 3) || (padding == 2 && payload.length % 4 != 2)) return null
+
+        val decoded = decodeBase64Payload(payload) ?: return null
+        val candidate = String(decoded, Charsets.UTF_8).reversed().trim()
+        if (!candidate.startsWith("http://", ignoreCase = true) &&
+            !candidate.startsWith("https://", ignoreCase = true)
+        ) return null
+
+        val target = absoluteUrl(candidate, baseUrl) ?: return null
+        val uri = runCatching { URI(target) }.getOrNull() ?: return null
+        if ((!uri.scheme.equals("http", ignoreCase = true) &&
+                !uri.scheme.equals("https", ignoreCase = true)) || uri.host.isNullOrBlank()
+        ) return null
+        return target
+    }
+
+    private fun decodeBase64Payload(payload: String): ByteArray? {
+        val output = ByteArray(payload.length * 3 / 4 + 3)
+        var outputIndex = 0
+        var accumulator = 0
+        var bitCount = 0
+
+        for (character in payload) {
+            val digit = when (character) {
+                in 'A'..'Z' -> character.code - 'A'.code
+                in 'a'..'z' -> character.code - 'a'.code + 26
+                in '0'..'9' -> character.code - '0'.code + 52
+                '+', '-' -> 62
+                '/', '_' -> 63
+                else -> return null
+            }
+            accumulator = (accumulator shl 6) or digit
+            bitCount += 6
+            if (bitCount >= 8) {
+                bitCount -= 8
+                output[outputIndex++] = (accumulator shr bitCount).toByte()
+                accumulator = if (bitCount == 0) 0 else accumulator and ((1 shl bitCount) - 1)
+            }
+        }
+
+        if (bitCount == 6 || accumulator != 0) return null
+        return output.copyOf(outputIndex)
     }
 
     fun qualityFromText(text: String): Int? {
