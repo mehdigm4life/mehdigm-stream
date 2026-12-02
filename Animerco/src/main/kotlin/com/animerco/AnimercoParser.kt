@@ -368,7 +368,8 @@ internal object AnimercoParser {
     }
 
     private fun isEpisodeImageElement(element: Element): Boolean =
-        element.normalName() == "img" || element.normalName() == "source" || element.hasAttr("style") ||
+        element.normalName() == "img" || element.normalName() == "source" ||
+            (element.hasAttr("style") && BACKGROUND_URL.containsMatchIn(element.attr("style"))) ||
             EPISODE_IMAGE_ATTRIBUTES.any(element::hasAttr)
 
     /** Returns the next same-resource archive page, never a neighboring title or episode. */
