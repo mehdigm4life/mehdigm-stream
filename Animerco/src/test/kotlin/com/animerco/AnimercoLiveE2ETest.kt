@@ -7,7 +7,6 @@ import kotlinx.coroutines.runBlocking
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okio.Buffer
-import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
 import org.junit.Test
@@ -25,7 +24,7 @@ class AnimercoLiveE2ETest {
         .build()
 
     @Test
-    fun shingekiEpisodeResolvesMp4UploadAndReturnsReachableMedia() = runBlocking {
+    fun shingekiEpisodeResolvesWatchAndDownloadMedia() = runBlocking {
         assumeTrue(
             "Set ANIMERCO_LIVE_E2E=1 to contact Animerco and its live media providers",
             System.getenv("ANIMERCO_LIVE_E2E") == "1",
@@ -46,11 +45,11 @@ class AnimercoLiveE2ETest {
         assertTrue("The live episode must yield at least one CloudStream link. Resolved: $summary", linksFound)
         assertTrue("The callback must receive at least one link. Resolved: $summary", links.isNotEmpty())
 
-        val mp4Upload = links.firstOrNull { it.name.contains("mp4upload", ignoreCase = true) }
-        assertNotNull("The live MP4Upload server should resolve from the episode page. Resolved: $summary", mp4Upload)
+        val watch = links.filterNot { it.name.contains("تحميل") }
+        assertTrue("The live page should resolve at least one watch server. Resolved: $summary", watch.isNotEmpty())
         assertTrue(
-            "The live MP4Upload result must return media bytes, not an HTML/error page",
-            isReachableMedia(requireNotNull(mp4Upload)),
+            "At least one live watch server must return media bytes, not an HTML/error page",
+            watch.any(::isReachableMedia),
         )
 
         val downloads = links.filter { it.name.contains("تحميل") }

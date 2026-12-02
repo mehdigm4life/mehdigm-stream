@@ -2,12 +2,18 @@ name: Verify Animerco Live Episode
 
 on:
   workflow_dispatch:
+  push:
+    paths:
+      - 'Animerco/src/main/kotlin/com/animerco/**'
+      - 'Animerco/src/test/kotlin/com/animerco/**'
+      - '.github/workflows/verify-animerco-live.yml'
 
 permissions:
   contents: read
 
 jobs:
   verify-live-episode:
+    if: ${{ github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[live-e2e]') }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -25,7 +31,7 @@ jobs:
           chmod +x gradlew
           echo "sdk.dir=$ANDROID_HOME" > local.properties
 
-      - name: Resolve and verify the real episode MP4Upload source
+      - name: Resolve watch and download media from the live episode
         run: ./gradlew :Animerco:testDebugUnitTest --tests 'com.animerco.AnimercoLiveE2ETest' --no-daemon --console=plain
         env:
           ANIMERCO_LIVE_E2E: '1'
