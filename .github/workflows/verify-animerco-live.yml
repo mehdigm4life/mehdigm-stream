@@ -32,6 +32,23 @@ jobs:
           echo "sdk.dir=$ANDROID_HOME" > local.properties
 
       - name: Resolve watch and download media from the live episode
-        run: ./gradlew :Animerco:testDebugUnitTest --tests 'com.animerco.AnimercoLiveE2ETest' --no-daemon --console=plain
+        shell: bash
+        run: |
+          set +e
+          ./gradlew :Animerco:testDebugUnitTest --tests 'com.animerco.AnimercoLiveE2ETest' --no-daemon --console=plain --stacktrace > "$RUNNER_TEMP/animerco-live.log" 2>&1
+          status=$?
+          if [ "$status" -eq 0 ]; then
+            cat "$RUNNER_TEMP/animerco-live.log"
+          else
+            summary=$(grep -Ei '(^e: |error:|assertionerror|expected:|actual:|but was:|failed|failures|what went wrong|execution failed|build failed|task .*failed)' "$RUNNER_TEMP/animerco-live.log" | tail -n 30 | tr '\n' ' ')
+            if [ -z "$summary" ]; then
+              summary=$(tail -n 30 "$RUNNER_TEMP/animerco-live.log" | tr '\n' ' ')
+            fi
+            summary=${summary//'%'/'%25'}
+            summary=${summary//$'\r'/'%0D'}
+            echo "::error title=Animerco live verification failed::$summary"
+            cat "$RUNNER_TEMP/animerco-live.log"
+          fi
+          exit "$status"
         env:
           ANIMERCO_LIVE_E2E: '1'
