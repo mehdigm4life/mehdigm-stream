@@ -18,13 +18,18 @@ class AnimercoMegaServerTest {
         val modern = AnimercoMegaServer.parseMegaEmbedUrl(
             "https://mega.nz/embed/fixtureA1?autoplay=1#$keyToken",
         ) ?: throw AssertionError("Valid Mega embed fixture was not parsed")
+        val filePage = AnimercoMegaServer.parseMegaEmbedUrl(
+            "https://mega.nz/file/fixtureC3#$keyToken",
+        ) ?: throw AssertionError("Valid Mega file-page fixture was not parsed")
         val legacy = AnimercoMegaServer.parseMegaEmbedUrl(
             "https://mega.co.nz/#!fixtureB2!$keyToken",
         ) ?: throw AssertionError("Valid legacy Mega link fixture was not parsed")
 
         assertEquals("fixtureA1", modern.fileId)
+        assertEquals("fixtureC3", filePage.fileId)
         assertEquals("fixtureB2", legacy.fileId)
         assertArrayEquals(deriveExpectedKey(rawKey), modern.aesKey16)
+        assertArrayEquals(deriveExpectedKey(rawKey), filePage.aesKey16)
         assertArrayEquals(deriveExpectedNonce(rawKey), modern.nonce8)
         assertNull(AnimercoMegaServer.parseMegaEmbedUrl("https://notmega.nz/embed/fixtureA1#$keyToken"))
         assertNull(AnimercoMegaServer.parseMegaEmbedUrl("https://mega.nz/embed/fixtureA1#short"))

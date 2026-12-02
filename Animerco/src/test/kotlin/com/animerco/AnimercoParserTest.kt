@@ -449,6 +449,23 @@ class AnimercoParserTest {
     }
 
     @Test
+    fun decodesCountdownDataSafeMegaFileTargetForTheMegaResolver() {
+        val keyToken = Base64.getUrlEncoder().withoutPadding()
+            .encodeToString(ByteArray(32) { index -> (index + 1).toByte() })
+        val target = "https://mega.nz/file/fixtureMega2#$keyToken"
+        val dataSafe = Base64.getEncoder().encodeToString(target.reversed().toByteArray(Charsets.UTF_8))
+        val html = """
+            <span id="counter">3</span>
+            <a id="link" href="#" data-safe="$dataSafe">المتابعة</a>
+        """.trimIndent()
+
+        val targets = AnimercoParser.parseDownloadTargets(html, "https://jet.animerco.org/links/example/")
+
+        assertEquals(listOf(target), targets)
+        assertTrue(AnimercoMegaServer.isMegaEmbedUrl(targets.single()))
+    }
+
+    @Test
     fun parsesMetadataAndQualityLabels() {
         val document = Jsoup.parse(
             """
