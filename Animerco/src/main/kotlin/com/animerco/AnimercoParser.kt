@@ -170,7 +170,7 @@ internal object AnimercoParser {
             val href = anchor.attr("href")
             val url = absoluteUrl(href, baseUrl) ?: continue
             val kind = pageKind(url)
-            if (kind == PageKind.UNKNOWN || isArchiveRoot(url)) continue
+            if (kind == PageKind.UNKNOWN || !isContentDetailUrl(url) || isPaginationAnchor(anchor)) continue
 
             val cardRoot = anchor.closest(
                 "article, .item, .media-block, .poster, .episode, .video, .card, .film-poster, .movie-poster, .anime-card",
@@ -256,7 +256,9 @@ internal object AnimercoParser {
         return document.select("a[href*='/seasons/']")
             .mapNotNull { anchor ->
                 val url = absoluteUrl(anchor.attr("href"), baseUrl) ?: return@mapNotNull null
-                if (pageKind(url) != PageKind.SEASON || isArchiveRoot(url)) return@mapNotNull null
+                if (pageKind(url) != PageKind.SEASON || !isContentDetailUrl(url) || isPaginationAnchor(anchor)) {
+                    return@mapNotNull null
+                }
                 val title = cleanText(anchor.attr("title").ifBlank { anchor.text() })
                     .ifBlank { url.substringAfterLast('/', "Season") }
                 if (isNavigationLabel(title) || !seen.add(url)) return@mapNotNull null
@@ -295,7 +297,7 @@ internal object AnimercoParser {
         val selected = LinkedHashMap<String, Pair<Int, EpisodeRef>>()
         for (anchor in anchors) {
             val url = absoluteUrl(anchor.attr("href"), baseUrl) ?: continue
-            if (pageKind(url) != PageKind.EPISODE || isArchiveRoot(url)) continue
+            if (pageKind(url) != PageKind.EPISODE || !isContentDetailUrl(url) || isPaginationAnchor(anchor)) continue
             if (expectedSeriesSlug != null && !episodeBelongsToSeries(url, expectedSeriesSlug)) continue
 
             val label = sequenceOf(
@@ -838,9 +840,28 @@ internal object AnimercoParser {
         return isNavigationLabel(label) || label.contains("قائمة الحلقات")
     }
 
-    private fun isArchiveRoot(url: String): Boolean {
-        val path = runCatching { URI(url).path }.getOrNull()?.trim('/').orEmpty()
-        return path in setOf("animes", "movies", "episodes", "seasons")
+    /** A catalog card must point to one content slug, not an archive, taxonomy, or page-number URL. */
+    private fun isContentDetailUrl(url: String): Boolean {
+        val kind = pageKind(url)
+        if (kind == PageKind.UNKNOWN) return false
+        val segments = runCatching {
+            URI(url).path.orEmpty().trim('/').split('/').filter(String::isNotBlank)
+        }.getOrNull() ?: return false
+        if (segments.size != 2) return false
+        val slug = segments[1].lowercase(Locale.ROOT)
+        return slug.toIntOrNull() == null && slug !in setOf(
+            "page", "category", "categories", "genre", "genres", "tag", "tags", "archive",
+        )
+    }
+
+    private fun isPaginationAnchor(anchor: Element): Boolean {
+        if (anchor.closest(".pagination, .page-numbers, .nav-links, .wp-pagenavi") != null) return true
+        return anchor.attr("rel").split(Regex("\\s+")).any {
+            it.equals("next", ignoreCase = true) || it.equals("prev", ignoreCase = true)
+        } || anchor.classNames().any {
+            it.equals("page-numbers", ignoreCase = true) ||
+                it.equals("next", ignoreCase = true) || it.equals("prev", ignoreCase = true)
+        }
     }
 
     private fun isNavigationLabel(value: String): Boolean =
