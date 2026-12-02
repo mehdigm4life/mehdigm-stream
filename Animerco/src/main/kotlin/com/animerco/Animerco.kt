@@ -366,7 +366,10 @@ class Animerco : MainAPI() {
                 val emitted = emitTarget(
                     target = target.url,
                     referer = target.referer ?: pageUrl,
-                    label = playerTargetLabel(download.label, target.qualityLabel),
+                    label = playerTargetLabel(
+                        if (download.label.equals("تحميل", ignoreCase = true)) "تحميل" else "تحميل · ${download.label}",
+                        target.qualityLabel,
+                    ),
                     quality = target.quality ?: download.quality,
                     subtitleCallback = subtitleCallback,
                     callback = callback,
@@ -886,7 +889,8 @@ class Animerco : MainAPI() {
         val embedHost = runCatching { URI(embedUrl).host?.lowercase(Locale.ROOT)?.removePrefix("www.") }
             .getOrNull()
             ?: return emptyList()
-        val supportedProvider = setOf("mp4upload.com", "yourupload.com")
+        val isMediafire = embedHost == "mediafire.com" || embedHost.endsWith(".mediafire.com")
+        val supportedProvider = isMediafire || setOf("mp4upload.com", "yourupload.com")
             .any { embedHost == it || embedHost.endsWith(".$it") }
         if (!supportedProvider) return emptyList()
 
@@ -898,13 +902,24 @@ class Animerco : MainAPI() {
             return emptyList()
         }
         val responseUrl = response.url.ifBlank { embedUrl }
-        val providerReferer = originReferer(embedUrl)
-        val providerHeaders = mapOf("Origin" to providerReferer.trimEnd('/'))
         if (!response.isSuccessful) return emptyList()
         if (isExternalUrl(responseUrl) && directMediaType(responseUrl) != null) {
-            return listOf(ResolvedTarget(responseUrl, referer = providerReferer, headers = providerHeaders))
+            return listOf(
+                ResolvedTarget(
+                    responseUrl,
+                    referer = if (isMediafire) embedUrl else originReferer(embedUrl),
+                    headers = if (isMediafire) emptyMap() else mapOf("Origin" to originReferer(embedUrl).trimEnd('/')),
+                ),
+            )
+        }
+        if (isMediafire) {
+            val mediaUrl = AnimercoProviderParser.parseMediafireDownloadUrl(response.text, responseUrl)
+                ?: return emptyList()
+            return listOf(ResolvedTarget(mediaUrl, referer = responseUrl))
         }
 
+        val providerReferer = originReferer(embedUrl)
+        val providerHeaders = mapOf("Origin" to providerReferer.trimEnd('/'))
         return AnimercoParser.parsePlayerTargetDetails(response.text, responseUrl)
             .filter { isExternalUrl(it.url) && directMediaType(it.url) != null }
             .map { target ->
@@ -1054,8 +1069,8 @@ class Animerco : MainAPI() {
 
     companion object {
         private const val BROWSER_UA =
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
-                "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+            "Mozilla/5.0 (Linux; Android 14; K) AppleWebKit/537.36 " +
+                "(KHTML, like Gecko) Chrome/150.0.7871.63 Mobile Safari/537.36"
         private const val PAGE_SIZE_HINT = 20
         private const val MAX_LISTING_PAGES = 40
         private const val MAX_SERIES_PAGES = 100

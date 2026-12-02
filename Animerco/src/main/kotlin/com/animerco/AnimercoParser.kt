@@ -330,33 +330,46 @@ internal object AnimercoParser {
     fun parsePlayerOptions(document: Document, defaultType: String): List<PlayerOption> {
         val options = LinkedHashMap<String, PlayerOption>()
         val selector = "ul.server-list > li > a, li.dooplay_player_option, a.dooplay_player_option, " +
-            ".dooplay_player_option, [data-post][data-nume], #playeroptions [data-embed-url], " +
-            "#playeroptions [data-url], #playeroptions [data-src], .player-options [data-embed-url], " +
+            ".dooplay_player_option, #playeroptions li, #playeroptions [data-nume], " +
+            ".player-options li, .server-list li, .server-tabs li, .servers li, [data-post][data-nume], " +
+            "#playeroptions [data-embed-url], " +
+            "#playeroptions [data-url], #playeroptions [data-src], #playeroptions [data-link], " +
+            "#playeroptions [data-player-url], #playeroptions [data-server-url], " +
+            ".player-options [data-embed-url], .player-options [data-link], .player-options [data-player-url], " +
             ".server-list [data-embed-url], .server-list [data-url], .server-list [data-src], " +
+            ".server-list [data-link], .server-list [data-player-url], .server-tabs [data-link], " +
+            ".server-tabs [data-player-url], .servers [data-link], .servers [data-player-url], " +
+            "[data-nume][data-link], [data-nume][data-player-url], " +
             "#player iframe[src], #player iframe[data-src], #playeroptions iframe[src], " +
             "#playeroptions iframe[data-src], .player-container iframe[src], .video-player iframe[src], " +
             ".player-embed iframe[src], [data-embed-url][data-server]"
         for (element in document.select(selector)) {
-            val candidates = listOfNotNull(
+            val candidateElements = listOfNotNull(
                 element,
                 element.selectFirst(
-                    "[data-post], [data-nume], [data-nonce], [data-embed-url], [data-url], [data-src], " +
-                        "[data-embed], [data-player], iframe[src], iframe[data-src]",
+                    "[data-post], [data-nume], [data-nonce], [data-security], [data-embed-url], [data-player-url], " +
+                        "[data-server-url], [data-link], [data-url], [data-src], [data-embed], [data-player], " +
+                        "iframe[src], iframe[data-src]",
                 ),
                 element.closest("li"),
                 element.parent(),
-                element.closest("[data-post], [data-nume], [data-nonce]"),
-            ).distinct()
+            ) + element.parents().toList()
+            val candidates = candidateElements.distinct()
             fun attr(name: String): String = candidates.firstNotNullOfOrNull { it.attr(name).takeIf(String::isNotBlank) }.orEmpty()
 
             val postId = attr("data-post").ifBlank { attr("data-post-id") }
             val number = attr("data-nume").ifBlank { attr("data-index") }
-            val type = attr("data-type").ifBlank { defaultType }
-            // Animerco now places a short-lived signed player URL directly on each server tab.
-            // Prefer it over the older player_ajax endpoint so mirror links still work when AJAX is blocked.
+            val rawType = attr("data-type").ifBlank { defaultType }
+            // The server controls store their ajax metadata on different ancestors. Older
+            // templates may label a TV episode "episode", while DooPlay expects "tv".
+            val type = if (defaultType.equals("tv", ignoreCase = true) &&
+                rawType.equals("episode", ignoreCase = true)
+            ) "tv" else rawType
+            // Some Animerco templates expose an expiring /player URL directly on each tab.
+            // Read it dynamically; never bake a signed URL into the plugin.
             val directUrl = sequenceOf(
-                "data-embed-url", "data-url", "data-src", "data-embed", "data-href", "data-player", "data-file",
-                "src", "href",
+                "data-embed-url", "data-player-url", "data-server-url", "data-url", "data-src", "data-link",
+                "data-embed", "data-href", "data-player", "data-file", "data-iframe", "src", "href",
             )
                 .mapNotNull { attr(it).takeIf(String::isNotBlank) }
                 .mapNotNull { absoluteUrl(it, document.baseUri().ifBlank { "https://$SITE_HOST/" }) }
@@ -372,13 +385,18 @@ internal object AnimercoParser {
             ).filterNotNull().map(::cleanText).firstOrNull(String::isNotBlank)
                 .orEmpty()
                 .ifBlank { "سيرفر ${number.ifBlank { options.size + 1 }}" }
-            val qualityText = listOf(label, element.selectFirst(".quality")?.text().orEmpty()).joinToString(" ")
+            val qualityText = listOf(
+                label,
+                element.selectFirst(".quality")?.text().orEmpty(),
+                attr("data-quality"),
+            ).joinToString(" ")
             val option = PlayerOption(
                 postId = postId,
                 number = number,
                 type = type,
                 nonce = attr("data-nonce")
                     .ifBlank { attr("data-security") }
+                    .ifBlank { attr("data-token") }
                     .ifBlank { document.selectFirst("[data-nonce]")?.attr("data-nonce").orEmpty() },
                 name = label,
                 quality = qualityFromText(qualityText),
@@ -416,12 +434,15 @@ internal object AnimercoParser {
     fun parseDownloadOptions(document: Document, baseUrl: String): List<DownloadOption> {
         val seen = HashSet<String>()
         val anchors = document.select(
-            "a[href*='/download/start/'], a[data-href*='/download/start/'], a[href*='/links/'], " +
-                "a[data-href*='/links/'], a.download-link, a[href*='/download/'], a[data-href*='/download/']"
+            "a[href*='/download/start/'], a[data-href*='/download/start/'], a[data-link*='/download/start/'], " +
+                "a[href*='/links/'], a[data-href*='/links/'], a[data-link*='/links/'], " +
+                "a.download-link, a[href*='/download/'], a[data-href*='/download/'], a[data-link*='/download/']"
         )
         return anchors.mapNotNull { anchor ->
-            val url = absoluteUrl(anchor.attr("href").ifBlank { anchor.attr("data-href") }, baseUrl)
-                ?: return@mapNotNull null
+            val rawUrl = sequenceOf("href", "data-href", "data-link", "data-url", "data-download")
+                .mapNotNull { anchor.attr(it).takeIf(String::isNotBlank) }
+                .firstOrNull()
+            val url = absoluteUrl(rawUrl, baseUrl) ?: return@mapNotNull null
             if (!seen.add(url)) return@mapNotNull null
             val cells = anchor.closest("tr")?.select("td").orEmpty()
             val server = cells.getOrNull(1)?.let { cell ->
@@ -482,11 +503,15 @@ internal object AnimercoParser {
         val candidates = LinkedHashSet<String>()
 
         document.select(
-            "iframe[src], iframe[data-src], iframe[data-lazy-src], iframe[data-url], " +
+            "iframe[src], iframe[data-src], iframe[data-lazy-src], iframe[data-url], iframe[data-link], " +
                 "video[src], video[data-src], video[data-lazy-src], source[src], source[data-src], " +
-                "[data-embed], [data-player], [data-file]",
+                "[data-embed-url], [data-player-url], [data-server-url], [data-embed], [data-player], " +
+                "[data-link], [data-url], [data-file], [data-iframe]",
         ).forEach { element ->
-            for (attribute in listOf("src", "data-src", "data-lazy-src", "data-url", "data-embed", "data-player", "data-file")) {
+            for (attribute in listOf(
+                "src", "data-src", "data-lazy-src", "data-url", "data-link", "data-embed-url",
+                "data-player-url", "data-server-url", "data-embed", "data-player", "data-file", "data-iframe",
+            )) {
                 absoluteUrl(element.attr(attribute), baseUrl)?.let(candidates::add)
             }
         }
@@ -561,8 +586,8 @@ internal object AnimercoParser {
 
         document.select(
             "iframe[src], iframe[data-src], iframe[data-lazy-src], video[src], video[data-src], " +
-                "source[src], source[data-src], meta[http-equiv=refresh], [data-url], [data-href], " +
-                "[data-download], [data-file], form[action], " +
+                "source[src], source[data-src], meta[http-equiv=refresh], [data-url], [data-href], [data-link], " +
+                "[data-player-url], [data-server-url], [data-download], [data-file], form[action], " +
                 "a[href*='/download/'], a[href*='/links/'], a[data-href*='/download/'], a[data-href*='/links/']",
         ).forEach { element ->
             if (element.normalName() == "meta") {
@@ -570,7 +595,10 @@ internal object AnimercoParser {
                     ?.let { absoluteUrl(it, baseUrl) }
                     ?.let(candidates::add)
             } else {
-                for (attribute in listOf("src", "data-src", "data-lazy-src", "data-url", "data-href", "data-download", "data-file", "action")) {
+                for (attribute in listOf(
+                    "src", "data-src", "data-lazy-src", "data-url", "data-href", "data-link", "data-player-url",
+                    "data-server-url", "data-download", "data-file", "action",
+                )) {
                     absoluteUrl(element.attr(attribute), baseUrl)?.let(candidates::add)
                 }
             }
@@ -589,6 +617,11 @@ internal object AnimercoParser {
             if (isContinueLink || path.contains("/download/", ignoreCase = true) ||
                 path.contains("/links/", ignoreCase = true) || (isExternalToSite(url) && looksLikeMediaPath(url))
             ) candidates.add(url)
+        }
+
+        // Animerco's countdown page stores its destination as Base64(reversed URL) in data-safe.
+        document.select("[data-safe]").forEach { element ->
+            decodeSafeTarget(element.attr("data-safe"), baseUrl)?.let(candidates::add)
         }
 
         val scriptText = buildString {
@@ -615,6 +648,60 @@ internal object AnimercoParser {
             }
         }
         return candidates.toList()
+    }
+
+    private fun decodeSafeTarget(encodedValue: String, baseUrl: String): String? {
+        val encoded = encodedValue.filterNot { it.isWhitespace() }
+        if (encoded.isEmpty() || encoded.length > 8192) return null
+
+        val firstPadding = encoded.indexOf('=')
+        val payload = if (firstPadding >= 0) encoded.substring(0, firstPadding) else encoded
+        val padding = encoded.length - payload.length
+        if (firstPadding >= 0 && encoded.substring(firstPadding).any { it != '=' }) return null
+        if (padding > 2 || (padding > 0 && encoded.length % 4 != 0)) return null
+        if (payload.length % 4 == 1) return null
+        if ((padding == 1 && payload.length % 4 != 3) || (padding == 2 && payload.length % 4 != 2)) return null
+
+        val decoded = decodeBase64Payload(payload) ?: return null
+        val candidate = String(decoded, Charsets.UTF_8).reversed().trim()
+        if (!candidate.startsWith("http://", ignoreCase = true) &&
+            !candidate.startsWith("https://", ignoreCase = true)
+        ) return null
+
+        val target = absoluteUrl(candidate, baseUrl) ?: return null
+        val uri = runCatching { URI(target) }.getOrNull() ?: return null
+        if ((!uri.scheme.equals("http", ignoreCase = true) &&
+                !uri.scheme.equals("https", ignoreCase = true)) || uri.host.isNullOrBlank()
+        ) return null
+        return target
+    }
+
+    private fun decodeBase64Payload(payload: String): ByteArray? {
+        val output = ByteArray(payload.length * 3 / 4 + 3)
+        var outputIndex = 0
+        var accumulator = 0
+        var bitCount = 0
+
+        for (character in payload) {
+            val digit = when (character) {
+                in 'A'..'Z' -> character.code - 'A'.code
+                in 'a'..'z' -> character.code - 'a'.code + 26
+                in '0'..'9' -> character.code - '0'.code + 52
+                '+', '-' -> 62
+                '/', '_' -> 63
+                else -> return null
+            }
+            accumulator = (accumulator shl 6) or digit
+            bitCount += 6
+            if (bitCount >= 8) {
+                bitCount -= 8
+                output[outputIndex++] = (accumulator shr bitCount).toByte()
+                accumulator = if (bitCount == 0) 0 else accumulator and ((1 shl bitCount) - 1)
+            }
+        }
+
+        if (bitCount == 6 || accumulator != 0) return null
+        return output.copyOf(outputIndex)
     }
 
     fun qualityFromText(text: String): Int? {

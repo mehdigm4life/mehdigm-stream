@@ -1,0 +1,112 @@
+name: Verify Animerco Live Episode
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'Animerco/src/main/kotlin/com/animerco/**'
+      - 'Animerco/src/test/kotlin/com/animerco/**'
+      - '.github/workflows/verify-animerco-live.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  verify-live-episode:
+    if: ${{ github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[live-e2e]') }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+
+      - name: Configure Android SDK
+        run: |
+          chmod +x gradlew
+          echo "sdk.dir=$ANDROID_HOME" > local.properties
+
+      - name: Resolve watch and download media from the live episode
+        shell: bash
+        run: |
+          set +e
+          ./gradlew :Animerco:testDebugUnitTest --tests 'com.animerco.AnimercoLiveE2ETest' --no-daemon --console=plain --stacktrace > "$RUNNER_TEMP/animerco-live.log" 2>&1
+          status=$?
+          if [ "$status" -eq 0 ]; then
+            cat "$RUNNER_TEMP/animerco-live.log"
+            report_summary=$(python3 - <<'PY'
+          import glob, xml.etree.ElementTree as ET
+          total = passed = skipped = failed = 0
+          details = []
+          for path in glob.glob('Animerco/build/test-results/testDebugUnitTest/TEST-*.xml'):
+              try:
+                  root = ET.parse(path).getroot()
+              except (OSError, ET.ParseError):
+                  continue
+              for case in root.iter('testcase'):
+                  total += 1
+                  skip = case.find('skipped')
+                  failure = case.find('failure')
+                  if failure is None:
+                      failure = case.find('error')
+                  if skip is not None:
+                      skipped += 1
+                      details.append(f"{case.get('name')}: skipped ({skip.get('message') or skip.text or ''})")
+                  elif failure is not None:
+                      failed += 1
+                      details.append(f"{case.get('name')}: failed")
+                  else:
+                      passed += 1
+          print(f"JUnit result: total={total}, passed={passed}, skipped={skipped}, failed={failed}")
+          for detail in details:
+              print(detail[:1200])
+          if total == 0 or passed != total or skipped or failed:
+              raise SystemExit(1)
+          PY
+          )
+            report_status=$?
+            summary_line=$(printf '%s' "$report_summary" | tr '\n' ' ')
+            summary_line=${summary_line//'%'/'%25'}
+            summary_line=${summary_line//$'\r'/'%0D'}
+            printf '%s\n' "$report_summary" >> "$GITHUB_STEP_SUMMARY"
+            if [ "$report_status" -ne 0 ]; then
+              echo "::error title=Animerco live verification did not pass::$summary_line"
+              exit 1
+            fi
+            echo "::notice title=Animerco live-test outcome::$summary_line"
+          else
+            summary=$(grep -Ei '(^e: |error:|assertionerror|expected:|actual:|but was:|failed|failures|what went wrong|execution failed|build failed|task .*failed)' "$RUNNER_TEMP/animerco-live.log" | tail -n 30 | tr '\n' ' ')
+            report_summary=$(python3 - <<'PY'
+          import glob, re, xml.etree.ElementTree as ET
+          for path in glob.glob('Animerco/build/test-results/testDebugUnitTest/TEST-*.xml'):
+              try:
+                  root = ET.parse(path).getroot()
+              except (OSError, ET.ParseError):
+                  continue
+              for case in root.iter('testcase'):
+                  failure = case.find('failure')
+                  if failure is None:
+                      failure = case.find('error')
+                  if failure is None:
+                      continue
+                  details = re.sub(r'\s+', ' ', (failure.get('message') or failure.text or '')).strip()
+                  print(f"{case.get('name')}: {details[:2500]}")
+          PY
+          )
+            summary="$summary $report_summary"
+            if [ -z "$summary" ]; then
+              summary=$(tail -n 30 "$RUNNER_TEMP/animerco-live.log" | tr '\n' ' ')
+            fi
+            summary=${summary//'%'/'%25'}
+            summary=${summary//$'\r'/'%0D'}
+            echo "::error title=Animerco live verification failed::$summary"
+            cat "$RUNNER_TEMP/animerco-live.log"
+          fi
+          exit "$status"
+        env:
+          ANIMERCO_LIVE_E2E: '1'

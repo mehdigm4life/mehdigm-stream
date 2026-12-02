@@ -1,9 +1,12 @@
+import org.gradle.api.artifacts.ExternalModuleDependency
+import org.gradle.api.artifacts.FileCollectionDependency
+
 plugins {
     id("com.android.library")
     id("org.jetbrains.kotlin.android")
 }
 
-version = 6
+version = 9
 
 cloudstream {
     description = "أنيمركو — مشاهدة وتحميل الأنمي والأفلام المترجمة مع المواسم والحلقات وجميع السيرفرات المتاحة."
@@ -45,10 +48,19 @@ android {
 
 dependencies {
     val cloudstream by configurations
+    val compileOnly by configurations
     val testImplementation by configurations
     implementation("com.google.android.material:material:1.13.0")
     implementation("androidx.browser:browser:1.9.0")
     implementation("androidx.room:room-ktx:2.8.0")
     cloudstream("com.lagradost:cloudstream3:pre-release")
+    compileOnly.dependencies.withType<FileCollectionDependency>().all {
+        testImplementation(files)
+    }
+    compileOnly.dependencies.withType<ExternalModuleDependency>().all {
+        if (!(group == "com.lagradost" && name == "cloudstream3")) {
+            testImplementation("$group:$name:${version.orEmpty()}")
+        }
+    }
     testImplementation("junit:junit:4.13.2")
 }

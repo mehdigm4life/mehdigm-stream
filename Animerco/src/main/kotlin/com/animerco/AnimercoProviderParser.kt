@@ -19,6 +19,9 @@ internal object AnimercoProviderParser {
         """(?is)\bplayer\s*\.\s*src\s*\(\s*\[\s*\{\s*src\s*:\s*(["'])([^"']+)\1""",
     )
     private val fileIdPath = Regex("""^/file/d/([A-Za-z0-9_-]+)(?:/|$)""")
+    private val mediafireDirectUrl = Regex(
+        """(?i)(?:https?:)?//download\d+\.mediafire\.com/[^\s"'<>\\]+""",
+    )
     private val confirmationToken = Regex(
         """(?i)(?:[?&]confirm=|["']confirm["']\s*:\s*["'])([A-Za-z0-9_-]+)""",
     )
@@ -38,6 +41,11 @@ internal object AnimercoProviderParser {
         sourceField.findAll(content).map { it.groupValues[2] }.forEach(candidates::add)
         return candidates.firstNotNullOfOrNull { candidate -> absoluteMediaUrl(candidate, baseUrl) }
     }
+
+    fun parseMediafireDownloadUrl(html: String, baseUrl: String): String? =
+        mediafireDirectUrl.findAll(normalize(html))
+            .mapNotNull { match -> absoluteMediaUrl(match.value, baseUrl) }
+            .firstOrNull()
 
     fun googleDriveFileId(url: String): String? = runCatching {
         val uri = URI(url)
