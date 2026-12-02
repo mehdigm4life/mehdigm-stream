@@ -65,13 +65,20 @@ jobs:
           print(f"JUnit result: total={total}, passed={passed}, skipped={skipped}, failed={failed}")
           for detail in details:
               print(detail[:1200])
+          if total == 0 or passed != total or skipped or failed:
+              raise SystemExit(1)
           PY
           )
+            report_status=$?
             summary_line=$(printf '%s' "$report_summary" | tr '\n' ' ')
             summary_line=${summary_line//'%'/'%25'}
             summary_line=${summary_line//$'\r'/'%0D'}
-            echo "::notice title=Animerco live-test outcome::$summary_line"
             printf '%s\n' "$report_summary" >> "$GITHUB_STEP_SUMMARY"
+            if [ "$report_status" -ne 0 ]; then
+              echo "::error title=Animerco live verification did not pass::$summary_line"
+              exit 1
+            fi
+            echo "::notice title=Animerco live-test outcome::$summary_line"
           else
             summary=$(grep -Ei '(^e: |error:|assertionerror|expected:|actual:|but was:|failed|failures|what went wrong|execution failed|build failed|task .*failed)' "$RUNNER_TEMP/animerco-live.log" | tail -n 30 | tr '\n' ' ')
             report_summary=$(python3 - <<'PY'

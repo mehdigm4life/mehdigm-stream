@@ -115,8 +115,10 @@ class AnimercoLiveE2ETest {
             val cloudflareChallenge = response.header("cf-mitigated").equals("challenge", ignoreCase = true) ||
                 body.contains("Just a moment...", ignoreCase = true)
             if (cloudflareChallenge) {
-                println("[Animerco E2E] skipped: Cloudflare challenged the GitHub Actions runner before the episode page could be tested")
-                assumeTrue("The live site blocks the CI runner with a Cloudflare challenge", false)
+                val message =
+                    "Live Animerco verification is inconclusive: Cloudflare challenged the GitHub Actions runner before the episode page could be tested"
+                println("[Animerco E2E] $message")
+                throw AssertionError(message)
             }
             assertTrue("Direct live episode request failed: HTTP ${response.code}; bytes=${body.length}", response.isSuccessful)
             body
