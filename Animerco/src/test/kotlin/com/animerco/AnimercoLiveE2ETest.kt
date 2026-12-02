@@ -87,7 +87,8 @@ class AnimercoLiveE2ETest {
 
             val path = runCatching { URI(link.url).path.orEmpty().lowercase() }.getOrDefault("")
             when {
-                link.type == ExtractorLinkType.M3U8 || mime.contains("mpegurl") -> prefix.startsWith("#extm3u")
+                link.type.equals("M3U8", ignoreCase = true) || mime.contains("mpegurl") || path.endsWith(".m3u8") ->
+                    prefix.startsWith("#extm3u")
                 else -> mime.startsWith("video/") || mime.contains("application/mp4") ||
                     mime.contains("octet-stream") || path.endsWith(".mp4") || path.endsWith(".mkv")
             }
