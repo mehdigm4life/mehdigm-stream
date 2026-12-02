@@ -179,6 +179,7 @@ class AnimercoParserTest {
         val episodes = AnimercoParser.parseEpisodes(document, seasonUrl, 1)
 
         assertEquals(listOf(5, 6, 8), episodes.map { it.number })
+        assertEquals(listOf("الحلقة 5", "الحلقة 6", "الحلقة 8"), episodes.map { it.title })
         assertEquals(
             listOf(
                 "https://jet.animerco.org/covers/shingeki-episode-5.jpg",
