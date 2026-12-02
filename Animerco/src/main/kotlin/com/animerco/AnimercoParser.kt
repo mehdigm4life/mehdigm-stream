@@ -350,7 +350,7 @@ internal object AnimercoParser {
             ?: return false
         val episodeSlug = pathSegments.getOrNull(1)?.lowercase(Locale.ROOT) ?: return false
         return episodeSlug == seriesSlug || episodeSlug.startsWith("$seriesSlug-") ||
-            episodeSlug.startsWith("$seriesSlug_")
+            episodeSlug.startsWith("${seriesSlug}_")
     }
 
     /** Only inspect image-bearing elements inside one episode card; a link's data-url is not a poster. */
