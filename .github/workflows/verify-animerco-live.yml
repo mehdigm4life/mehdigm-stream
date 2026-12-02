@@ -41,6 +41,24 @@ jobs:
             cat "$RUNNER_TEMP/animerco-live.log"
           else
             summary=$(grep -Ei '(^e: |error:|assertionerror|expected:|actual:|but was:|failed|failures|what went wrong|execution failed|build failed|task .*failed)' "$RUNNER_TEMP/animerco-live.log" | tail -n 30 | tr '\n' ' ')
+            report_summary=$(python3 - <<'PY'
+          import glob, re, xml.etree.ElementTree as ET
+          for path in glob.glob('Animerco/build/test-results/testDebugUnitTest/TEST-*.xml'):
+              try:
+                  root = ET.parse(path).getroot()
+              except (OSError, ET.ParseError):
+                  continue
+              for case in root.iter('testcase'):
+                  failure = case.find('failure')
+                  if failure is None:
+                      failure = case.find('error')
+                  if failure is None:
+                      continue
+                  details = re.sub(r'\s+', ' ', (failure.get('message') or failure.text or '')).strip()
+                  print(f"{case.get('name')}: {details[:2500]}")
+          PY
+          )
+            summary="$summary $report_summary"
             if [ -z "$summary" ]; then
               summary=$(tail -n 30 "$RUNNER_TEMP/animerco-live.log" | tr '\n' ' ')
             fi
