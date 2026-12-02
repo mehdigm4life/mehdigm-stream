@@ -428,6 +428,39 @@ class AnimercoParserTest {
     }
 
     @Test
+    fun parsesAnimercoEpisodeServerTabsWithSignedPlayerAndAjaxFallbackMetadata() {
+        val serverNames = listOf("google FHD", "mega FHD", "sfastwish FHD", "mp4upload FHD")
+        val document = Jsoup.parse(
+            buildString {
+                append("<div class=\"player-options servers\"><ul class=\"server-list\">")
+                serverNames.forEachIndexed { index, name ->
+                    val number = index + 1
+                    append(
+                        """
+                        <li><a class="btn small option"
+                          data-embed-exp="fixture-expiry"
+                          data-embed-url="/player/server-$number?exp=1&amp;pnonce=fixture&amp;sig=fixture"
+                          data-nonce="fixture-nonce" data-post="12345" data-nume="$number" data-type="tv">
+                          <span class="server">$name</span>
+                        </a></li>
+                        """.trimIndent(),
+                    )
+                }
+                append("</ul></div>")
+            },
+            "${baseUrl}episodes/shingeki-no-kyojin-الحلقة-1/",
+        )
+
+        val players = AnimercoParser.parsePlayerOptions(document, "tv")
+
+        assertEquals(serverNames, players.map { it.name })
+        assertEquals((1..4).map { it.toString() }, players.map { it.number })
+        assertTrue(players.all { it.postId == "12345" && it.type == "tv" && it.nonce == "fixture-nonce" })
+        assertTrue(players.all { it.directUrl?.startsWith("${baseUrl}player/server-") == true })
+        assertTrue(players.all { it.directUrl?.contains("pnonce=fixture&sig=fixture") == true })
+    }
+
+    @Test
     fun findsNestedEmbedUrlsOnDooPlayListItemsWithoutPostAttributes() {
         val document = Jsoup.parse(
             """

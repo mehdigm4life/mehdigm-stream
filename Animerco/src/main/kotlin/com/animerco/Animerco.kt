@@ -316,12 +316,10 @@ class Animerco : MainAPI() {
         val emittedKeys = HashSet<String>()
         var found = false
 
-        for (option in playerOptions) {
-            val rawTarget = option.directUrl ?: getPlayerAjaxUrl(option, pageUrl)
-            if (rawTarget == null) {
-                Log.i(LOG_TAG, "No target for server '${option.name}'")
-                continue
-            }
+        suspend fun resolveAndEmitOptionTarget(
+            option: AnimercoParser.PlayerOption,
+            rawTarget: String,
+        ): Boolean {
             val targetHost = runCatching { URI(rawTarget).host.orEmpty() }.getOrDefault("unknown")
             Log.i(LOG_TAG, "Server '${option.name}' target host=$targetHost")
             val targets = when {
@@ -330,6 +328,7 @@ class Animerco : MainAPI() {
                 isInternalAnimercoUrl(rawTarget) && !looksLikeDirectMedia(rawTarget) -> emptyList()
                 else -> listOf(ResolvedTarget(rawTarget))
             }
+            var emittedAny = false
             for (target in targets) {
                 val emitted = emitTarget(
                     target = target.url,
@@ -341,8 +340,33 @@ class Animerco : MainAPI() {
                     emittedKeys = emittedKeys,
                     extraHeaders = target.headers,
                 )
-                if (emitted) found = true
+                if (emitted) {
+                    found = true
+                    emittedAny = true
+                }
             }
+            return emittedAny
+        }
+
+        for (option in playerOptions) {
+            val directTarget = option.directUrl
+            if (directTarget != null && resolveAndEmitOptionTarget(option, directTarget)) continue
+
+            // Current Animerco episode tabs expose both a time-limited signed /player URL and
+            // DooPlay's AJAX metadata. If the signed URL has expired or cannot be resolved,
+            // retry through player_ajax before reporting that this episode has no links.
+            if (option.postId.isBlank() || option.number.isBlank()) {
+                if (directTarget == null) Log.i(LOG_TAG, "No target for server '${option.name}'")
+                continue
+            }
+            val ajaxTarget = getPlayerAjaxUrl(option, pageUrl)
+            if (ajaxTarget == null) {
+                if (directTarget == null) Log.i(LOG_TAG, "No target for server '${option.name}'")
+                continue
+            }
+            if (ajaxTarget == directTarget) continue
+            Log.i(LOG_TAG, "Retrying server '${option.name}' through player_ajax after direct target did not resolve")
+            resolveAndEmitOptionTarget(option, ajaxTarget)
         }
 
         // Some episode templates expose the active iframe/player only in the page container,
