@@ -39,6 +39,39 @@ jobs:
           status=$?
           if [ "$status" -eq 0 ]; then
             cat "$RUNNER_TEMP/animerco-live.log"
+            report_summary=$(python3 - <<'PY'
+          import glob, xml.etree.ElementTree as ET
+          total = passed = skipped = failed = 0
+          details = []
+          for path in glob.glob('Animerco/build/test-results/testDebugUnitTest/TEST-*.xml'):
+              try:
+                  root = ET.parse(path).getroot()
+              except (OSError, ET.ParseError):
+                  continue
+              for case in root.iter('testcase'):
+                  total += 1
+                  skip = case.find('skipped')
+                  failure = case.find('failure')
+                  if failure is None:
+                      failure = case.find('error')
+                  if skip is not None:
+                      skipped += 1
+                      details.append(f"{case.get('name')}: skipped ({skip.get('message') or skip.text or ''})")
+                  elif failure is not None:
+                      failed += 1
+                      details.append(f"{case.get('name')}: failed")
+                  else:
+                      passed += 1
+          print(f"JUnit result: total={total}, passed={passed}, skipped={skipped}, failed={failed}")
+          for detail in details:
+              print(detail[:1200])
+          PY
+          )
+            summary_line=$(printf '%s' "$report_summary" | tr '\n' ' ')
+            summary_line=${summary_line//'%'/'%25'}
+            summary_line=${summary_line//$'\r'/'%0D'}
+            echo "::notice title=Animerco live-test outcome::$summary_line"
+            printf '%s\n' "$report_summary" >> "$GITHUB_STEP_SUMMARY"
           else
             summary=$(grep -Ei '(^e: |error:|assertionerror|expected:|actual:|but was:|failed|failures|what went wrong|execution failed|build failed|task .*failed)' "$RUNNER_TEMP/animerco-live.log" | tail -n 30 | tr '\n' ' ')
             report_summary=$(python3 - <<'PY'
