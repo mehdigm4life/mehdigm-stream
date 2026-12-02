@@ -5,6 +5,7 @@ import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import kotlinx.coroutines.runBlocking
 import okhttp3.OkHttpClient
+import org.jsoup.Jsoup
 import okhttp3.Request
 import okio.Buffer
 import org.junit.Assert.assertTrue
@@ -32,6 +33,15 @@ class AnimercoLiveE2ETest {
 
         val episodeUrl =
             "https://jet.animerco.org/episodes/shingeki-no-kyojin-%D8%A7%D9%84%D8%AD%D9%84%D9%82%D8%A9-1/"
+        val page = fetchEpisodePage(episodeUrl)
+        val document = Jsoup.parse(page, episodeUrl)
+        val pageServers = AnimercoParser.parsePlayerOptions(document, "tv")
+        val pageDownloads = AnimercoParser.parseDownloadOptions(document, episodeUrl)
+        val pageSummary = "servers=${pageServers.joinToString { "${it.name}[direct=${it.directUrl != null}, ajax=${it.postId.isNotBlank() && it.number.isNotBlank()}]" }}; downloads=${pageDownloads.map { it.label }}"
+        println("[Animerco E2E] pageBytes=${page.length}; $pageSummary")
+        assertTrue("The live episode HTML should expose player server data. $pageSummary", pageServers.isNotEmpty())
+        assertTrue("The live episode HTML should expose download rows. $pageSummary", pageDownloads.isNotEmpty())
+
         val links = ArrayList<ExtractorLink>()
         val linksFound = Animerco().loadLinks(
             data = episodeUrl,
@@ -42,8 +52,8 @@ class AnimercoLiveE2ETest {
         val summary = links.distinctBy { it.name to host(it.url) }
             .joinToString { "${it.name} (${host(it.url)})" }
 
-        assertTrue("The live episode must yield at least one CloudStream link. Resolved: $summary", linksFound)
-        assertTrue("The callback must receive at least one link. Resolved: $summary", links.isNotEmpty())
+        assertTrue("The live episode must yield at least one CloudStream link. Resolved: $summary; $pageSummary", linksFound)
+        assertTrue("The callback must receive at least one link. Resolved: $summary; $pageSummary", links.isNotEmpty())
 
         val watch = links.filterNot { it.name.contains("تحميل") }
         assertTrue("The live page should resolve at least one watch server. Resolved: $summary", watch.isNotEmpty())
@@ -93,6 +103,25 @@ class AnimercoLiveE2ETest {
             }
         }
     }.getOrDefault(false)
+
+    private fun fetchEpisodePage(url: String): String {
+        val request = Request.Builder()
+            .url(url)
+            .get()
+            .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36")
+            .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+            .header("Accept-Language", "ar,en-US;q=0.9,en;q=0.8")
+            .header("Referer", "https://jet.animerco.org/")
+            .build()
+        return client.newCall(request).execute().use { response ->
+            val body = response.body?.string().orEmpty()
+            assertTrue(
+                "Direct live episode request failed: HTTP ${response.code}; Cloudflare challenge=${response.header("cf-mitigated") == "challenge"}; bytes=${body.length}",
+                response.isSuccessful,
+            )
+            body
+        }
+    }
 
     private fun host(url: String): String =
         runCatching { URI(url).host.orEmpty().lowercase() }.getOrDefault("unknown host")
