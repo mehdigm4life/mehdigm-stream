@@ -46,6 +46,58 @@ class AnimercoParserTest {
     }
 
     @Test
+    fun catalogCardsIgnoreSectionAndPaginationLinks() {
+        val document = Jsoup.parse(
+            """
+            <main>
+              <section class="latest-episodes">
+                <a href="/episodes/fool-night-episode-12/" title="Fool Night Episode 12">
+                  <img data-src="/covers/fool-night-12.jpg"><h3>Fool Night Episode 12</h3>
+                </a>
+                <nav class="pagination">
+                  <a class="page-numbers" href="/episodes/page/2/">2</a>
+                  <a class="page-numbers" href="/episodes/page/3/">3</a>
+                  <a href="/episodes/4/" title="4">4</a>
+                </nav>
+                <a href="/episodes/5/" title="5">5</a>
+              </section>
+              <section class="anime-catalog">
+                <a href="/animes/fool-night/" title="Fool Night">
+                  <img data-src="/covers/fool-night.jpg"><h3>Fool Night</h3>
+                </a>
+                <a href="/animes/page/4/" title="4"><h3>4</h3></a>
+                <a href="/animes/category/action/" title="Action category"><h3>Action category</h3></a>
+                <a href="/animes/" title="All anime"><h3>All anime</h3></a>
+              </section>
+              <section class="movie-catalog">
+                <a href="/movies/example-film/" title="Example Film">
+                  <img data-src="/covers/example-film.jpg"><h3>Example Film</h3>
+                </a>
+                <a class="page-numbers" href="/movies/page/2/">2</a>
+                <a href="/movies/genre/animation/" title="Animation category"><h3>Animation category</h3></a>
+              </section>
+            </main>
+            """.trimIndent(),
+            baseUrl,
+        )
+
+        val cards = AnimercoParser.parseCatalogCards(document, baseUrl)
+
+        assertEquals(
+            listOf("Fool Night Episode 12", "Fool Night", "Example Film"),
+            cards.map { it.title },
+        )
+        assertEquals(
+            listOf(
+                AnimercoParser.PageKind.EPISODE,
+                AnimercoParser.PageKind.ANIME,
+                AnimercoParser.PageKind.MOVIE,
+            ),
+            cards.map { it.kind },
+        )
+    }
+
+    @Test
     fun catalogCardsResolveLazySrcsetAndCssBackgroundPosters() {
         val document = Jsoup.parse(
             """
