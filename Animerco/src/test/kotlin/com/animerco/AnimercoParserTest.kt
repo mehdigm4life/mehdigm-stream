@@ -150,6 +150,10 @@ class AnimercoParserTest {
                   <div class="poster"><img data-original="/covers/shingeki-episode-6.jpg"></div>
                 </li>
                 <li class="episode">
+                  <a href="/episodes/shingeki-no-kyojin-episode-8/"><h3>الحلقة 8</h3></a>
+                  <div class="poster" style="background-image: url('/covers/shingeki-episode-8.jpg')"></div>
+                </li>
+                <li class="episode">
                   <a href="/episodes/shingeki-no-kyojin-season-2-episode-1/">
                     <h3>الموسم 2 الحلقة 1</h3>
                   </a>
@@ -174,11 +178,12 @@ class AnimercoParserTest {
 
         val episodes = AnimercoParser.parseEpisodes(document, seasonUrl, 1)
 
-        assertEquals(listOf(5, 6), episodes.map { it.number })
+        assertEquals(listOf(5, 6, 8), episodes.map { it.number })
         assertEquals(
             listOf(
                 "https://jet.animerco.org/covers/shingeki-episode-5.jpg",
                 "https://jet.animerco.org/covers/shingeki-episode-6.jpg",
+                "https://jet.animerco.org/covers/shingeki-episode-8.jpg",
             ),
             episodes.map { it.poster },
         )
