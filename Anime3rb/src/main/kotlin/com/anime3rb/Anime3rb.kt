@@ -44,6 +44,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import okhttp3.Headers
 import org.json.JSONTokener
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
@@ -102,10 +103,9 @@ class Anime3rb(private val context: android.content.Context) : MainAPI() {
             savedCookies.takeIf(String::isNotBlank)?.let { put("Cookie", it) }
         }
 
-    private fun responseHeader(headers: Map<String, String>, name: String): String? =
-        headers.entries.firstOrNull { it.key.equals(name, ignoreCase = true) }?.value
+    private fun responseHeader(headers: Headers, name: String): String? = headers[name]
 
-    private fun rememberResponseCookies(headers: Map<String, String>) {
+    private fun rememberResponseCookies(headers: Headers) {
         savedCookies = Anime3rbParser.mergeCookieHeader(
             savedCookies,
             responseHeader(headers, "set-cookie"),
