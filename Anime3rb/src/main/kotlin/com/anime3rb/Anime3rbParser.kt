@@ -7,6 +7,7 @@ import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 import org.jsoup.parser.Parser
 import java.net.URI
+import java.net.URLEncoder
 import java.util.Locale
 
 internal data class Anime3rbEpisodeInfo(
@@ -14,6 +15,13 @@ internal data class Anime3rbEpisodeInfo(
     val name: String,
     val number: Int?,
     val posterUrl: String?,
+)
+
+internal data class Anime3rbSearchResultInfo(
+    val title: String,
+    val url: String,
+    val posterUrl: String?,
+    val typeText: String,
 )
 
 internal data class Anime3rbMediaSource(
@@ -77,17 +85,13 @@ internal object Anime3rbParser {
             .takeIf(String::isNotBlank)
     }
 
-    fun mergeCookieHeader(existing: String?, setCookieHeader: String?): String? {
+    fun mergeCookieHeader(existing: String?, setCookieHeader: String?): String? =
+        mergeRequestCookieHeader(existing, cookieHeaderFromSetCookie(setCookieHeader))
+
+    /** Merge a Cookie request-header value, such as the one returned by Android's CookieManager. */
+    fun mergeRequestCookieHeader(existing: String?, requestCookieHeader: String?): String? {
         val cookies = LinkedHashMap<String, String>()
-        existing.orEmpty().split(';').forEach { pair ->
-            val equals = pair.indexOf('=')
-            if (equals > 0) {
-                val name = pair.substring(0, equals).trim()
-                val value = pair.substring(equals + 1).trim()
-                if (name.isNotBlank() && value.isNotBlank()) cookies[name] = value
-            }
-        }
-        cookieHeaderFromSetCookie(setCookieHeader).orEmpty().split(';').forEach { pair ->
+        (existing.orEmpty() + ";" + requestCookieHeader.orEmpty()).split(';').forEach { pair ->
             val equals = pair.indexOf('=')
             if (equals > 0) {
                 val name = pair.substring(0, equals).trim()
@@ -97,6 +101,104 @@ internal object Anime3rbParser {
         }
         return cookies.entries.joinToString("; ") { (name, value) -> "$name=$value" }
             .takeIf(String::isNotBlank)
+    }
+
+    fun searchPageUrl(query: String, baseUrl: String = SITE_URL): String =
+        "${baseUrl.trimEnd('/')}/search?q=${URLEncoder.encode(query, "UTF-8")}"
+
+    fun isCloudflareChallenge(code: Int, body: String, cfMitigatedHeader: String? = null): Boolean {
+        if (cfMitigatedHeader.equals("challenge", ignoreCase = true)) return true
+
+        val lower = body.take(64_000).lowercase(Locale.ROOT)
+        val challengeMarkers = listOf(
+            "cf-chl-",
+            "__cf_chl",
+            "cf-browser-verification",
+            "challenge-platform",
+            "/cdn-cgi/challenge-platform/",
+            "checking your browser",
+            "checking if the site connection is secure",
+            "just a moment",
+            "verify you are human",
+            "attention required",
+        )
+        if (challengeMarkers.any(lower::contains)) return true
+
+        val blockedStatus = code == 403 || code == 429 || code == 503 || code in 520..526 || code == 530
+        return blockedStatus && lower.contains("cloudflare") &&
+            (lower.contains("ray id") || lower.contains("cf-ray") || lower.contains("error 1020"))
+    }
+
+    fun extractLivewireHtml(responseBody: String): String? {
+        val root = runCatching { mapper.readTree(responseBody) }.getOrNull() ?: return null
+        val components = root.path("components")
+        if (!components.isArray || components.size() == 0) return null
+        return components.get(0)
+            .path("effects")
+            .path("html")
+            .asText()
+            .takeIf(String::isNotBlank)
+    }
+
+    fun parseSearchResults(html: String, baseUrl: String = SITE_URL): List<Anime3rbSearchResultInfo> {
+        if (html.isBlank()) return emptyList()
+        val document = Jsoup.parse(decode(html), baseUrl)
+        val cards = LinkedHashSet<Element>()
+        document.select(".titles-list .title-card, .search-results .title-card, a.simple-title-card")
+            .forEach { cards.add(it) }
+
+        // Some search-result fragments contain only linked cards, without the outer card wrapper.
+        if (cards.isEmpty()) {
+            document.select(".search-results a[href], .titles-list a[href]").forEach { anchor ->
+                if (!isTitlePageUrl(anchor.attr("href"), baseUrl)) return@forEach
+                cards.add(anchor.closest(".title-card") ?: anchor)
+            }
+        }
+
+        val results = LinkedHashMap<String, Anime3rbSearchResultInfo>()
+        for (card in cards) {
+            val titleElement = card.selectFirst(".title-name, h2, h3, h4")
+            val title = sequenceOf(
+                titleElement?.text(),
+                card.attr("data-title"),
+                card.attr("title"),
+                card.text(),
+            ).firstOrNull { !it.isNullOrBlank() }
+                ?.let(::cleanTitleText)
+                .orEmpty()
+            if (title.isBlank()) continue
+
+            val rawHref = card.attr("href").takeIf { card.tagName().equals("a", ignoreCase = true) }
+                ?.takeIf { isTitlePageUrl(it, baseUrl) }
+                ?: card.select("a[href]").firstOrNull { isTitlePageUrl(it.attr("href"), baseUrl) }
+                    ?.attr("href")
+                ?: continue
+            val url = absoluteUrl(rawHref, baseUrl) ?: continue
+            if (!isTitlePageUrl(url, baseUrl)) continue
+
+            val result = Anime3rbSearchResultInfo(
+                title = title,
+                url = url,
+                posterUrl = imageUrl(card, baseUrl),
+                typeText = card.select(".badge, .type, [data-type], .anime-type").text(),
+            )
+            val existing = results[url]
+            results[url] = if (existing == null) result else existing.copy(
+                posterUrl = existing.posterUrl ?: result.posterUrl,
+                typeText = existing.typeText.ifBlank { result.typeText },
+            )
+        }
+        return results.values.toList()
+    }
+
+    private fun isTitlePageUrl(rawUrl: String, baseUrl: String): Boolean {
+        val absolute = absoluteUrl(rawUrl, baseUrl) ?: return false
+        val uri = runCatching { URI(absolute) }.getOrNull() ?: return false
+        val baseHost = runCatching { URI(baseUrl).host.orEmpty().lowercase(Locale.ROOT) }.getOrDefault("")
+        val host = uri.host.orEmpty().lowercase(Locale.ROOT)
+        val sameSite = baseHost.isNotBlank() && (host == baseHost || host.endsWith(".$baseHost"))
+        val path = uri.path.orEmpty().lowercase(Locale.ROOT)
+        return sameSite && listOf("/titles/", "/title/", "/anime/").any(path::startsWith)
     }
 
     fun safeReferer(rawUrl: String?): String? {
