@@ -30,6 +30,90 @@ class Anime3rbParserTest {
     }
 
     @Test
+    fun mergesWebViewCookiePairsWithoutDroppingExistingSiteCookies() {
+        assertEquals(
+            "anmy_aarb_session=existing; cf_clearance=fresh; XSRF-TOKEN=token",
+            Anime3rbParser.mergeRequestCookieHeader(
+                "anmy_aarb_session=existing; cf_clearance=old",
+                "cf_clearance=fresh; XSRF-TOKEN=token",
+            ),
+        )
+    }
+
+    @Test
+    fun detectsCloudflareChallengeResponsesButNotOrdinarySiteHtml() {
+        assertTrue(Anime3rbParser.isCloudflareChallenge(403, "<html>blocked</html>", "challenge"))
+        assertTrue(
+            Anime3rbParser.isCloudflareChallenge(
+                200,
+                "<html><title>Checking your Browser</title><div id='challenge-platform'></div></html>",
+            ),
+        )
+        assertTrue(
+            Anime3rbParser.isCloudflareChallenge(
+                403,
+                "<html><body>Cloudflare error 1020. Ray ID: hidden</body></html>",
+            ),
+        )
+        assertFalse(
+            Anime3rbParser.isCloudflareChallenge(
+                200,
+                "<html><title>Anime3rb</title><footer>Protected by Cloudflare</footer></html>",
+            ),
+        )
+        assertFalse(Anime3rbParser.isCloudflareChallenge(404, "<html>Not found</html>"))
+    }
+
+    @Test
+    fun buildsSearchPageUrlWithEncodedQuery() {
+        assertEquals(
+            "https://anime3rb.com/search?q=one+piece",
+            Anime3rbParser.searchPageUrl("one piece"),
+        )
+    }
+
+    @Test
+    fun parsesCurrentTitleCardsAndLegacySearchCardsWithoutDuplicates() {
+        val html = """
+            <section class="titles-list">
+              <div class="title-card" data-title="Movie Example">
+                <a class="w-full" href="/titles/movie-example">
+                  <img data-src="/posters/movie.jpg" alt="Movie Example">
+                  <h2 class="title-name">Movie Example</h2>
+                  <span class="badge">فيلم</span>
+                </a>
+                <a class="details" href="/titles/movie-example">التفاصيل</a>
+              </div>
+              <a class="simple-title-card" href="/titles/legacy-example">
+                <img src="/posters/legacy.jpg" alt="Legacy Example">
+                <h4>Legacy Example</h4>
+              </a>
+            </section>
+        """.trimIndent()
+
+        val results = Anime3rbParser.parseSearchResults(html)
+
+        assertEquals(2, results.size)
+        assertEquals("Movie Example", results[0].title)
+        assertEquals("https://anime3rb.com/titles/movie-example", results[0].url)
+        assertEquals("https://anime3rb.com/posters/movie.jpg", results[0].posterUrl)
+        assertEquals("فيلم", results[0].typeText)
+        assertEquals("Legacy Example", results[1].title)
+        assertEquals("https://anime3rb.com/titles/legacy-example", results[1].url)
+    }
+
+    @Test
+    fun extractsSearchResultsHtmlFromLivewireResponse() {
+        val html = "<div class='titles-list'>result</div>"
+        val json = """
+            {"components":[{"effects":{"html":"$html"}}]}
+        """.trimIndent()
+
+        assertEquals(html, Anime3rbParser.extractLivewireHtml(json))
+        assertNull(Anime3rbParser.extractLivewireHtml("not-json"))
+    }
+
+    @Test
     fun playbackRequestsUseAQueryFreeRefererAndDoNotLeakAnime3rbCookiesToVid3rb() {
         val playerUrl = "https://video.vid3rb.com/player/episode-9?token=secret&expires=100"
         assertEquals("https://video.vid3rb.com/player/episode-9", Anime3rbParser.safeReferer(playerUrl))
