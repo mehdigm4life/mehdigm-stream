@@ -411,7 +411,7 @@
         "iconUrl": "https://blkom.com/favicon.ico",
         "apiVersion": 1,
         "repositoryUrl": "https://github.com/mehdigm4life/mehdigm-stream",
-        "fileSize": 76799,
+        "fileSize": 76459,
         "status": 1,
         "language": "ar",
         "authors": [
@@ -422,7 +422,7 @@
             "AnimeMovie",
             "OVA"
         ],
-        "version": 7,
+        "version": 8,
         "internalName": "AnimeBlkom",
         "url": "https://github.com/mehdigm4life/mehdigm-stream/raw/refs/heads/main/build/AnimeBlkom.cs3",
         "name": "أنمي بالكوم (AnimeBlkom)",

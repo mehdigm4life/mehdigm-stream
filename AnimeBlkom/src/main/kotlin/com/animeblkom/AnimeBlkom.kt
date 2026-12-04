@@ -569,7 +569,6 @@ class AnimeBlkom(private val context: Context) : MainAPI() {
                 }
                 var finished = false
                 var verificationInProgress = false
-                var cloudflareChallengeObserved = false
 
                 fun complete(result: WebViewChallengeResult?) {
                     if (finished) return
@@ -653,7 +652,6 @@ class AnimeBlkom(private val context: Context) : MainAPI() {
                         }.getOrNull().orEmpty().split('|')
                         val ready = state.getOrNull(0) == "ready"
                         val stillChallenged = state.getOrNull(1) != "clear"
-                        if (ready && stillChallenged) cloudflareChallengeObserved = true
                         if (!ready || stillChallenged) {
                             verificationInProgress = false
                             showVerificationMessage(
@@ -695,19 +693,6 @@ class AnimeBlkom(private val context: Context) : MainAPI() {
                                 runCatching { cookieManager.getCookie(currentUrl) }.getOrNull(),
                                 runCatching { cookieManager.getCookie("${mainUrl.trimEnd('/')}/") }.getOrNull(),
                             )
-                            if (!isManualAttempt && !AnimeBlkomParser.canAutomaticallyAcceptWebViewPage(
-                                    currentUrl,
-                                    html,
-                                    cloudflareChallengeObserved,
-                                    cookies,
-                                )
-                            ) {
-                                // Do not close the dialog just because the page looks like the site;
-                                // wait for an observed challenge-to-clear transition or cf_clearance.
-                                verificationInProgress = false
-                                return@capturePage
-                            }
-
                             savedSiteCookies = mergeCookieHeaders(savedSiteCookies, cookies).orEmpty()
                             complete(WebViewChallengeResult(html, cookies))
                         }
@@ -790,14 +775,15 @@ class AnimeBlkom(private val context: Context) : MainAPI() {
                         super.onPageStarted(view, pageUrl, favicon)
                         instruction.text = "جارٍ تحميل صفحة الموقع والتحقق تلقائيًا…"
                         handler.removeCallbacks(autoVerificationRunnable)
-                        handler.postDelayed(autoVerificationRunnable, CLOUDFLARE_AUTO_VERIFY_INTERVAL_MS)
                     }
 
                     override fun onPageFinished(view: WebView?, pageUrl: String?) {
                         super.onPageFinished(view, pageUrl)
-                        instruction.text = "أكمل الاختبار إن ظهر؛ سيتابع التطبيق تلقائيًا عند نجاحه، والزر متاح للمتابعة اليدوية."
+                        val finishedUrl = pageUrl ?: view?.url.orEmpty()
+                        if (!AnimeBlkomParser.isSiteUrl(finishedUrl)) return
+                        instruction.text = "تم تحميل صفحة الموقع؛ يجري التحقق تلقائيًا، ويمكنك استخدام الزر يدويًا."
                         handler.removeCallbacks(autoVerificationRunnable)
-                        handler.postDelayed(autoVerificationRunnable, CLOUDFLARE_AUTO_VERIFY_INTERVAL_MS)
+                        handler.postDelayed(autoVerificationRunnable, CLOUDFLARE_AUTO_VERIFY_DELAY_MS)
                     }
 
                     override fun shouldOverrideUrlLoading(
@@ -886,6 +872,7 @@ class AnimeBlkom(private val context: Context) : MainAPI() {
     private companion object {
         const val DEFAULT_USER_AGENT = "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
         const val CLOUDFLARE_TIMEOUT_MS = 180_000L
+        const val CLOUDFLARE_AUTO_VERIFY_DELAY_MS = 500L
         const val CLOUDFLARE_AUTO_VERIFY_INTERVAL_MS = 1_000L
         const val MAX_CONCURRENT_RESOLVERS = 2
         @Volatile private var savedSiteCookies = ""
