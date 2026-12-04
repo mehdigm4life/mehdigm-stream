@@ -863,6 +863,14 @@ internal object AnimeBlkomParser {
         ).any(path::endsWith)
     }
 
+    private fun isNonPlayableYoutubeChannel(url: String): Boolean {
+        val uri = runCatching { URI(url) }.getOrNull() ?: return false
+        val host = uri.host.orEmpty().lowercase(Locale.ROOT)
+        if (host !in setOf("youtube.com", "www.youtube.com", "m.youtube.com")) return false
+        val firstPathSegment = uri.path.orEmpty().trim('/').substringBefore('/').lowercase(Locale.ROOT)
+        return firstPathSegment in setOf("c", "channel", "user") || firstPathSegment.startsWith("@")
+    }
+
     private fun pathSegments(url: String): List<String> =
         runCatching { URI(url).path.orEmpty() }
             .getOrDefault("")

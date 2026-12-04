@@ -208,6 +208,28 @@ class AnimeBlkomParserTest {
     }
 
     @Test
+    fun onlyLoadsTheDownloadPageWhenTheWatchPageHasNoViewingServer() {
+        val candidates = AnimeBlkomParser.parseSourceCandidates(
+            "<section class='watch-servers'><iframe src='https://bkvideo.site/embedvideo/demo'></iframe></section>",
+            "https://blkom.com/watch/demo/1",
+        )
+
+        assertEquals(1, candidates.size)
+        assertFalse(AnimeBlkomParser.shouldLoadDownloadPageFallback(candidates))
+        assertTrue(AnimeBlkomParser.shouldLoadDownloadPageFallback(emptyList()))
+    }
+
+    @Test
+    fun ignoresYoutubeChannelLinksMisreadAsWatchServers() {
+        val candidates = AnimeBlkomParser.parseSourceCandidates(
+            "<section class='watch-servers'><a href='https://youtube.com/c/blkom'>Official channel</a></section>",
+            "https://blkom.com/watch/demo/1",
+        )
+
+        assertTrue(candidates.isEmpty())
+    }
+
+    @Test
     fun parsesCatalogCardsAndKeepsOnlyOneEntryPerTitleUrl() {
         val html = """
             <main>
