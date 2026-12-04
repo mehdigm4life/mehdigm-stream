@@ -34,11 +34,34 @@ jobs:
           cache: gradle
 
       - name: Test and build AnimeBlkom
+        shell: bash
         run: |
-          set -o pipefail
+          set +e
           chmod +x gradlew
           echo "sdk.dir=$ANDROID_HOME" > local.properties
-          ./gradlew :AnimeBlkom:testDebugUnitTest :AnimeBlkom:make --no-daemon --stacktrace --console=plain
+          log="$RUNNER_TEMP/animeblkom-gradle.log"
+          ./gradlew :AnimeBlkom:testDebugUnitTest :AnimeBlkom:make --no-daemon --stacktrace --console=plain > "$log" 2>&1
+          status=$?
+          cat "$log"
+          if [ "$status" -ne 0 ]; then
+            diagnostics=$(grep -Ei '(^e: |error:|what went wrong|execution failed|unresolved reference|type mismatch|overload resolution ambiguity|could not resolve|could not find|failed to resolve|assertionerror|expected:|actual:|failed|failures)' "$log" | tail -n 25)
+            if [ -z "$diagnostics" ]; then
+              diagnostics=$(tail -n 25 "$log")
+            fi
+            while IFS= read -r line; do
+              [ -z "$line" ] && continue
+              line=${line//'%'/'%25'}
+              line=${line//$'\r'/'%0D'}
+              echo "::error title=AnimeBlkom Gradle diagnostic::$line"
+            done <<< "$diagnostics"
+            {
+              echo '### AnimeBlkom Gradle diagnostics'
+              echo '```text'
+              printf '%s\n' "$diagnostics"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit "$status"
+          fi
           test -s AnimeBlkom/build/AnimeBlkom.cs3
 
       - name: Upload AnimeBlkom plugin artifact
