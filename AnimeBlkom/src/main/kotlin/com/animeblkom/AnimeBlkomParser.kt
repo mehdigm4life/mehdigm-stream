@@ -618,6 +618,10 @@ internal object AnimeBlkomParser {
         }
     }
 
+    /** Only visit a title's download page when the watch page exposes no viewing server. */
+    fun shouldLoadDownloadPageFallback(candidates: List<AnimeBlkomSourceCandidate>): Boolean =
+        candidates.none { !it.isDownload }
+
     fun qualityValue(rawHint: String?, rawUrl: String? = null): Int? {
         val text = (rawHint.orEmpty() + " " + rawUrl.orEmpty()).lowercase(Locale.ROOT)
         val explicit = qualityRegex.find(text)?.groupValues?.getOrNull(1)?.toIntOrNull()
