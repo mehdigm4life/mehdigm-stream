@@ -154,7 +154,7 @@ class AnimeBlkomLiveE2ETest {
             candidate.isDownload &&
                 AnimeBlkomParser.mediaType(candidate.url, candidate.mimeType) == AnimeBlkomMediaType.VIDEO &&
                 host(candidate.url) == VIDEO_HOST
-        }?.let { it.url to MEDIA_REFERER } ?: downloadFallbackMedia.firstOrNull()
+        }?.let { it.url to MEDIA_REFERER } ?: downloadFallbackMedia.firstOrNull()?.let { it.first.url to it.second }
         if (directDownload != null) {
             val probe = requestSmallRange(directDownload.first, directDownload.second, "download", "download-start", "bytes=0-")
             assertMediaResponse(probe, "download", "download-start", "bytes=0-")
