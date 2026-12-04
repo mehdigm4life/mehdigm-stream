@@ -1,7 +1,26 @@
 package com.animeblkom
 
+import android.annotation.SuppressLint
+import android.app.Activity
+import android.app.Dialog
 import android.content.Context
+import android.graphics.Bitmap
+import android.os.Handler
+import android.os.Looper
+import android.view.Gravity
+import android.view.ViewGroup
+import android.view.WindowManager
+import android.webkit.CookieManager
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import android.widget.Button
+import android.widget.LinearLayout
+import android.widget.TextView
+import android.widget.Toast
+import com.lagradost.cloudstream3.CommonActivity
 import com.lagradost.cloudstream3.DubStatus
 import com.lagradost.cloudstream3.HomePageList
 import com.lagradost.cloudstream3.HomePageResponse
@@ -32,10 +51,15 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.supervisorScope
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
+import org.json.JSONTokener
 import java.net.URI
 import java.util.concurrent.ConcurrentHashMap
+import kotlin.coroutines.resume
 
 class AnimeBlkom(private val context: Context) : MainAPI() {
     override var mainUrl = AnimeBlkomParser.SITE_URL
@@ -56,6 +80,30 @@ class AnimeBlkom(private val context: Context) : MainAPI() {
                 .trim()
         }.getOrNull()?.takeIf(String::isNotBlank) ?: DEFAULT_USER_AGENT
     }
+
+    private data class SiteHtmlResponse(
+        val code: Int,
+        val body: String,
+        val cfMitigated: String?,
+        val server: String?,
+        val cfRay: String?,
+    ) {
+        fun isCloudflareChallenge(): Boolean = AnimeBlkomParser.isCloudflareChallenge(
+            code = code,
+            body = body,
+            cfMitigatedHeader = cfMitigated,
+            serverHeader = server,
+            cfRayHeader = cfRay,
+        )
+
+        fun usableHtml(): String? = body.takeIf {
+            code in 200..299 && it.isNotBlank() && !isCloudflareChallenge()
+        }
+    }
+
+    private data class WebViewChallengeResult(val html: String, val cookies: String?)
+
+    private val cloudflareMutex = Mutex()
 
     override val mainPage = mainPageOf(
         "home" to "آخر الحلقات",
@@ -374,9 +422,41 @@ class AnimeBlkom(private val context: Context) : MainAPI() {
     }
 
     private suspend fun fetchText(url: String, referer: String?): String? {
+        val response = fetchHtmlResponse(url, referer) ?: return null
+        response.usableHtml()?.let { return it }
+        if (!response.isCloudflareChallenge() || !AnimeBlkomParser.isSiteUrl(url)) return null
+
+        val cookiesBeforeWait = siteCookieHeader(url).orEmpty()
+        return cloudflareMutex.withLock {
+            // Another request may have opened the WebView and solved the challenge while this
+            // request waited for the shared gate. Reuse those cookies before prompting again.
+            val currentCookies = siteCookieHeader(url).orEmpty()
+            if (currentCookies.isNotBlank() && currentCookies != cookiesBeforeWait) {
+                fetchHtmlResponse(url, referer)?.usableHtml()?.let { return@withLock it }
+            }
+
+            val browserResult = showCloudflareWebView(url) ?: return@withLock null
+            savedSiteCookies = mergeCookieHeaders(savedSiteCookies, browserResult.cookies).orEmpty()
+
+            // Prefer the normal HTTP client when the clearance cookie is reusable. If Cloudflare
+            // binds clearance to WebView TLS, the verified page HTML is still usable immediately.
+            fetchHtmlResponse(url, referer)?.usableHtml()?.let { return@withLock it }
+            browserResult.html.takeIf {
+                it.isNotBlank() && !AnimeBlkomParser.isCloudflareChallenge(200, it)
+            }
+        }
+    }
+
+    private suspend fun fetchHtmlResponse(url: String, referer: String?): SiteHtmlResponse? {
         return try {
-            val response = app.get(url, headers = requestHeaders(referer))
-            if (!response.isSuccessful) null else response.text.takeIf(String::isNotBlank)
+            val response = app.get(url, headers = requestHeaders(url, referer))
+            SiteHtmlResponse(
+                code = response.code,
+                body = response.text,
+                cfMitigated = response.headers["cf-mitigated"],
+                server = response.headers["server"],
+                cfRay = response.headers["cf-ray"],
+            )
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
@@ -384,12 +464,287 @@ class AnimeBlkom(private val context: Context) : MainAPI() {
         }
     }
 
-    private fun requestHeaders(referer: String?): Map<String, String> = buildMap {
+    private fun requestHeaders(url: String, referer: String?): Map<String, String> = buildMap {
         put("User-Agent", userAgent)
         put("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
         put("Accept-Language", "ar,en-US;q=0.9,en;q=0.8")
         referer?.takeIf(String::isNotBlank)?.let { put("Referer", it) }
+        if (AnimeBlkomParser.isSiteUrl(url)) {
+            siteCookieHeader(url)?.takeIf(String::isNotBlank)?.let { put("Cookie", it) }
+        }
     }
+
+    private fun siteCookieHeader(url: String): String? {
+        if (!AnimeBlkomParser.isSiteUrl(url)) return null
+        val cookieManager = runCatching { CookieManager.getInstance() }.getOrNull()
+        val pageCookies = runCatching { cookieManager?.getCookie(url) }.getOrNull()
+        val rootCookies = runCatching { cookieManager?.getCookie("${mainUrl.trimEnd('/')}/") }.getOrNull()
+        return mergeCookieHeaders(savedSiteCookies, pageCookies, rootCookies)
+    }
+
+    private fun mergeCookieHeaders(vararg headers: String?): String? {
+        val cookies = linkedMapOf<String, String>()
+        headers.forEach { header ->
+            header.orEmpty().split(';').forEach partLoop@{ part ->
+                val equals = part.indexOf('=')
+                if (equals <= 0) return@partLoop
+                val name = part.substring(0, equals).trim()
+                val value = part.substring(equals + 1).trim()
+                if (name.isNotBlank() && value.isNotBlank()) cookies[name] = value
+            }
+        }
+        return cookies.entries.joinToString("; ") { (name, value) -> "$name=$value" }
+            .takeIf(String::isNotBlank)
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private suspend fun showCloudflareWebView(url: String): WebViewChallengeResult? =
+        suspendCancellableCoroutine { continuation ->
+            val activity = (context as? Activity)?.takeIf { !it.isFinishing && !it.isDestroyed }
+                ?: CommonActivity.activity?.takeIf { !it.isFinishing && !it.isDestroyed }
+            if (activity == null || !AnimeBlkomParser.isSiteUrl(url)) {
+                continuation.resume(null)
+                return@suspendCancellableCoroutine
+            }
+
+            val handler = Handler(Looper.getMainLooper())
+            var cancelCurrent: (() -> Unit)? = null
+            continuation.invokeOnCancellation {
+                handler.post { cancelCurrent?.invoke() }
+            }
+
+            activity.runOnUiThread {
+                if (!continuation.isActive) return@runOnUiThread
+                if (activity.isFinishing || activity.isDestroyed) {
+                    continuation.resume(null)
+                    return@runOnUiThread
+                }
+
+                val dialog = Dialog(activity)
+                val webView = try {
+                    WebView(activity)
+                } catch (_: Exception) {
+                    if (continuation.isActive) continuation.resume(null)
+                    return@runOnUiThread
+                }
+                var finished = false
+                var verificationInProgress = false
+
+                fun complete(result: WebViewChallengeResult?) {
+                    if (finished) return
+                    finished = true
+                    handler.removeCallbacksAndMessages(null)
+                    runCatching { webView.stopLoading() }
+                    runCatching { (webView.parent as? ViewGroup)?.removeView(webView) }
+                    runCatching { webView.destroy() }
+                    runCatching { dialog.dismiss() }
+                    if (continuation.isActive) continuation.resume(result)
+                }
+                cancelCurrent = { complete(null) }
+
+                fun dp(value: Int): Int = (value * activity.resources.displayMetrics.density).toInt()
+
+                val instruction = TextView(activity).apply {
+                    text = "أكمل اختبار Cloudflare يدويًا داخل الصفحة، ثم اضغط «تم التحقق والمتابعة»."
+                    textSize = 14f
+                    setPadding(dp(12), dp(8), dp(12), dp(8))
+                }
+                val cookieManager = CookieManager.getInstance()
+
+                fun verifyAndCapturePage() {
+                    if (finished || verificationInProgress) return
+                    verificationInProgress = true
+                    val inspectScript = """
+                        (function() {
+                            try {
+                                var d = document;
+                                var html = (d.documentElement && d.documentElement.outerHTML || '').toLowerCase();
+                                var title = (d.title || '').toLowerCase();
+                                var challenge = html.indexOf('cf-browser-verification') >= 0 ||
+                                    html.indexOf('cf-chl-') >= 0 ||
+                                    html.indexOf('__cf_chl') >= 0 ||
+                                    html.indexOf('challenge-platform') >= 0 ||
+                                    html.indexOf('/cdn-cgi/challenge-platform/') >= 0 ||
+                                    html.indexOf('checking your browser') >= 0 ||
+                                    html.indexOf('just a moment') >= 0 ||
+                                    html.indexOf('verify you are human') >= 0 ||
+                                    html.indexOf('error 1020') >= 0 ||
+                                    html.indexOf('you have been blocked') >= 0 ||
+                                    html.indexOf('ray id') >= 0 ||
+                                    title.indexOf('checking your browser') >= 0 ||
+                                    title.indexOf('just a moment') >= 0 ||
+                                    (html.indexOf('cf-turnstile') >= 0 && html.indexOf('challenges.cloudflare.com') >= 0);
+                                return (d.readyState === 'complete' ? 'ready' : 'loading') + '|' +
+                                    (challenge ? 'challenge' : 'clear');
+                            } catch (e) { return 'loading|challenge'; }
+                        })();
+                    """.trimIndent()
+
+                    webView.evaluateJavascript(inspectScript) inspectPage@{ rawState ->
+                        if (finished) return@inspectPage
+                        val state = runCatching {
+                            JSONTokener(rawState ?: "null").nextValue() as? String
+                        }.getOrNull().orEmpty().split('|')
+                        val ready = state.getOrNull(0) == "ready"
+                        val stillChallenged = state.getOrNull(1) != "clear"
+                        if (!ready || stillChallenged) {
+                            verificationInProgress = false
+                            instruction.text = if (stillChallenged) {
+                                "لم يكتمل التحقق بعد. أكمل الاختبار داخل WebView ثم حاول المتابعة مجددًا."
+                            } else {
+                                "انتظر اكتمال تحميل الموقع ثم اضغط «تم التحقق والمتابعة»."
+                            }
+                            Toast.makeText(activity, instruction.text, Toast.LENGTH_SHORT).show()
+                            return@inspectPage
+                        }
+
+                        val currentUrl = webView.url.orEmpty()
+                        if (!AnimeBlkomParser.isSiteUrl(currentUrl)) {
+                            verificationInProgress = false
+                            instruction.text = "ارجع إلى صفحة blkom.com ثم اضغط متابعة."
+                            Toast.makeText(activity, instruction.text, Toast.LENGTH_SHORT).show()
+                            return@inspectPage
+                        }
+
+                        webView.evaluateJavascript(
+                            "document.documentElement ? document.documentElement.outerHTML : ''",
+                        ) capturePage@{ rawHtml ->
+                            if (finished) return@capturePage
+                            val html = runCatching {
+                                JSONTokener(rawHtml ?: "null").nextValue() as? String
+                            }.getOrNull().orEmpty()
+                            if (html.isBlank() || AnimeBlkomParser.isCloudflareChallenge(200, html)) {
+                                verificationInProgress = false
+                                instruction.text = "ما زالت صفحة التحقق ظاهرة. أكملها ثم حاول مرة أخرى."
+                                Toast.makeText(activity, instruction.text, Toast.LENGTH_SHORT).show()
+                                return@capturePage
+                            }
+
+                            runCatching { cookieManager.flush() }
+                            val cookies = mergeCookieHeaders(
+                                runCatching { cookieManager.getCookie(currentUrl) }.getOrNull(),
+                                runCatching { cookieManager.getCookie("${mainUrl.trimEnd('/')}/") }.getOrNull(),
+                            )
+                            savedSiteCookies = mergeCookieHeaders(savedSiteCookies, cookies).orEmpty()
+                            complete(WebViewChallengeResult(html, cookies))
+                        }
+                    }
+                }
+
+                val verifyButton = Button(activity).apply {
+                    text = "تم التحقق والمتابعة"
+                    setOnClickListener { verifyAndCapturePage() }
+                }
+                val cancelButton = Button(activity).apply {
+                    text = "إلغاء"
+                    setOnClickListener { complete(null) }
+                }
+                val controls = LinearLayout(activity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.END
+                    addView(cancelButton)
+                    addView(verifyButton)
+                }
+                val content = LinearLayout(activity).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(dp(8), dp(8), dp(8), dp(8))
+                    addView(
+                        instruction,
+                        LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ),
+                    )
+                    addView(
+                        webView,
+                        LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            0,
+                            1f,
+                        ),
+                    )
+                    addView(
+                        controls,
+                        LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ),
+                    )
+                }
+
+                dialog.setTitle("التحقق من Cloudflare")
+                dialog.setCancelable(true)
+                dialog.setCanceledOnTouchOutside(false)
+                dialog.setContentView(content)
+                dialog.setOnDismissListener {
+                    if (!finished) complete(null)
+                }
+
+                webView.settings.apply {
+                    javaScriptEnabled = true
+                    domStorageEnabled = true
+                    databaseEnabled = true
+                    javaScriptCanOpenWindowsAutomatically = true
+                    setSupportMultipleWindows(false)
+                    userAgentString = userAgent
+                    useWideViewPort = true
+                    loadWithOverviewMode = true
+                    mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+                }
+                webView.isFocusable = true
+                webView.isFocusableInTouchMode = true
+                webView.webChromeClient = WebChromeClient()
+                webView.webViewClient = object : WebViewClient() {
+                    override fun onPageStarted(view: WebView?, pageUrl: String?, favicon: Bitmap?) {
+                        super.onPageStarted(view, pageUrl, favicon)
+                        instruction.text = "جارٍ تحميل صفحة الموقع والتحقق…"
+                    }
+
+                    override fun onPageFinished(view: WebView?, pageUrl: String?) {
+                        super.onPageFinished(view, pageUrl)
+                        instruction.text = "أكمل الاختبار إن ظهر، ثم اضغط «تم التحقق والمتابعة»."
+                    }
+
+                    override fun shouldOverrideUrlLoading(
+                        view: WebView?,
+                        request: WebResourceRequest,
+                    ): Boolean {
+                        if (!request.isForMainFrame || request.url.scheme.equals("about", ignoreCase = true)) {
+                            return false
+                        }
+                        val host = request.url.host.orEmpty().lowercase()
+                        val isAllowedHost = AnimeBlkomParser.isSiteUrl(request.url.toString()) ||
+                            host == "cloudflare.com" || host.endsWith(".cloudflare.com")
+                        if (!isAllowedHost) {
+                            Toast.makeText(activity, "صفحات التحقق الخارجية غير مسموحة هنا.", Toast.LENGTH_SHORT).show()
+                        }
+                        return !isAllowedHost
+                    }
+                }
+
+                runCatching {
+                    cookieManager.setAcceptCookie(true)
+                    cookieManager.setAcceptThirdPartyCookies(webView, true)
+                    siteCookieHeader(url).orEmpty().split(';').map(String::trim)
+                        .filter { it.contains('=') }
+                        .forEach { cookie -> cookieManager.setCookie(url, "$cookie; Path=/; Secure") }
+                    cookieManager.flush()
+                }
+
+                handler.postDelayed({ complete(null) }, CLOUDFLARE_TIMEOUT_MS)
+                try {
+                    dialog.show()
+                    dialog.window?.setLayout(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                    )
+                    dialog.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+                    webView.loadUrl(url)
+                } catch (_: Exception) {
+                    complete(null)
+                }
+            }
+        }
 
     private fun isBlkomPlayer(url: String): Boolean {
         val path = runCatching { URI(url).path.orEmpty().lowercase() }.getOrDefault("")
@@ -416,6 +771,8 @@ class AnimeBlkom(private val context: Context) : MainAPI() {
 
     private companion object {
         const val DEFAULT_USER_AGENT = "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
+        const val CLOUDFLARE_TIMEOUT_MS = 180_000L
+        @Volatile private var savedSiteCookies = ""
         val CATALOG_PATHS = setOf("animes-list", "anime-list", "movie-list", "ova-list", "ona-list", "special-list")
     }
 }

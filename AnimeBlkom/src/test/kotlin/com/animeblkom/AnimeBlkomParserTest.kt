@@ -24,6 +24,78 @@ class AnimeBlkomParserTest {
     }
 
     @Test
+    fun detectsCloudflareChallengesWithoutFlaggingNormalSitePages() {
+        assertTrue(
+            AnimeBlkomParser.isCloudflareChallenge(
+                code = 200,
+                body = "",
+                cfMitigatedHeader = "challenge",
+            ),
+        )
+        assertTrue(
+            AnimeBlkomParser.isCloudflareChallenge(
+                code = 403,
+                body = "<html><title>Access denied</title>Ray ID: test</html>",
+                serverHeader = "cloudflare",
+            ),
+        )
+        assertTrue(
+            AnimeBlkomParser.isCloudflareChallenge(
+                code = 200,
+                body = "<html><title>Just a moment...</title><div id='challenge-platform'></div></html>",
+            ),
+        )
+        assertTrue(
+            AnimeBlkomParser.isCloudflareChallenge(
+                code = 503,
+                body = "Service unavailable",
+                cfRayHeader = "test-ray-id",
+            ),
+        )
+        assertFalse(
+            AnimeBlkomParser.isCloudflareChallenge(
+                code = 200,
+                body = "<html><title>AnimeBlkom</title><footer>Protected by Cloudflare</footer></html>",
+                serverHeader = "cloudflare",
+            ),
+        )
+        assertFalse(AnimeBlkomParser.isCloudflareChallenge(404, "<html>Not found</html>"))
+    }
+
+    @Test
+    fun parsesCurrentBlkomSearchAndHomepageRouteShapes() {
+        val searchHtml = """
+            <article class="item">
+              <a href="/anime/naruto"><img src="/uploads/naruto.jpg" alt="Naruto poster"></a>
+              <a href="/anime/naruto">Naruto</a>
+            </article>
+            <article class="item">
+              <a href="/special/naruto-extra">Naruto Extra</a>
+            </article>
+            <article class="item">
+              <a href="/movie/naruto-movie">Naruto Movie</a>
+            </article>
+        """.trimIndent()
+        val homeHtml = """
+            <article class="episode-card">
+              <a href="/watch/chii-fuyo/9">
+                <img src="/uploads/chii-fuyo.jpg" alt="Chii Fuyo poster">
+                <span>الحلقة : 9</span>
+              </a>
+            </article>
+        """.trimIndent()
+
+        val search = AnimeBlkomParser.parseCatalogItems(searchHtml)
+        val home = AnimeBlkomParser.parseHomeEpisodes(homeHtml)
+
+        assertEquals(3, search.size)
+        assertEquals("Naruto", search.first().title)
+        assertEquals(listOf(AnimeBlkomKind.ANIME, AnimeBlkomKind.OVA, AnimeBlkomKind.MOVIE), search.map { it.kind })
+        assertEquals("Chii Fuyo", home.single().title)
+        assertEquals(9, home.single().episode)
+    }
+
+    @Test
     fun validatesSiteDetailAndEpisodeRoutes() {
         assertEquals(
             AnimeBlkomKind.ANIME,

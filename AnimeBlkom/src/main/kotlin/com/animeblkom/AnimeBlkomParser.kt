@@ -122,6 +122,40 @@ internal object AnimeBlkomParser {
         return host == "blkom.com" || host.endsWith(".blkom.com")
     }
 
+    fun isCloudflareChallenge(
+        code: Int,
+        body: String,
+        cfMitigatedHeader: String? = null,
+        serverHeader: String? = null,
+        cfRayHeader: String? = null,
+    ): Boolean {
+        if (cfMitigatedHeader.equals("challenge", ignoreCase = true)) return true
+
+        val lower = body.take(128_000).lowercase(Locale.ROOT)
+        val challengeMarkers = listOf(
+            "cf-browser-verification",
+            "cf-chl-",
+            "__cf_chl",
+            "challenge-platform",
+            "/cdn-cgi/challenge-platform/",
+            "checking your browser",
+            "checking if the site connection is secure",
+            "just a moment",
+            "verify you are human",
+            "attention required",
+            "error 1020",
+            "you have been blocked",
+            "ray id",
+        )
+        if (challengeMarkers.any(lower::contains)) return true
+        if (lower.contains("cf-turnstile") && lower.contains("challenges.cloudflare.com")) return true
+
+        val blockedStatus = code == 403 || code == 429 || code == 503 || code in 520..526 || code == 530
+        val hasCloudflareSignal = serverHeader?.contains("cloudflare", ignoreCase = true) == true ||
+            !cfRayHeader.isNullOrBlank() || lower.contains("cloudflare")
+        return blockedStatus && hasCloudflareSignal
+    }
+
     fun kindForDetailUrl(rawUrl: String, baseUrl: String = SITE_URL): AnimeBlkomKind? {
         val absolute = absoluteUrl(rawUrl, baseUrl) ?: return null
         if (!isSiteUrl(absolute)) return null
