@@ -408,6 +408,27 @@
         "description": "أنمي عرب (Anime3rb) — مشاهدة وتحميل الأنمي المترجم بجودات متعددة."
     },
     {
+        "iconUrl": "https://blkom.com/favicon.ico",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/mehdigm4life/mehdigm-stream",
+        "fileSize": 55859,
+        "status": 1,
+        "language": "ar",
+        "authors": [
+            "mehdigm4life"
+        ],
+        "tvTypes": [
+            "Anime",
+            "AnimeMovie",
+            "OVA"
+        ],
+        "version": 1,
+        "internalName": "AnimeBlkom",
+        "url": "https://github.com/mehdigm4life/mehdigm-stream/raw/refs/heads/main/build/AnimeBlkom.cs3",
+        "name": "أنمي بالكوم (AnimeBlkom)",
+        "description": "أنمي بالكوم — فهرسة أعمال الأنمي والحلقات ومصادر المشاهدة والتنزيل الظاهرة في صفحات الموقع."
+    },
+    {
         "iconUrl": "https://www.anime-rift.com/logo.png",
         "apiVersion": 1,
         "repositoryUrl": "https://github.com/mehdigm4life/mehdigm-stream",

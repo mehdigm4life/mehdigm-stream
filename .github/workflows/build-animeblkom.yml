@@ -1,0 +1,99 @@
+name: Build AnimeBlkom Plugin
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'AnimeBlkom/**'
+      - 'plugins.json'
+      - 'build.gradle.kts'
+      - 'settings.gradle.kts'
+      - 'gradle.properties'
+      - 'gradle/**'
+      - 'gradlew'
+      - '.github/workflows/build-animeblkom.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    if: github.event_name != 'push' || (!contains(github.event.head_commit.message, '[skip ci]') && !contains(github.event.head_commit.message, '🤖'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v5
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+
+      - name: Test and build AnimeBlkom
+        shell: bash
+        run: |
+          set +e
+          chmod +x gradlew
+          echo "sdk.dir=$ANDROID_HOME" > local.properties
+          log="$RUNNER_TEMP/animeblkom-gradle.log"
+          ./gradlew :AnimeBlkom:testDebugUnitTest :AnimeBlkom:make --no-daemon --stacktrace --console=plain > "$log" 2>&1
+          status=$?
+          cat "$log"
+          if [ "$status" -ne 0 ]; then
+            diagnostics=$(grep -Ei '(^e: |error:|what went wrong|execution failed|unresolved reference|type mismatch|overload resolution ambiguity|could not resolve|could not find|failed to resolve|assertionerror|expected:|actual:|failed|failures)' "$log" | tail -n 25)
+            if [ -z "$diagnostics" ]; then
+              diagnostics=$(tail -n 25 "$log")
+            fi
+            while IFS= read -r line; do
+              [ -z "$line" ] && continue
+              line=${line//'%'/'%25'}
+              line=${line//$'\r'/'%0D'}
+              echo "::error title=AnimeBlkom Gradle diagnostic::$line"
+            done <<< "$diagnostics"
+            {
+              echo '### AnimeBlkom Gradle diagnostics'
+              echo '```text'
+              printf '%s\n' "$diagnostics"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit "$status"
+          fi
+          test -s AnimeBlkom/build/AnimeBlkom.cs3
+
+      - name: Upload AnimeBlkom plugin artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AnimeBlkom
+          path: AnimeBlkom/build/AnimeBlkom.cs3
+
+      - name: Copy artifact and update catalog size
+        run: |
+          mkdir -p build
+          cp -f AnimeBlkom/build/AnimeBlkom.cs3 build/AnimeBlkom.cs3
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+
+          catalog = Path("plugins.json")
+          plugins = json.loads(catalog.read_text(encoding="utf-8"))
+          matches = [plugin for plugin in plugins if plugin.get("internalName") == "AnimeBlkom"]
+          if len(matches) != 1:
+              raise SystemExit("Expected exactly one AnimeBlkom entry in plugins.json")
+          matches[0]["fileSize"] = Path("build/AnimeBlkom.cs3").stat().st_size
+          catalog.write_text(json.dumps(plugins, ensure_ascii=False, indent=4) + "\n", encoding="utf-8")
+          PY
+
+      - name: Publish built plugin to the current branch
+        run: |
+          git config --local user.email "github-actions[bot]@users.noreply.github.com"
+          git config --local user.name "github-actions[bot]"
+          git add -f build/AnimeBlkom.cs3 plugins.json
+          if ! git diff --cached --quiet; then
+            git commit -m "🤖 Build AnimeBlkom.cs3 [skip ci]"
+            git pull --rebase origin "$GITHUB_REF_NAME"
+            git push origin "$GITHUB_REF_NAME"
+          fi
