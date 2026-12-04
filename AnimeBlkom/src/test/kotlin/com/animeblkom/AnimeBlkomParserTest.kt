@@ -149,6 +149,65 @@ class AnimeBlkomParserTest {
     }
 
     @Test
+    fun recognizesBkVideoEmbedsAndUsesTheObservedOriginReferer() {
+        assertEquals(
+            "https://bkvideo.site/",
+            AnimeBlkomParser.bkVideoMediaReferer(
+                "https://bkvideo.site/embedvideo/sample-player?sig=synthetic-fixture",
+            ),
+        )
+        assertNull(
+            AnimeBlkomParser.bkVideoMediaReferer(
+                "https://videos.bkvideo.site/videos/160/sample/480p.mp4?token=synthetic-fixture",
+            ),
+        )
+        assertNull(AnimeBlkomParser.bkVideoMediaReferer("https://bkvideo.site/video/sample/download"))
+        assertNull(AnimeBlkomParser.bkVideoMediaReferer("https://bkvideo.site.example/embedvideo/sample"))
+        assertNull(AnimeBlkomParser.bkVideoMediaReferer("https://bkvideo.site/embedvideo/sample/extra"))
+    }
+
+    @Test
+    fun parsesBkVideoQualitySourcesFromTheEmbedPage() {
+        val html = """
+            <video id="video">
+              <source src="https://videos.bkvideo.site/videos/160/sample/360p.mp4?expires=123&amp;token=synthetic-fixture" type="video/mp4">
+              <source src="https://videos.bkvideo.site/videos/160/sample/480p.mp4?expires=123&amp;token=synthetic-fixture" type="video/mp4">
+              <source src="https://videos.bkvideo.site/videos/160/sample/720p.mp4?expires=123&amp;token=synthetic-fixture" type="video/mp4">
+              <source src="https://videos.bkvideo.site/videos/160/sample/1080p.mp4?expires=123&amp;token=synthetic-fixture" type="video/mp4">
+            </video>
+        """.trimIndent()
+
+        val sources = AnimeBlkomParser.parseMediaSources(
+            html,
+            "https://bkvideo.site/embedvideo/sample-player?sig=synthetic-fixture",
+        )
+
+        assertEquals(listOf("360p", "480p", "720p", "1080p"), sources.map { it.qualityHint })
+        assertTrue(sources.all { it.type == AnimeBlkomMediaType.VIDEO })
+    }
+
+    @Test
+    fun parsesBkVideoEmbedCandidateFromInlineServerConfiguration() {
+        val html = """
+            <script>
+              const server = { name: "BKVideo", embed: "https://bkvideo.site/embedvideo/sample-player?sig=synthetic-fixture" };
+            </script>
+        """.trimIndent()
+
+        val candidate = AnimeBlkomParser.parseSourceCandidates(
+            html,
+            "https://blkom.com/watch/sample-title/2",
+        ).single()
+
+        assertEquals(
+            "https://bkvideo.site/embedvideo/sample-player?sig=synthetic-fixture",
+            candidate.url,
+        )
+        assertEquals("https://blkom.com/watch/sample-title/2", candidate.referer)
+        assertFalse(candidate.isDownload)
+    }
+
+    @Test
     fun parsesCatalogCardsAndKeepsOnlyOneEntryPerTitleUrl() {
         val html = """
             <main>
@@ -244,9 +303,9 @@ class AnimeBlkomParserTest {
             </div>
         """.trimIndent()
         val homeHtml = """
-            <div class="episode-card">
+            <div class="episode item">
               <a href="/watch/demo-show/12" title="Demo Show الحلقة 12">
-                <img data-src="/uploads/demo.jpg" alt="Demo Show الحلقة 12">
+                <img data-original="/uploads/demo.jpg" alt="Demo Show الحلقة 12">
                 <span>الحلقة 12</span>
               </a>
             </div>
@@ -261,6 +320,7 @@ class AnimeBlkomParserTest {
         assertEquals("Demo Show", home.single().title)
         assertEquals(12, home.single().episode)
         assertEquals("https://blkom.com/watch/demo-show/12", home.single().watchUrl)
+        assertEquals("https://blkom.com/uploads/demo.jpg", home.single().posterUrl)
     }
 
     @Test
