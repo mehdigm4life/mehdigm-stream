@@ -6,7 +6,9 @@ if [[ "${ANIMEBLKOM_LIVE_E2E:-}" != "1" ]]; then
   exit 2
 fi
 
-if [[ -n "${ANIMEBLKOM_WATCH_URL:-}" ]]; then
+if [[ -n "${ANIMEBLKOM_BKVIDEO_EMBED_URL:-}" ]]; then
+  echo "Using the supplied BKVideo embed URL (path and signed query are not printed)."
+elif [[ -n "${ANIMEBLKOM_WATCH_URL:-}" ]]; then
   echo "Using the supplied public episode page (URL and query values are not printed)."
 else
   echo "Discovering one recent public episode from the AnimeBlkom homepage."

@@ -8,6 +8,11 @@ on:
         required: false
         type: string
         default: ""
+      bkvideo_embed_url:
+        description: "Optional direct BKVideo /embedvideo/ URL from a current capture (signed query is redacted from job logs)"
+        required: false
+        type: string
+        default: ""
   push:
     paths:
       - 'AnimeBlkom/**'
@@ -137,6 +142,7 @@ jobs:
         env:
           ANIMEBLKOM_LIVE_E2E: '1'
           ANIMEBLKOM_WATCH_URL: ${{ github.event_name == 'workflow_dispatch' && inputs.watch_url || '' }}
+          ANIMEBLKOM_BKVIDEO_EMBED_URL: ${{ github.event_name == 'workflow_dispatch' && inputs.bkvideo_embed_url || '' }}
         run: scripts/run-animeblkom-live-smoke.sh
 
       - name: Publish live probe diagnostics to a GitHub Check

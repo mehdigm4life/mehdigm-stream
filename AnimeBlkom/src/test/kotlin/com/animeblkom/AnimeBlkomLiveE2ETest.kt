@@ -10,8 +10,8 @@ import java.util.Locale
 import java.util.concurrent.TimeUnit
 
 /**
- * Opt-in, low-volume live probe. It resolves a fresh public episode page, follows at most one
- * BKVideo embed, then sends only tiny Range GETs to the media host to exercise start/seek/quality
+ * Opt-in, low-volume live probe. It resolves a public episode page or accepts a direct BKVideo
+ * embed URL, then sends only tiny Range GETs to the media host to exercise start/seek/quality
  * switching at the HTTP layer. It never prints signed URLs or downloads a complete video.
  */
 class AnimeBlkomLiveE2ETest {
@@ -55,67 +55,96 @@ class AnimeBlkomLiveE2ETest {
             System.getenv("ANIMEBLKOM_LIVE_E2E") == "1",
         )
 
-        val watchUrl = configuredWatchUrl() ?: discoverLatestWatchUrl()
-        val episodeNumber = AnimeBlkomParser.episodeNumberFromWatchUrl(watchUrl)
-        val watchPage = fetchHtml(watchUrl, "${AnimeBlkomParser.SITE_URL}/", ::isBlkomHost)
-        requireUsablePage(watchPage, "watch page")
-        println("[AnimeBlkom live] watch page: host=${watchPage.host} status=${watchPage.code} bytes=${watchPage.body.length}")
-
-        val candidates = AnimeBlkomParser.parseSourceCandidates(watchPage.body, watchUrl, episodeNumber)
-        val directPageMedia = AnimeBlkomParser.parseMediaSources(watchPage.body, watchUrl, episodeNumber)
-            .filter { host(it.url) == VIDEO_HOST && it.type == AnimeBlkomMediaType.VIDEO }
-            .map { it to watchUrl }
-
-        val embedCandidate = candidates.firstOrNull { candidate ->
-            !candidate.isDownload && AnimeBlkomParser.bkVideoMediaReferer(candidate.url) != null
+        val embedUrl = configuredBkVideoEmbedUrl()
+        val suppliedWatchUrl = configuredWatchUrl()
+        require(embedUrl == null || suppliedWatchUrl == null) {
+            "Supply either ANIMEBLKOM_BKVIDEO_EMBED_URL or ANIMEBLKOM_WATCH_URL, not both"
         }
-        val embedMedia = if (embedCandidate == null) {
-            emptyList()
-        } else {
-            val embedPage = fetchHtml(
-                embedCandidate.url,
-                "${AnimeBlkomParser.SITE_URL}/",
-                ::isBkVideoHost,
-            )
+        val watchUrl = suppliedWatchUrl ?: if (embedUrl == null) discoverLatestWatchUrl() else null
+        val episodeNumber = watchUrl?.let { AnimeBlkomParser.episodeNumberFromWatchUrl(it) }
+        val candidates: List<AnimeBlkomSourceCandidate>
+        val mediaSources: List<Pair<AnimeBlkomMediaSource, String>>
+        var directDownload: Pair<String, String>? = null
+        var bkVideoEmbedUsed = embedUrl != null
+
+        if (embedUrl != null) {
+            val embedPage = fetchHtml(embedUrl, "${AnimeBlkomParser.SITE_URL}/", ::isBkVideoHost)
             requireUsablePage(embedPage, "BKVideo embed")
             println("[AnimeBlkom live] embed: host=${embedPage.host} status=${embedPage.code} bytes=${embedPage.body.length}")
-            AnimeBlkomParser.parseMediaSources(embedPage.body, embedCandidate.url, episodeNumber)
+            val referer = AnimeBlkomParser.bkVideoMediaReferer(embedUrl) ?: MEDIA_REFERER
+            candidates = emptyList()
+            mediaSources = AnimeBlkomParser.parseMediaSources(embedPage.body, embedUrl)
                 .filter { host(it.url) == VIDEO_HOST && it.type == AnimeBlkomMediaType.VIDEO }
-                .map { it to (AnimeBlkomParser.bkVideoMediaReferer(embedCandidate.url) ?: MEDIA_REFERER) }
-        }
+                .map { it to referer }
+        } else {
+            val activeWatchUrl = requireNotNull(watchUrl)
+            val watchPage = fetchHtml(activeWatchUrl, "${AnimeBlkomParser.SITE_URL}/", ::isBlkomHost)
+            requireUsablePage(watchPage, "watch page")
+            println("[AnimeBlkom live] watch page: host=${watchPage.host} status=${watchPage.code} bytes=${watchPage.body.length}")
 
-        val downloadFallbackMedia = if (
-            episodeNumber != null && AnimeBlkomParser.shouldLoadDownloadPageFallback(candidates)
-        ) {
-            val downloadPageUrl = AnimeBlkomParser.downloadPageUrlForWatch(watchUrl)
-            if (downloadPageUrl == null) {
+            candidates = AnimeBlkomParser.parseSourceCandidates(watchPage.body, activeWatchUrl, episodeNumber)
+            val directPageMedia = AnimeBlkomParser.parseMediaSources(watchPage.body, activeWatchUrl, episodeNumber)
+                .filter { host(it.url) == VIDEO_HOST && it.type == AnimeBlkomMediaType.VIDEO }
+                .map { it to activeWatchUrl }
+
+            val embedCandidate = candidates.firstOrNull { candidate ->
+                !candidate.isDownload && AnimeBlkomParser.bkVideoMediaReferer(candidate.url) != null
+            }
+            val embedMedia = if (embedCandidate == null) {
                 emptyList()
             } else {
-                val downloadPage = fetchHtml(downloadPageUrl, watchUrl, ::isBlkomHost)
-                requireUsablePage(downloadPage, "download fallback page")
-                println("[AnimeBlkom live] download fallback: host=${downloadPage.host} status=${downloadPage.code} bytes=${downloadPage.body.length}")
-                AnimeBlkomParser.parseMediaSources(downloadPage.body, downloadPageUrl, episodeNumber)
+                val embedPage = fetchHtml(
+                    embedCandidate.url,
+                    "${AnimeBlkomParser.SITE_URL}/",
+                    ::isBkVideoHost,
+                )
+                requireUsablePage(embedPage, "BKVideo embed")
+                println("[AnimeBlkom live] embed: host=${embedPage.host} status=${embedPage.code} bytes=${embedPage.body.length}")
+                bkVideoEmbedUsed = true
+                AnimeBlkomParser.parseMediaSources(embedPage.body, embedCandidate.url, episodeNumber)
                     .filter { host(it.url) == VIDEO_HOST && it.type == AnimeBlkomMediaType.VIDEO }
-                    .map { it to MEDIA_REFERER }
+                    .map { it to (AnimeBlkomParser.bkVideoMediaReferer(embedCandidate.url) ?: MEDIA_REFERER) }
             }
-        } else {
-            emptyList()
+
+            val downloadFallbackMedia = if (
+                episodeNumber != null && AnimeBlkomParser.shouldLoadDownloadPageFallback(candidates)
+            ) {
+                val downloadPageUrl = AnimeBlkomParser.downloadPageUrlForWatch(activeWatchUrl)
+                if (downloadPageUrl == null) {
+                    emptyList()
+                } else {
+                    val downloadPage = fetchHtml(downloadPageUrl, activeWatchUrl, ::isBlkomHost)
+                    requireUsablePage(downloadPage, "download fallback page")
+                    println("[AnimeBlkom live] download fallback: host=${downloadPage.host} status=${downloadPage.code} bytes=${downloadPage.body.length}")
+                    AnimeBlkomParser.parseMediaSources(downloadPage.body, downloadPageUrl, episodeNumber)
+                        .filter { host(it.url) == VIDEO_HOST && it.type == AnimeBlkomMediaType.VIDEO }
+                        .map { it to MEDIA_REFERER }
+                }
+            } else {
+                emptyList()
+            }
+
+            mediaSources = directPageMedia + embedMedia + downloadFallbackMedia
+            directDownload = candidates.firstOrNull { candidate ->
+                candidate.isDownload &&
+                    AnimeBlkomParser.mediaType(candidate.url, candidate.mimeType) == AnimeBlkomMediaType.VIDEO &&
+                    host(candidate.url) == VIDEO_HOST
+            }?.let { it.url to MEDIA_REFERER } ?: downloadFallbackMedia.firstOrNull()?.let { it.first.url to it.second }
         }
 
-        val media = (directPageMedia + embedMedia + downloadFallbackMedia)
-            .distinctBy { it.first.url }
+        val media = mediaSources.distinctBy { it.first.url }
             .sortedBy { AnimeBlkomParser.qualityValue(it.first.qualityHint, it.first.url) ?: Int.MAX_VALUE }
-
         val availableQualities = media.joinToString { qualityLabel(it.first) }
-        val candidateHosts = candidates.map { host(it.url) }.distinct().sorted().joinToString()
+        val candidateHosts = (candidates.map { host(it.url) } + media.map { host(it.first.url) })
+            .distinct().sorted().joinToString()
         println(
-            "[AnimeBlkom live] candidates=${candidates.size} " +
-                "hosts=${candidateHosts.ifBlank { "none" }} " +
-                "bkvideoEmbed=${embedCandidate != null} directVideoQualities=${media.size} " +
+            "[AnimeBlkom live] source=${if (embedUrl != null) "BKVideo embed" else "watch page"} " +
+                "candidates=${candidates.size} hosts=${candidateHosts.ifBlank { "none" }} " +
+                "bkvideoEmbed=$bkVideoEmbedUsed directVideoQualities=${media.size} " +
                 "qualities=${availableQualities.ifBlank { "none" }}",
         )
         assertTrue(
-            "The live episode did not expose a videos.bkvideo.site MP4 source; " +
+            "The live input did not expose a videos.bkvideo.site MP4 source; " +
                 "candidates=${candidates.size}, qualities=${availableQualities.ifBlank { "none" }}",
             media.isNotEmpty(),
         )
@@ -150,13 +179,9 @@ class AnimeBlkomLiveE2ETest {
             println("[AnimeBlkom live] quality-switch probe skipped: only one MP4 quality was exposed")
         }
 
-        val directDownload = candidates.firstOrNull { candidate ->
-            candidate.isDownload &&
-                AnimeBlkomParser.mediaType(candidate.url, candidate.mimeType) == AnimeBlkomMediaType.VIDEO &&
-                host(candidate.url) == VIDEO_HOST
-        }?.let { it.url to MEDIA_REFERER } ?: downloadFallbackMedia.firstOrNull()?.let { it.first.url to it.second }
-        if (directDownload != null) {
-            val probe = requestSmallRange(directDownload.first, directDownload.second, "download", "download-start", "bytes=0-")
+        val downloadTarget = directDownload
+        if (downloadTarget != null) {
+            val probe = requestSmallRange(downloadTarget.first, downloadTarget.second, "download", "download-start", "bytes=0-")
             assertMediaResponse(probe, "download", "download-start", "bytes=0-")
         } else {
             println("[AnimeBlkom live] no direct BKVideo download MP4 was exposed; download byte probe skipped")
@@ -180,6 +205,35 @@ class AnimeBlkomLiveE2ETest {
             "ANIMEBLKOM_WATCH_URL must point to a /watch/ episode"
         }
         return normalized
+    }
+
+    private fun configuredBkVideoEmbedUrl(): String? {
+        val raw = System.getenv("ANIMEBLKOM_BKVIDEO_EMBED_URL")?.trim().orEmpty()
+        if (raw.isBlank()) return null
+        val uri = runCatching { URI(raw) }.getOrNull()
+            ?: throw AssertionError("ANIMEBLKOM_BKVIDEO_EMBED_URL is not a valid HTTPS URL")
+        require(
+            uri.scheme.equals("https", ignoreCase = true) &&
+                uri.host?.equals("bkvideo.site", ignoreCase = true) == true &&
+                (uri.port == -1 || uri.port == 443) && uri.rawUserInfo == null,
+        ) { "ANIMEBLKOM_BKVIDEO_EMBED_URL must use the BKVideo HTTPS host" }
+        require(uri.rawFragment.isNullOrBlank()) {
+            "ANIMEBLKOM_BKVIDEO_EMBED_URL must not include a fragment"
+        }
+        val path = uri.path.orEmpty().split('/').filter(String::isNotBlank)
+        require(
+            path.size == 2 && path[0].equals("embedvideo", ignoreCase = true) &&
+                path[1].matches(Regex("[A-Za-z0-9_-]{6,64}")),
+        ) { "ANIMEBLKOM_BKVIDEO_EMBED_URL must point to a BKVideo embed page" }
+
+        // HAR captures show a changing signed `s` parameter. Preserve it for this request,
+        // but never log or persist its value in the repository.
+        val query = uri.rawQuery.orEmpty()
+        val signature = query.removePrefix("s=")
+        require(query.startsWith("s=") && '&' !in query && signature.matches(Regex("[A-Za-z0-9_-]{32,512}"))) {
+            "ANIMEBLKOM_BKVIDEO_EMBED_URL must contain only its signed s query value"
+        }
+        return uri.toASCIIString()
     }
 
     private fun discoverLatestWatchUrl(): String {
