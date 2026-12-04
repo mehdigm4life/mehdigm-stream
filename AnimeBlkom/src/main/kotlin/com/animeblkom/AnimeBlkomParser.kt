@@ -134,6 +134,23 @@ internal object AnimeBlkomParser {
         return "${uri.scheme}://$host/"
     }
 
+    /**
+     * Identifies BKVideo's secondary provider pages (typically one URL per quality). When the
+     * primary embed already yielded direct media, resolving those pages only repeats expensive
+     * extractor requests and cannot improve the set of direct qualities.
+     */
+    fun isBkVideoProviderPageCandidate(rawUrl: String?): Boolean {
+        val absolute = absoluteUrl(rawUrl, SITE_URL) ?: return false
+        val uri = runCatching { URI(absolute) }.getOrNull() ?: return false
+        val host = uri.host?.lowercase(Locale.ROOT) ?: return false
+        if (host != "bkvideo.site") return false
+        val firstPathSegment = uri.path.orEmpty()
+            .split('/')
+            .filter(String::isNotBlank)
+            .firstOrNull() ?: return false
+        return !firstPathSegment.equals("embedvideo", ignoreCase = true)
+    }
+
     fun isCloudflareChallenge(
         code: Int,
         body: String,

@@ -167,6 +167,31 @@ class AnimeBlkomParserTest {
     }
 
     @Test
+    fun identifiesBkVideoSecondaryPagesWithoutMatchingMediaOrEmbedHosts() {
+        assertTrue(
+            AnimeBlkomParser.isBkVideoProviderPageCandidate(
+                "https://bkvideo.site/player/quality-720",
+            ),
+        )
+        assertFalse(
+            AnimeBlkomParser.isBkVideoProviderPageCandidate(
+                "https://bkvideo.site/embedvideo/sample-player",
+            ),
+        )
+        assertFalse(AnimeBlkomParser.isBkVideoProviderPageCandidate("https://bkvideo.site/"))
+        assertFalse(
+            AnimeBlkomParser.isBkVideoProviderPageCandidate(
+                "https://videos.bkvideo.site/videos/160/sample/720p.mp4",
+            ),
+        )
+        assertFalse(
+            AnimeBlkomParser.isBkVideoProviderPageCandidate(
+                "https://bkvideo.site.example/player/quality-720",
+            ),
+        )
+    }
+
+    @Test
     fun parsesBkVideoQualitySourcesFromTheEmbedPage() {
         val html = """
             <video id="video">

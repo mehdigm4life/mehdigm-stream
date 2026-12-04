@@ -628,83 +628,125 @@ class AnimeBlkom(private val context: Context) : MainAPI() {
         // hit the same provider concurrently when it rate-limits embeds.
         val semaphore = Semaphore(MAX_CONCURRENT_RESOLVERS)
         val hostLocks = ConcurrentHashMap<String, Mutex>()
-        supervisorScope {
-            resolverCandidates.map { (serverId, candidate) ->
-                async {
-                    val startedAt = SystemClock.elapsedRealtime()
-                    val source = AnimeBlkomDiagnosticSession.describeSource(
-                        candidate.url,
-                        AnimeBlkomParser.mediaType(candidate.url, candidate.mimeType),
-                    )
-                    val linkOffers = AtomicInteger()
-                    val subtitleOffers = AtomicInteger()
-                    val candidateLinkCallback: (ExtractorLink) -> Unit = { link ->
-                        linkOffers.incrementAndGet()
-                        deliverLink(link, serverId, candidate.isDownload)
-                    }
-                    val observedSubtitleCallback = subtitleCallbackFor(serverId, candidate.isDownload)
-                    val candidateSubtitleCallback: (SubtitleFile) -> Unit = { subtitle ->
-                        subtitleOffers.incrementAndGet()
-                        observedSubtitleCallback(subtitle)
-                    }
-                    diagnostics.info(
-                        "server.attempt.queued",
-                        "server" to serverId,
-                        "host" to source.host,
-                        "source_kind" to source.kind,
-                        "download" to candidate.isDownload,
-                    )
-                    try {
-                        val host = runCatching { URI(candidate.url).host.orEmpty().lowercase() }
-                            .getOrDefault(candidate.url)
-                        val hostLock = synchronized(hostLocks) { hostLocks.getOrPut(host) { Mutex() } }
-                        hostLock.withLock {
-                            semaphore.withPermit {
-                                diagnostics.info(
-                                    "server.attempt.start",
-                                    "server" to serverId,
-                                    "host" to source.host,
-                                    "queue_wait_ms" to (SystemClock.elapsedRealtime() - startedAt),
-                                    "parallel_limit" to MAX_CONCURRENT_RESOLVERS,
-                                )
-                                resolveCandidate(
-                                    candidate,
-                                    candidate.referer,
-                                    candidateSubtitleCallback,
-                                    candidateLinkCallback,
-                                    diagnostics,
-                                    serverId,
-                                )
-                                diagnostics.info(
-                                    "server.attempt.finish",
-                                    "server" to serverId,
-                                    "status" to if (linkOffers.get() + subtitleOffers.get() > 0) {
-                                        "callback_observed"
-                                    } else {
-                                        "returned_without_callback"
-                                    },
-                                    "link_offers" to linkOffers.get(),
-                                    "subtitle_offers" to subtitleOffers.get(),
-                                    "duration_ms" to (SystemClock.elapsedRealtime() - startedAt),
-                                )
-                            }
-                        }
-                    } catch (cancelled: CancellationException) {
-                        diagnostics.warn(
-                            "server.attempt.cancelled",
+        val bkVideoEmbedQualities = ConcurrentHashMap.newKeySet<Int>()
+
+        suspend fun resolveOneCandidate(serverId: String, candidate: AnimeBlkomSourceCandidate): Int {
+            val startedAt = SystemClock.elapsedRealtime()
+            val source = AnimeBlkomDiagnosticSession.describeSource(
+                candidate.url,
+                AnimeBlkomParser.mediaType(candidate.url, candidate.mimeType),
+            )
+            val linkOffers = AtomicInteger()
+            val subtitleOffers = AtomicInteger()
+            val isBkVideoEmbed = AnimeBlkomParser.bkVideoMediaReferer(candidate.url) != null
+            val candidateLinkCallback: (ExtractorLink) -> Unit = { link ->
+                linkOffers.incrementAndGet()
+                if (isBkVideoEmbed) {
+                    AnimeBlkomParser.qualityValue(link.name, link.url)?.let(bkVideoEmbedQualities::add)
+                }
+                deliverLink(link, serverId, candidate.isDownload)
+            }
+            val observedSubtitleCallback = subtitleCallbackFor(serverId, candidate.isDownload)
+            val candidateSubtitleCallback: (SubtitleFile) -> Unit = { subtitle ->
+                subtitleOffers.incrementAndGet()
+                observedSubtitleCallback(subtitle)
+            }
+            diagnostics.info(
+                "server.attempt.queued",
+                "server" to serverId,
+                "host" to source.host,
+                "source_kind" to source.kind,
+                "download" to candidate.isDownload,
+            )
+            try {
+                val host = runCatching { URI(candidate.url).host.orEmpty().lowercase() }
+                    .getOrDefault(candidate.url)
+                val hostLock = synchronized(hostLocks) { hostLocks.getOrPut(host) { Mutex() } }
+                hostLock.withLock {
+                    semaphore.withPermit {
+                        diagnostics.info(
+                            "server.attempt.start",
                             "server" to serverId,
-                            "duration_ms" to (SystemClock.elapsedRealtime() - startedAt),
+                            "host" to source.host,
+                            "queue_wait_ms" to (SystemClock.elapsedRealtime() - startedAt),
+                            "parallel_limit" to MAX_CONCURRENT_RESOLVERS,
                         )
-                        throw cancelled
-                    } catch (exception: Exception) {
-                        diagnostics.warn(
-                            "server.attempt.failed",
+                        resolveCandidate(
+                            candidate,
+                            candidate.referer,
+                            candidateSubtitleCallback,
+                            candidateLinkCallback,
+                            diagnostics,
+                            serverId,
+                        )
+                        diagnostics.info(
+                            "server.attempt.finish",
                             "server" to serverId,
-                            "exception" to exception.javaClass.simpleName,
+                            "status" to if (linkOffers.get() + subtitleOffers.get() > 0) {
+                                "callback_observed"
+                            } else {
+                                "returned_without_callback"
+                            },
+                            "link_offers" to linkOffers.get(),
+                            "subtitle_offers" to subtitleOffers.get(),
                             "duration_ms" to (SystemClock.elapsedRealtime() - startedAt),
                         )
                     }
                 }
+            } catch (cancelled: CancellationException) {
+                diagnostics.warn(
+                    "server.attempt.cancelled",
+                    "server" to serverId,
+                    "duration_ms" to (SystemClock.elapsedRealtime() - startedAt),
+                )
+                throw cancelled
+            } catch (exception: Exception) {
+                diagnostics.warn(
+                    "server.attempt.failed",
+                    "server" to serverId,
+                    "exception" to exception.javaClass.simpleName,
+                    "duration_ms" to (SystemClock.elapsedRealtime() - startedAt),
+                )
+            }
+            return linkOffers.get()
+        }
+
+        val (bkVideoEmbedCandidates, otherResolverCandidates) = resolverCandidates.partition { (_, candidate) ->
+            AnimeBlkomParser.bkVideoMediaReferer(candidate.url) != null
+        }
+        // Parse the primary embed first so we can compare its direct qualities with the
+        // quality-specific fallback pages before deciding whether those extra requests are useful.
+        bkVideoEmbedCandidates.forEach { (serverId, candidate) ->
+            resolveOneCandidate(serverId, candidate)
+        }
+        val bkVideoProviderPageCandidates = otherResolverCandidates.filter { (_, candidate) ->
+            AnimeBlkomParser.isBkVideoProviderPageCandidate(candidate.url)
+        }
+        val bkVideoEmbedCoversFallbackQualities = bkVideoProviderPageCandidates.isNotEmpty() &&
+            bkVideoProviderPageCandidates.all { (_, candidate) ->
+                AnimeBlkomParser.qualityValue(candidate.qualityHint, candidate.url)
+                    ?.let(bkVideoEmbedQualities::contains) == true
+            }
+        val remainingResolverCandidates = if (bkVideoEmbedCoversFallbackQualities) {
+            otherResolverCandidates.filterNot { (serverId, candidate) ->
+                val skip = AnimeBlkomParser.isBkVideoProviderPageCandidate(candidate.url)
+                if (skip) {
+                    diagnostics.info(
+                        "server.attempt.skipped",
+                        "server" to serverId,
+                        "host" to "bkvideo.site",
+                        "source_kind" to "provider_page",
+                        "reason" to "bkvideo_embed_media_found",
+                    )
+                }
+                skip
+            }
+        } else {
+            otherResolverCandidates
+        }
+        supervisorScope {
+            remainingResolverCandidates.map { (serverId, candidate) ->
+                async { resolveOneCandidate(serverId, candidate) }
             }.awaitAll()
         }
         return emittedLinks.isNotEmpty()
