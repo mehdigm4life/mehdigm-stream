@@ -569,6 +569,7 @@ class AnimeBlkom(private val context: Context) : MainAPI() {
                 }
                 var finished = false
                 var verificationInProgress = false
+                var cloudflareChallengeObserved = false
 
                 fun complete(result: WebViewChallengeResult?) {
                     if (finished) return
@@ -597,7 +598,7 @@ class AnimeBlkom(private val context: Context) : MainAPI() {
                     Toast.makeText(activity, message, Toast.LENGTH_SHORT).show()
                 }
 
-                fun verifyAndCapturePage(showFeedback: Boolean = true) {
+                fun verifyAndCapturePage(isManualAttempt: Boolean = true) {
                     if (finished || verificationInProgress) return
                     verificationInProgress = true
                     val inspectScript = """
@@ -634,8 +635,11 @@ class AnimeBlkom(private val context: Context) : MainAPI() {
                                     html.indexOf('challenge-platform') >= 0 ||
                                     html.indexOf('/cdn-cgi/challenge-platform/') >= 0 ||
                                     (html.indexOf('cf-turnstile') >= 0 && html.indexOf('challenges.cloudflare.com') >= 0);
-                                var challenge = challengeTitle || (!sitePage &&
-                                    (challengeText || challengeNode || challengeMarkup));
+                                // Text, title, and live challenge widgets remain authoritative even
+                                // when Cloudflare serves them inside a page with AnimeBlkom branding.
+                                // Ignore only soft script markers on a recognized site page.
+                                var challenge = challengeTitle || challengeText || challengeNode ||
+                                    (!sitePage && challengeMarkup);
                                 return (d.readyState === 'complete' ? 'ready' : 'loading') + '|' +
                                     (challenge ? 'challenge' : 'clear');
                             } catch (e) { return 'loading|challenge'; }
@@ -649,6 +653,7 @@ class AnimeBlkom(private val context: Context) : MainAPI() {
                         }.getOrNull().orEmpty().split('|')
                         val ready = state.getOrNull(0) == "ready"
                         val stillChallenged = state.getOrNull(1) != "clear"
+                        if (ready && stillChallenged) cloudflareChallengeObserved = true
                         if (!ready || stillChallenged) {
                             verificationInProgress = false
                             showVerificationMessage(
@@ -657,7 +662,7 @@ class AnimeBlkom(private val context: Context) : MainAPI() {
                                 } else {
                                     "انتظر اكتمال تحميل الموقع ثم حاول المتابعة مجددًا."
                                 },
-                                showFeedback,
+                                isManualAttempt,
                             )
                             return@inspectPage
                         }
@@ -665,7 +670,7 @@ class AnimeBlkom(private val context: Context) : MainAPI() {
                         val currentUrl = webView.url.orEmpty()
                         if (!AnimeBlkomParser.isSiteUrl(currentUrl)) {
                             verificationInProgress = false
-                            showVerificationMessage("ارجع إلى صفحة blkom.com ثم حاول المتابعة.", showFeedback)
+                            showVerificationMessage("ارجع إلى صفحة blkom.com ثم حاول المتابعة.", isManualAttempt)
                             return@inspectPage
                         }
 
@@ -680,7 +685,7 @@ class AnimeBlkom(private val context: Context) : MainAPI() {
                                 verificationInProgress = false
                                 showVerificationMessage(
                                     "ما زالت صفحة التحقق ظاهرة. أكملها داخل WebView؛ سيستمر التحقق تلقائيًا.",
-                                    showFeedback,
+                                    isManualAttempt,
                                 )
                                 return@capturePage
                             }
@@ -690,6 +695,19 @@ class AnimeBlkom(private val context: Context) : MainAPI() {
                                 runCatching { cookieManager.getCookie(currentUrl) }.getOrNull(),
                                 runCatching { cookieManager.getCookie("${mainUrl.trimEnd('/')}/") }.getOrNull(),
                             )
+                            if (!isManualAttempt && !AnimeBlkomParser.canAutomaticallyAcceptWebViewPage(
+                                    currentUrl,
+                                    html,
+                                    cloudflareChallengeObserved,
+                                    cookies,
+                                )
+                            ) {
+                                // Do not close the dialog just because the page looks like the site;
+                                // wait for an observed challenge-to-clear transition or cf_clearance.
+                                verificationInProgress = false
+                                return@capturePage
+                            }
+
                             savedSiteCookies = mergeCookieHeaders(savedSiteCookies, cookies).orEmpty()
                             complete(WebViewChallengeResult(html, cookies))
                         }
@@ -699,7 +717,7 @@ class AnimeBlkom(private val context: Context) : MainAPI() {
                 val autoVerificationRunnable = object : Runnable {
                     override fun run() {
                         if (finished) return
-                        verifyAndCapturePage(showFeedback = false)
+                        verifyAndCapturePage(isManualAttempt = false)
                         handler.postDelayed(this, CLOUDFLARE_AUTO_VERIFY_INTERVAL_MS)
                     }
                 }
