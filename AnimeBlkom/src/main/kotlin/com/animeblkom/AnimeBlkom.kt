@@ -240,7 +240,7 @@ class AnimeBlkom(private val context: Context) : MainAPI() {
             ?: AnimeBlkomParser.fallbackAnimeUrlForWatch(watchUrl, mainUrl)
         val downloadPageUrl = titlePageUrl?.let { "${it.trimEnd('/')}/download" }
         val downloadPageHtml = if (episodeNumber != null && downloadPageUrl != null &&
-            watchCandidates.none { it.isDownload }
+            AnimeBlkomParser.shouldLoadDownloadPageFallback(watchCandidates)
         ) fetchText(downloadPageUrl, watchUrl) else null
         val downloadCandidates = if (episodeNumber != null && downloadPageHtml != null && downloadPageUrl != null) {
             AnimeBlkomParser.parseSourceCandidates(downloadPageHtml, downloadPageUrl, episodeNumber)
@@ -321,13 +321,22 @@ class AnimeBlkom(private val context: Context) : MainAPI() {
         }
         if (resolverCandidates.isEmpty()) return emittedLinks.isNotEmpty()
 
-        val semaphore = Semaphore(4)
+        // Many watch pages advertise several servers, sometimes more than one URL for the same
+        // host. Resolve conservatively: never fan out more than two requests at once, and do not
+        // hit the same provider concurrently when it rate-limits embeds.
+        val semaphore = Semaphore(MAX_CONCURRENT_RESOLVERS)
+        val hostLocks = ConcurrentHashMap<String, Mutex>()
         supervisorScope {
             resolverCandidates.map { candidate ->
                 async {
                     try {
-                        semaphore.withPermit {
-                            resolveCandidate(candidate, candidate.referer, safeSubtitleCallback, safeCallback)
+                        val host = runCatching { URI(candidate.url).host.orEmpty().lowercase() }
+                            .getOrDefault(candidate.url)
+                        val hostLock = synchronized(hostLocks) { hostLocks.getOrPut(host) { Mutex() } }
+                        hostLock.withLock {
+                            semaphore.withPermit {
+                                resolveCandidate(candidate, candidate.referer, safeSubtitleCallback, safeCallback)
+                            }
                         }
                     } catch (cancelled: CancellationException) {
                         throw cancelled
@@ -361,11 +370,11 @@ class AnimeBlkom(private val context: Context) : MainAPI() {
         }
 
         val bkVideoMediaReferer = AnimeBlkomParser.bkVideoMediaReferer(candidate.url)
-        if (isBlkomPlayer(candidate.url) || bkVideoMediaReferer != null) {
-            // The HAR shows BKVideo's embed fetched from AnimeBlkom's origin; its cross-origin
-            // video files use BKVideo's origin-only Referer.
-            val playerReferer = if (bkVideoMediaReferer != null) "${mainUrl.trimEnd('/')}/" else refererUrl
-            val playerHtml = fetchText(candidate.url, playerReferer)
+        if (bkVideoMediaReferer != null) {
+            // Fetch BKVideo's embed once with AnimeBlkom as Referer, then use the site's origin
+            // for its signed media URLs. Do not also invoke the generic extractor: that repeats
+            // the embed request and can amplify provider-side rate limits on playback retries.
+            val playerHtml = fetchText(candidate.url, "${mainUrl.trimEnd('/')}/")
             if (!playerHtml.isNullOrBlank()) {
                 AnimeBlkomParser.parseMediaSources(playerHtml, candidate.url).forEach { source ->
                     emitDirectMedia(
@@ -373,11 +382,31 @@ class AnimeBlkom(private val context: Context) : MainAPI() {
                         source.label.ifBlank { candidate.label },
                         source.qualityHint ?: candidate.qualityHint,
                         source.type,
-                        bkVideoMediaReferer ?: candidate.url,
+                        bkVideoMediaReferer,
                         callback,
                         isDownload = candidate.isDownload,
                     )
                 }
+            }
+            return
+        }
+
+        if (isBlkomPlayer(candidate.url)) {
+            val playerHtml = fetchText(candidate.url, refererUrl)
+            if (!playerHtml.isNullOrBlank()) {
+                val sources = AnimeBlkomParser.parseMediaSources(playerHtml, candidate.url)
+                sources.forEach { source ->
+                    emitDirectMedia(
+                        source.url,
+                        source.label.ifBlank { candidate.label },
+                        source.qualityHint ?: candidate.qualityHint,
+                        source.type,
+                        candidate.url,
+                        callback,
+                        isDownload = candidate.isDownload,
+                    )
+                }
+                if (sources.isNotEmpty()) return
             }
         }
 
@@ -818,6 +847,7 @@ class AnimeBlkom(private val context: Context) : MainAPI() {
     private companion object {
         const val DEFAULT_USER_AGENT = "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
         const val CLOUDFLARE_TIMEOUT_MS = 180_000L
+        const val MAX_CONCURRENT_RESOLVERS = 2
         @Volatile private var savedSiteCookies = ""
         val CATALOG_PATHS = setOf("animes-list", "anime-list", "movie-list", "ova-list", "ona-list", "special-list")
     }

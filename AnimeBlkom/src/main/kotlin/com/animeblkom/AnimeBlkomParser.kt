@@ -429,7 +429,7 @@ internal object AnimeBlkomParser {
             contextText: String? = null,
         ) {
             val url = absoluteUrl(rawUrl, pageUrl) ?: return
-            if (url == pageUrl || isClearlyNonMediaAsset(url)) return
+            if (url == pageUrl || isClearlyNonMediaAsset(url) || isNonPlayableYoutubeChannel(url)) return
             val type = mediaType(url, mimeType)
             val host = runCatching { URI(url).host.orEmpty().lowercase(Locale.ROOT) }.getOrDefault("")
             val path = runCatching { URI(url).path.orEmpty().lowercase(Locale.ROOT) }.getOrDefault("")
@@ -617,6 +617,10 @@ internal object AnimeBlkomParser {
             else -> null
         }
     }
+
+    /** Only visit a title's download page when the watch page exposes no viewing server. */
+    fun shouldLoadDownloadPageFallback(candidates: List<AnimeBlkomSourceCandidate>): Boolean =
+        candidates.none { !it.isDownload }
 
     fun qualityValue(rawHint: String?, rawUrl: String? = null): Int? {
         val text = (rawHint.orEmpty() + " " + rawUrl.orEmpty()).lowercase(Locale.ROOT)
@@ -861,6 +865,14 @@ internal object AnimeBlkomParser {
         return listOf(
             ".jpg", ".jpeg", ".png", ".gif", ".webp", ".svg", ".ico", ".css", ".js", ".woff", ".woff2",
         ).any(path::endsWith)
+    }
+
+    private fun isNonPlayableYoutubeChannel(url: String): Boolean {
+        val uri = runCatching { URI(url) }.getOrNull() ?: return false
+        val host = uri.host.orEmpty().lowercase(Locale.ROOT)
+        if (host !in setOf("youtube.com", "www.youtube.com", "m.youtube.com")) return false
+        val firstPathSegment = uri.path.orEmpty().trim('/').substringBefore('/').lowercase(Locale.ROOT)
+        return firstPathSegment in setOf("c", "channel", "user") || firstPathSegment.startsWith("@")
     }
 
     private fun pathSegments(url: String): List<String> =
