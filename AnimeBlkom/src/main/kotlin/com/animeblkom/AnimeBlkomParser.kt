@@ -429,7 +429,7 @@ internal object AnimeBlkomParser {
             contextText: String? = null,
         ) {
             val url = absoluteUrl(rawUrl, pageUrl) ?: return
-            if (url == pageUrl || isClearlyNonMediaAsset(url)) return
+            if (url == pageUrl || isClearlyNonMediaAsset(url) || isNonPlayableYoutubeChannel(url)) return
             val type = mediaType(url, mimeType)
             val host = runCatching { URI(url).host.orEmpty().lowercase(Locale.ROOT) }.getOrDefault("")
             val path = runCatching { URI(url).path.orEmpty().lowercase(Locale.ROOT) }.getOrDefault("")
