@@ -201,6 +201,22 @@ internal object AnimeBlkomParser {
         !pageUrl.isNullOrBlank() && isSiteUrl(pageUrl) &&
             !html.isNullOrBlank() && !isCloudflareChallenge(code = 200, body = html)
 
+    fun canAutomaticallyAcceptWebViewPage(
+        pageUrl: String?,
+        html: String?,
+        challengeObserved: Boolean,
+        cookieHeader: String?,
+    ): Boolean = isVerifiedWebViewPage(pageUrl, html) &&
+        (challengeObserved || hasCloudflareClearanceCookie(cookieHeader))
+
+    fun hasCloudflareClearanceCookie(cookieHeader: String?): Boolean =
+        cookieHeader.orEmpty().split(';').any { cookie ->
+            val separator = cookie.indexOf('=')
+            separator > 0 && cookie.substring(0, separator).trim()
+                .equals("cf_clearance", ignoreCase = true) &&
+                cookie.substring(separator + 1).trim().isNotEmpty()
+        }
+
     fun kindForDetailUrl(rawUrl: String, baseUrl: String = SITE_URL): AnimeBlkomKind? {
         val absolute = absoluteUrl(rawUrl, baseUrl) ?: return null
         if (!isSiteUrl(absolute)) return null

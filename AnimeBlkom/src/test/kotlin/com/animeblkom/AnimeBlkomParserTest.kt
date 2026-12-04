@@ -80,6 +80,36 @@ class AnimeBlkomParserTest {
     }
 
     @Test
+    fun autoAcceptRequiresChallengeTransitionOrClearanceCookie() {
+        val sitePage = "<html><title>AnimeBlkom</title><a href='/watch/demo/1'>Episode</a></html>"
+        val challengePage = "<html><title>Just a moment...</title><div id='challenge-platform'></div></html>"
+
+        assertTrue(
+            AnimeBlkomParser.canAutomaticallyAcceptWebViewPage(
+                "https://blkom.com/", sitePage, challengeObserved = true, cookieHeader = null,
+            ),
+        )
+        assertTrue(
+            AnimeBlkomParser.canAutomaticallyAcceptWebViewPage(
+                "https://www.blkom.com/", sitePage, challengeObserved = false,
+                cookieHeader = "other=value; CF_CLEARANCE=clearance-token",
+            ),
+        )
+        assertFalse(
+            AnimeBlkomParser.canAutomaticallyAcceptWebViewPage(
+                "https://blkom.com/", sitePage, challengeObserved = false, cookieHeader = "other=value",
+            ),
+        )
+        assertFalse(
+            AnimeBlkomParser.canAutomaticallyAcceptWebViewPage(
+                "https://blkom.com/", challengePage, challengeObserved = true,
+                cookieHeader = "cf_clearance=clearance-token",
+            ),
+        )
+        assertFalse(AnimeBlkomParser.hasCloudflareClearanceCookie("other=value; cf_clearance="))
+    }
+
+    @Test
     fun acceptsARealSitePageEvenIfItsHtmlContainsCloudflareScriptMarkers() {
         val html = """
             <html>
