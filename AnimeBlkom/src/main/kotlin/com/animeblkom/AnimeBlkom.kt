@@ -128,7 +128,9 @@ class AnimeBlkom(private val context: Context) : MainAPI() {
             }
             val html = fetchText(mainUrl, "$mainUrl/")
                 ?: return newHomePageResponse(listOf(HomePageList(request.name, emptyList())), hasNext = false)
-            val items = AnimeBlkomParser.parseHomeEpisodes(html, mainUrl).map(::toHomeSearchResponse)
+            val homeReferer = "${mainUrl.trimEnd('/')}/"
+            val items = AnimeBlkomParser.parseHomeEpisodes(html, mainUrl)
+                .map { toHomeSearchResponse(it, homeReferer) }
             return newHomePageResponse(listOf(HomePageList(request.name, items)), hasNext = false)
         }
 
@@ -140,7 +142,8 @@ class AnimeBlkom(private val context: Context) : MainAPI() {
         val catalogUrl = AnimeBlkomParser.catalogUrl(catalogRequest, currentPage, mainUrl)
         val html = fetchText(catalogUrl, "$mainUrl/")
             ?: return newHomePageResponse(listOf(HomePageList(request.name, emptyList())), hasNext = false)
-        val results = AnimeBlkomParser.parseCatalogItems(html, catalogUrl).map(::toSearchResponse)
+        val results = AnimeBlkomParser.parseCatalogItems(html, catalogUrl)
+            .map { toSearchResponse(it, catalogUrl) }
         val hasNext = AnimeBlkomParser.hasNextPage(html, currentPage, results.size)
         return newHomePageResponse(listOf(HomePageList(request.name, results)), hasNext = hasNext)
     }
@@ -159,7 +162,8 @@ class AnimeBlkom(private val context: Context) : MainAPI() {
         val searchUrl = AnimeBlkomParser.searchUrl(term, currentPage, mainUrl)
         val html = fetchText(searchUrl, "$mainUrl/")
             ?: return newSearchResponseList(emptyList(), hasNext = false)
-        val results = AnimeBlkomParser.parseCatalogItems(html, searchUrl).map(::toSearchResponse)
+        val results = AnimeBlkomParser.parseCatalogItems(html, searchUrl)
+            .map { toSearchResponse(it, searchUrl) }
         val hasNext = AnimeBlkomParser.hasNextPage(html, currentPage, results.size)
         return newSearchResponseList(results, hasNext = hasNext)
     }
@@ -180,11 +184,13 @@ class AnimeBlkom(private val context: Context) : MainAPI() {
 
         val details = AnimeBlkomParser.parseTitlePage(html, pageUrl) ?: return null
         val score = details.score?.let { runCatching { Score.from10(it) }.getOrNull() }
+        val posterHeaders = posterHeadersFor(details.posterUrl, pageUrl)
 
         if (details.kind == AnimeBlkomKind.MOVIE) {
             val watchUrl = details.episodes.firstOrNull()?.url ?: return null
             return newMovieLoadResponse(details.title, details.url, TvType.AnimeMovie, watchUrl) {
                 this.posterUrl = details.posterUrl
+                this.posterHeaders = posterHeaders
                 this.plot = details.plot
                 this.year = details.year
                 this.tags = details.tags
@@ -206,6 +212,7 @@ class AnimeBlkom(private val context: Context) : MainAPI() {
         }
         return newAnimeLoadResponse(details.title, details.url, type) {
             this.posterUrl = details.posterUrl
+            this.posterHeaders = posterHeaders
             this.plot = details.plot
             this.year = details.year
             this.tags = details.tags
@@ -353,8 +360,12 @@ class AnimeBlkom(private val context: Context) : MainAPI() {
             return
         }
 
-        if (isBlkomPlayer(candidate.url)) {
-            val playerHtml = fetchText(candidate.url, refererUrl)
+        val bkVideoMediaReferer = AnimeBlkomParser.bkVideoMediaReferer(candidate.url)
+        if (isBlkomPlayer(candidate.url) || bkVideoMediaReferer != null) {
+            // The HAR shows BKVideo's embed fetched from AnimeBlkom's origin; its cross-origin
+            // video files use BKVideo's origin-only Referer.
+            val playerReferer = if (bkVideoMediaReferer != null) "${mainUrl.trimEnd('/')}/" else refererUrl
+            val playerHtml = fetchText(candidate.url, playerReferer)
             if (!playerHtml.isNullOrBlank()) {
                 AnimeBlkomParser.parseMediaSources(playerHtml, candidate.url).forEach { source ->
                     emitDirectMedia(
@@ -362,7 +373,7 @@ class AnimeBlkom(private val context: Context) : MainAPI() {
                         source.label.ifBlank { candidate.label },
                         source.qualityHint ?: candidate.qualityHint,
                         source.type,
-                        candidate.url,
+                        bkVideoMediaReferer ?: candidate.url,
                         callback,
                         isDownload = candidate.isDownload,
                     )
@@ -768,7 +779,24 @@ class AnimeBlkom(private val context: Context) : MainAPI() {
             listOf("/embed", "/player", "/video").any { path == it || path.startsWith("$it/") }
     }
 
-    private fun toSearchResponse(item: AnimeBlkomCatalogItem): SearchResponse {
+    private fun posterHeadersFor(posterUrl: String?, pageUrl: String?): Map<String, String> {
+        // Mirror the successful first-party upload request recorded in the HAR: same-site
+        // Referer and available cookies let image requests reuse the user's Cloudflare clearance.
+        val imageUrl = AnimeBlkomParser.absoluteUrl(posterUrl, mainUrl) ?: return emptyMap()
+        if (!AnimeBlkomParser.isSiteUrl(imageUrl)) return emptyMap()
+
+        val referer = AnimeBlkomParser.absoluteUrl(pageUrl, mainUrl)
+            ?.takeIf(AnimeBlkomParser::isSiteUrl)
+            ?: "${mainUrl.trimEnd('/')}/"
+        return buildMap {
+            put("User-Agent", userAgent)
+            put("Accept", "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8")
+            put("Referer", referer)
+            siteCookieHeader(imageUrl)?.takeIf(String::isNotBlank)?.let { put("Cookie", it) }
+        }
+    }
+
+    private fun toSearchResponse(item: AnimeBlkomCatalogItem, pageUrl: String): SearchResponse {
         val type = when (item.kind) {
             AnimeBlkomKind.ANIME -> TvType.Anime
             AnimeBlkomKind.MOVIE -> TvType.AnimeMovie
@@ -776,13 +804,15 @@ class AnimeBlkom(private val context: Context) : MainAPI() {
         }
         return newAnimeSearchResponse(item.title, item.url, type) {
             this.posterUrl = item.posterUrl
+            this.posterHeaders = posterHeadersFor(item.posterUrl, pageUrl)
             item.score?.let { rating -> this.score = runCatching { Score.from10(rating) }.getOrNull() }
         }
     }
 
-    private fun toHomeSearchResponse(item: AnimeBlkomHomeItem): SearchResponse =
+    private fun toHomeSearchResponse(item: AnimeBlkomHomeItem, pageUrl: String): SearchResponse =
         newAnimeSearchResponse(item.title, item.watchUrl, TvType.Anime) {
             this.posterUrl = item.posterUrl
+            this.posterHeaders = posterHeadersFor(item.posterUrl, pageUrl)
         }
 
     private companion object {

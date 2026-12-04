@@ -122,6 +122,18 @@ internal object AnimeBlkomParser {
         return host == "blkom.com" || host.endsWith(".blkom.com")
     }
 
+    /** Returns the origin-only Referer observed for BKVideo media requests, or null for other URLs. */
+    fun bkVideoMediaReferer(rawUrl: String?): String? {
+        val absolute = absoluteUrl(rawUrl, SITE_URL) ?: return null
+        val uri = runCatching { URI(absolute) }.getOrNull() ?: return null
+        val host = uri.host?.lowercase(Locale.ROOT) ?: return null
+        val pathSegments = uri.path.orEmpty().split('/').filter(String::isNotBlank)
+        if (host != "bkvideo.site" || pathSegments.size != 2 ||
+            !pathSegments[0].equals("embedvideo", ignoreCase = true)
+        ) return null
+        return "${uri.scheme}://$host/"
+    }
+
     fun isCloudflareChallenge(
         code: Int,
         body: String,
