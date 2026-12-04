@@ -331,7 +331,7 @@ class AnimeBlkom(private val context: Context) : MainAPI() {
         }
     }
 
-    private fun emitDirectMedia(
+    private suspend fun emitDirectMedia(
         url: String,
         serverName: String,
         qualityHint: String?,
