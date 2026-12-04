@@ -197,6 +197,10 @@ internal object AnimeBlkomParser {
             (visibleText.contains("ray id") && hasCloudflareSignal)
     }
 
+    fun isVerifiedWebViewPage(pageUrl: String?, html: String?): Boolean =
+        !pageUrl.isNullOrBlank() && isSiteUrl(pageUrl) &&
+            !html.isNullOrBlank() && !isCloudflareChallenge(code = 200, body = html)
+
     fun kindForDetailUrl(rawUrl: String, baseUrl: String = SITE_URL): AnimeBlkomKind? {
         val absolute = absoluteUrl(rawUrl, baseUrl) ?: return null
         if (!isSiteUrl(absolute)) return null

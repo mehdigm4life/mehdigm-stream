@@ -63,6 +63,23 @@ class AnimeBlkomParserTest {
     }
 
     @Test
+    fun acceptsVerifiedWebViewOnlyForAUsableAnimeBlkomPage() {
+        val sitePage = """
+            <html>
+              <head><title>آخر الحلقات - AnimeBlkom</title></head>
+              <body><a href="/watch/demo/1">Episode 1</a></body>
+            </html>
+        """.trimIndent()
+        val challengePage = "<html><title>Just a moment...</title><div id='challenge-platform'></div></html>"
+
+        assertTrue(AnimeBlkomParser.isVerifiedWebViewPage("https://blkom.com/", sitePage))
+        assertFalse(AnimeBlkomParser.isVerifiedWebViewPage("https://example.org/", sitePage))
+        assertFalse(AnimeBlkomParser.isVerifiedWebViewPage("https://blkom.com/", challengePage))
+        assertFalse(AnimeBlkomParser.isVerifiedWebViewPage("https://blkom.com/", " "))
+        assertFalse(AnimeBlkomParser.isVerifiedWebViewPage(null, sitePage))
+    }
+
+    @Test
     fun acceptsARealSitePageEvenIfItsHtmlContainsCloudflareScriptMarkers() {
         val html = """
             <html>
