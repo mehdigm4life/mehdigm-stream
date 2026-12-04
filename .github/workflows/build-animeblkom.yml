@@ -115,6 +115,7 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: read
+      checks: write
 
     steps:
       - name: Check out source
@@ -137,3 +138,79 @@ jobs:
           ANIMEBLKOM_LIVE_E2E: '1'
           ANIMEBLKOM_WATCH_URL: ${{ github.event_name == 'workflow_dispatch' && inputs.watch_url || '' }}
         run: scripts/run-animeblkom-live-smoke.sh
+
+      - name: Publish live probe diagnostics to a GitHub Check
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_SHA: ${{ github.sha }}
+          GH_REPO: ${{ github.repository }}
+          JOB_STATUS: ${{ job.status }}
+          TEST_RESULT_PATH: AnimeBlkom/build/test-results/testDebugUnitTest/TEST-com.animeblkom.AnimeBlkomLiveE2ETest.xml
+        run: |
+          python3 - <<'PY'
+          import glob
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import subprocess
+          import xml.etree.ElementTree as ET
+
+          def scrub(value):
+              value = re.sub(r"(?i)(https?://[^\s?#]+)\?[^\s#]*", r"\1?[query-redacted]", value)
+              value = re.sub(r"(?i)\b(token|expires|sig|signature)=([^&\s]+)", r"\1=[redacted]", value)
+              value = re.sub(r"(?im)\b(authorization|cookie|set-cookie)\s*[:=]\s*[^\r\n]*", r"\1: [redacted]", value)
+              return value[:12000]
+
+          total = passed = skipped = failed = 0
+          diagnostics = []
+          for path in glob.glob(os.environ["TEST_RESULT_PATH"]):
+              try:
+                  root = ET.parse(path).getroot()
+              except (OSError, ET.ParseError):
+                  continue
+              for case in root.iter("testcase"):
+                  total += 1
+                  output = case.findtext("system-out") or root.findtext("system-out") or ""
+                  if output.strip():
+                      diagnostics.append(output.strip())
+                  skip = case.find("skipped")
+                  failure = case.find("failure")
+                  if failure is None:
+                      failure = case.find("error")
+                  if skip is not None:
+                      skipped += 1
+                      diagnostics.append("Skipped: " + (skip.get("message") or skip.text or "no reason"))
+                  elif failure is not None:
+                      failed += 1
+                      diagnostics.append("Failure: " + (failure.get("message") or failure.text or "failed"))
+                  else:
+                      passed += 1
+
+          status = os.environ.get("JOB_STATUS", "failure")
+          conclusion = status if status in {"success", "failure", "cancelled"} else "failure"
+          summary = (
+              f"JUnit: total={total}, passed={passed}, skipped={skipped}, failed={failed}\n\n"
+              + ("\n\n".join(diagnostics) if diagnostics else "No JUnit diagnostics were produced.")
+          )
+          summary = scrub(summary)
+          Path(os.environ["GITHUB_STEP_SUMMARY"]).write_text("### AnimeBlkom live media probe\n\n" + summary + "\n", encoding="utf-8")
+
+          payload = {
+              "name": "AnimeBlkom Live Media Probe",
+              "head_sha": os.environ["GH_SHA"],
+              "status": "completed",
+              "conclusion": conclusion,
+              "output": {
+                  "title": f"AnimeBlkom live media probe ({conclusion})",
+                  "summary": summary,
+              },
+          }
+          payload_path = Path(os.environ["RUNNER_TEMP"]) / "animeblkom-live-check.json"
+          payload_path.write_text(json.dumps(payload), encoding="utf-8")
+          subprocess.run(
+              ["gh", "api", "--method", "POST", f"repos/{os.environ['GH_REPO']}/check-runs", "--input", str(payload_path)],
+              check=True,
+          )
+          PY
