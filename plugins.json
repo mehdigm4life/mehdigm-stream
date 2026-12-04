@@ -408,7 +408,7 @@
         "description": "أنمي عرب (Anime3rb) — مشاهدة وتحميل الأنمي المترجم بجودات متعددة."
     },
     {
-        "iconUrl": "https://blkom.com/favicon.ico",
+        "iconUrl": "https://raw.githubusercontent.com/mehdigm4life/mehdigm-stream/main/build/AnimeBlkom.png",
         "apiVersion": 1,
         "repositoryUrl": "https://github.com/mehdigm4life/mehdigm-stream",
         "fileSize": 102646,
