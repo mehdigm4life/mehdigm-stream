@@ -7,6 +7,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.view.Gravity
 import android.view.ViewGroup
 import android.view.WindowManager
@@ -59,6 +60,7 @@ import kotlinx.coroutines.sync.withPermit
 import org.json.JSONTokener
 import java.net.URI
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.coroutines.resume
 
 class AnimeBlkom(private val context: Context) : MainAPI() {
@@ -232,94 +234,394 @@ class AnimeBlkom(private val context: Context) : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit,
     ): Boolean {
-        val watchUrl = AnimeBlkomParser.absoluteUrl(data, mainUrl) ?: return false
-        val watchHtml = fetchText(watchUrl, "$mainUrl/") ?: return false
+        val diagnostics = AnimeBlkomDiagnosticSession()
+        val startedAt = SystemClock.elapsedRealtime()
+        diagnostics.info(
+            "session.start",
+            "operation" to "load_links",
+            "scope" to "extension",
+            "casting" to isCasting,
+        )
+        return try {
+            val result = loadLinksWithDiagnostics(
+                data = data,
+                subtitleCallback = subtitleCallback,
+                callback = callback,
+                diagnostics = diagnostics,
+            )
+            diagnostics.info(
+                "session.finish",
+                "result" to result,
+                "duration_ms" to (SystemClock.elapsedRealtime() - startedAt),
+                "links_issued" to diagnostics.linksIssued,
+                "links_duplicated" to diagnostics.linksDuplicated,
+                "subtitles_issued" to diagnostics.subtitlesIssued,
+                "subtitles_duplicated" to diagnostics.subtitlesDuplicated,
+            )
+            diagnostics.info(
+                "handoff.boundary",
+                "stage" to "load_links_returned",
+                "player_result_observed" to false,
+                "cloudstream_download_result_observed" to false,
+            )
+            result
+        } catch (cancelled: CancellationException) {
+            diagnostics.warn(
+                "session.cancelled",
+                "duration_ms" to (SystemClock.elapsedRealtime() - startedAt),
+            )
+            throw cancelled
+        } catch (exception: Exception) {
+            diagnostics.warn(
+                "session.exception",
+                "exception" to exception.javaClass.simpleName,
+                "duration_ms" to (SystemClock.elapsedRealtime() - startedAt),
+            )
+            throw exception
+        }
+    }
+
+    private suspend fun loadLinksWithDiagnostics(
+        data: String,
+        subtitleCallback: (SubtitleFile) -> Unit,
+        callback: (ExtractorLink) -> Unit,
+        diagnostics: AnimeBlkomDiagnosticSession,
+    ): Boolean {
+        val watchUrl = AnimeBlkomParser.absoluteUrl(data, mainUrl) ?: run {
+            diagnostics.warn("flow.stop", "stage" to "watch_url", "reason" to "invalid_or_unsupported_url")
+            return false
+        }
+        val watchHtml = fetchText(watchUrl, "$mainUrl/", diagnostics, "watch_page") ?: run {
+            diagnostics.warn("flow.stop", "stage" to "watch_page", "reason" to "page_unavailable")
+            return false
+        }
+        val watchSource = AnimeBlkomDiagnosticSession.describeSource(watchUrl)
+        diagnostics.info(
+            "page.parse.start",
+            "page" to "watch_page",
+            "host" to watchSource.host,
+            "html_chars" to watchHtml.length,
+        )
         val watchCandidates = AnimeBlkomParser.parseSourceCandidates(watchHtml, watchUrl)
+        diagnostics.info("candidate.parse.complete", "page" to "watch_page", "count" to watchCandidates.size)
+        watchCandidates.forEachIndexed { index, candidate ->
+            val source = AnimeBlkomDiagnosticSession.describeSource(
+                candidate.url,
+                AnimeBlkomParser.mediaType(candidate.url, candidate.mimeType),
+            )
+            diagnostics.info(
+                "source.discovered",
+                "page" to "watch_page",
+                "index" to (index + 1),
+                "host" to source.host,
+                "kind" to source.kind,
+                "download" to candidate.isDownload,
+                "media_type" to (
+                    AnimeBlkomParser.mediaType(candidate.url, candidate.mimeType)?.name?.lowercase() ?: "resolver"
+                ),
+                "quality" to (AnimeBlkomParser.qualityValue(candidate.qualityHint, candidate.url) ?: -1),
+            )
+        }
+
         val episodeNumber = AnimeBlkomParser.episodeNumberFromWatchUrl(watchUrl, mainUrl)
         val titlePageUrl = AnimeBlkomParser.findDetailUrlFromWatch(watchHtml, watchUrl)
             ?: AnimeBlkomParser.fallbackAnimeUrlForWatch(watchUrl, mainUrl)
         val downloadPageUrl = titlePageUrl?.let { "${it.trimEnd('/')}/download" }
-        val downloadPageHtml = if (episodeNumber != null && downloadPageUrl != null &&
-            AnimeBlkomParser.shouldLoadDownloadPageFallback(watchCandidates)
-        ) fetchText(downloadPageUrl, watchUrl) else null
+        val needsDownloadFallback = AnimeBlkomParser.shouldLoadDownloadPageFallback(watchCandidates)
+        val shouldFetchDownloadPage = episodeNumber != null && downloadPageUrl != null && needsDownloadFallback
+        val downloadFallbackReason = when {
+            !needsDownloadFallback -> "watch_sources_present"
+            episodeNumber == null -> "episode_number_unavailable"
+            downloadPageUrl == null -> "title_page_unavailable"
+            else -> "fallback_required"
+        }
+        diagnostics.info(
+            "download.fallback.decision",
+            "needed" to needsDownloadFallback,
+            "requested" to shouldFetchDownloadPage,
+            "episode_known" to (episodeNumber != null),
+            "title_page_available" to (downloadPageUrl != null),
+            "reason" to downloadFallbackReason,
+        )
+        val downloadPageHtml = if (shouldFetchDownloadPage) {
+            fetchText(downloadPageUrl!!, watchUrl, diagnostics, "download_fallback_page")
+        } else {
+            null
+        }
         val downloadCandidates = if (episodeNumber != null && downloadPageHtml != null && downloadPageUrl != null) {
             AnimeBlkomParser.parseSourceCandidates(downloadPageHtml, downloadPageUrl, episodeNumber)
         } else {
             emptyList()
         }
-        val candidates = LinkedHashMap<String, AnimeBlkomSourceCandidate>().apply {
-            (watchCandidates + downloadCandidates).forEach { candidate ->
+        diagnostics.info(
+            "candidate.parse.complete",
+            "page" to "download_page",
+            "status" to when {
+                downloadPageHtml != null -> "parsed"
+                shouldFetchDownloadPage -> "fetch_failed"
+                else -> "not_requested"
+            },
+            "count" to downloadCandidates.size,
+        )
+        downloadCandidates.forEachIndexed { index, candidate ->
+            val source = AnimeBlkomDiagnosticSession.describeSource(
+                candidate.url,
+                AnimeBlkomParser.mediaType(candidate.url, candidate.mimeType),
+            )
+            diagnostics.info(
+                "source.discovered",
+                "page" to "download_page",
+                "index" to (index + 1),
+                "host" to source.host,
+                "kind" to source.kind,
+                "download" to candidate.isDownload,
+                "media_type" to (
+                    AnimeBlkomParser.mediaType(candidate.url, candidate.mimeType)?.name?.lowercase() ?: "resolver"
+                ),
+                "quality" to (AnimeBlkomParser.qualityValue(candidate.qualityHint, candidate.url) ?: -1),
+            )
+        }
+
+        val candidateMap = LinkedHashMap<String, AnimeBlkomSourceCandidate>()
+        var duplicateCandidateCount = 0
+        (watchCandidates.map { "watch_page" to it } + downloadCandidates.map { "download_page" to it })
+            .forEach { (page, candidate) ->
                 val key = candidate.url.substringBefore('#')
-                val previous = get(key)
-                put(
-                    key,
-                    if (previous == null) candidate else previous.copy(
+                val previous = candidateMap[key]
+                if (previous == null) {
+                    candidateMap[key] = candidate
+                } else {
+                    duplicateCandidateCount++
+                    val source = AnimeBlkomDiagnosticSession.describeSource(
+                        candidate.url,
+                        AnimeBlkomParser.mediaType(candidate.url, candidate.mimeType),
+                    )
+                    diagnostics.info(
+                        "source.duplicate",
+                        "stage" to "candidate_merge",
+                        "page" to page,
+                        "host" to source.host,
+                        "kind" to source.kind,
+                    )
+                    candidateMap[key] = previous.copy(
                         label = previous.label.takeIf(String::isNotBlank) ?: candidate.label,
                         qualityHint = previous.qualityHint ?: candidate.qualityHint,
                         isDownload = previous.isDownload || candidate.isDownload,
                         mimeType = previous.mimeType ?: candidate.mimeType,
                         episodeNumber = previous.episodeNumber ?: candidate.episodeNumber,
                         referer = if (candidate.isDownload) candidate.referer else previous.referer,
-                    ),
-                )
+                    )
+                }
             }
-        }.values.toList()
+        val candidates = candidateMap.values.toList()
+        diagnostics.info(
+            "candidate.merge.complete",
+            "watch_count" to watchCandidates.size,
+            "download_count" to downloadCandidates.size,
+            "unique_count" to candidates.size,
+            "duplicates" to duplicateCandidateCount,
+        )
         val downloadSources = if (episodeNumber != null && downloadPageHtml != null && downloadPageUrl != null) {
             AnimeBlkomParser.parseMediaSources(downloadPageHtml, downloadPageUrl, episodeNumber)
         } else {
             emptyList()
         }
+        diagnostics.info(
+            "media.parse.complete",
+            "page" to "download_page",
+            "count" to downloadSources.size,
+            "status" to if (downloadPageHtml != null) "parsed" else "not_parsed",
+        )
 
         val emittedLinks = ConcurrentHashMap.newKeySet<String>()
         val emittedSubtitles = ConcurrentHashMap.newKeySet<String>()
         val linkLock = Any()
         val subtitleLock = Any()
-        val safeCallback: (ExtractorLink) -> Unit = { link ->
-            if (link.url.isNotBlank() && emittedLinks.add(link.url)) {
-                synchronized(linkLock) { callback(link) }
+
+        fun deliverLink(link: ExtractorLink, origin: String, isDownload: Boolean) {
+            if (link.url.isBlank()) {
+                diagnostics.info("link.skipped", "kind" to "video", "origin" to origin, "reason" to "blank_url")
+                return
             }
-        }
-        val safeSubtitleCallback: (SubtitleFile) -> Unit = { subtitle ->
-            if (subtitle.url.isNotBlank() && emittedSubtitles.add(subtitle.url)) {
-                synchronized(subtitleLock) { subtitleCallback(subtitle) }
+            val source = AnimeBlkomDiagnosticSession.describeSource(link.url)
+            val mediaType = AnimeBlkomParser.mediaType(link.url)?.name?.lowercase() ?: "unknown"
+            if (!emittedLinks.add(link.url)) {
+                diagnostics.recordLinkDuplicate()
+                diagnostics.info(
+                    "link.duplicate",
+                    "kind" to "video",
+                    "origin" to origin,
+                    "host" to source.host,
+                    "source_kind" to source.kind,
+                    "media_type" to mediaType,
+                    "quality" to link.quality,
+                    "download" to isDownload,
+                )
+                return
+            }
+            try {
+                synchronized(linkLock) { callback(link) }
+                diagnostics.recordLinkIssued()
+                diagnostics.info(
+                    "link.issued",
+                    "kind" to "video",
+                    "origin" to origin,
+                    "host" to source.host,
+                    "source_kind" to source.kind,
+                    "media_type" to mediaType,
+                    "quality" to link.quality,
+                    "download" to isDownload,
+                )
+            } catch (cancelled: CancellationException) {
+                diagnostics.warn("link.callback_cancelled", "kind" to "video", "origin" to origin)
+                throw cancelled
+            } catch (exception: Exception) {
+                diagnostics.warn(
+                    "link.callback_failed",
+                    "kind" to "video",
+                    "origin" to origin,
+                    "exception" to exception.javaClass.simpleName,
+                )
+                throw exception
             }
         }
 
-        val directCandidates = candidates.filter {
-            AnimeBlkomParser.mediaType(it.url, it.mimeType) != null
+        fun linkCallbackFor(origin: String, isDownload: Boolean): (ExtractorLink) -> Unit = { link ->
+            deliverLink(link, origin, isDownload)
         }
-        directCandidates.forEach { candidate ->
+
+        fun deliverSubtitle(subtitle: SubtitleFile, origin: String, isDownload: Boolean) {
+            if (subtitle.url.isBlank()) {
+                diagnostics.info(
+                    "link.skipped",
+                    "kind" to "subtitle",
+                    "origin" to origin,
+                    "download" to isDownload,
+                    "reason" to "blank_url",
+                )
+                return
+            }
+            val source = AnimeBlkomDiagnosticSession.describeSource(subtitle.url)
+            if (!emittedSubtitles.add(subtitle.url)) {
+                diagnostics.recordSubtitleDuplicate()
+                diagnostics.info(
+                    "link.duplicate",
+                    "kind" to "subtitle",
+                    "origin" to origin,
+                    "host" to source.host,
+                    "source_kind" to source.kind,
+                    "download" to isDownload,
+                )
+                return
+            }
+            try {
+                synchronized(subtitleLock) { subtitleCallback(subtitle) }
+                diagnostics.recordSubtitleIssued()
+                diagnostics.info(
+                    "link.issued",
+                    "kind" to "subtitle",
+                    "origin" to origin,
+                    "host" to source.host,
+                    "source_kind" to source.kind,
+                    "download" to isDownload,
+                )
+            } catch (cancelled: CancellationException) {
+                diagnostics.warn("link.callback_cancelled", "kind" to "subtitle", "origin" to origin)
+                throw cancelled
+            } catch (exception: Exception) {
+                diagnostics.warn(
+                    "link.callback_failed",
+                    "kind" to "subtitle",
+                    "origin" to origin,
+                    "exception" to exception.javaClass.simpleName,
+                )
+                throw exception
+            }
+        }
+
+        fun subtitleCallbackFor(origin: String, isDownload: Boolean): (SubtitleFile) -> Unit = { subtitle ->
+            deliverSubtitle(subtitle, origin, isDownload)
+        }
+
+        val candidateRefs = candidates.mapIndexed { index, candidate ->
+            "server_${index + 1}" to candidate
+        }
+        val directCandidates = candidateRefs.filter { (_, candidate) ->
+            AnimeBlkomParser.mediaType(candidate.url, candidate.mimeType) != null
+        }
+        diagnostics.info(
+            "candidate.classification",
+            "direct" to directCandidates.size,
+            "resolver" to (candidateRefs.size - directCandidates.size),
+        )
+        directCandidates.forEach { (serverId, candidate) ->
             val type = AnimeBlkomParser.mediaType(candidate.url, candidate.mimeType) ?: return@forEach
+            val source = AnimeBlkomDiagnosticSession.describeSource(candidate.url, type)
+            diagnostics.info(
+                "media.direct_candidate",
+                "server" to serverId,
+                "host" to source.host,
+                "source_kind" to source.kind,
+                "media_type" to type.name.lowercase(),
+                "download" to candidate.isDownload,
+                "quality" to (AnimeBlkomParser.qualityValue(candidate.qualityHint, candidate.url) ?: -1),
+            )
             emitDirectMedia(
                 candidate.url,
                 candidate.label,
                 candidate.qualityHint,
                 type,
                 candidate.referer,
-                safeCallback,
+                linkCallbackFor(serverId, candidate.isDownload),
                 isDownload = candidate.isDownload,
+                diagnostics = diagnostics,
+                diagnosticOrigin = serverId,
             )
         }
 
         // Also handle streams embedded directly in the watch document before trying host extractors.
-        AnimeBlkomParser.parseMediaSources(watchHtml, watchUrl).forEach { source ->
-            emitDirectMedia(source.url, source.label, source.qualityHint, source.type, watchUrl, safeCallback)
+        val watchMediaSources = AnimeBlkomParser.parseMediaSources(watchHtml, watchUrl)
+        diagnostics.info("media.parse.complete", "page" to "watch_page", "count" to watchMediaSources.size)
+        watchMediaSources.forEachIndexed { index, source ->
+            val origin = "watch_media_${index + 1}"
+            emitDirectMedia(
+                source.url,
+                source.label,
+                source.qualityHint,
+                source.type,
+                watchUrl,
+                linkCallbackFor(origin, isDownload = false),
+                diagnostics = diagnostics,
+                diagnosticOrigin = origin,
+            )
         }
-        downloadSources.forEach { source ->
+        downloadSources.forEachIndexed { index, source ->
+            val origin = "download_media_${index + 1}"
             emitDirectMedia(
                 source.url,
                 source.label,
                 source.qualityHint,
                 source.type,
                 downloadPageUrl ?: watchUrl,
-                safeCallback,
+                linkCallbackFor(origin, isDownload = true),
                 isDownload = true,
+                diagnostics = diagnostics,
+                diagnosticOrigin = origin,
             )
         }
-        val resolverCandidates = candidates.filter {
-            AnimeBlkomParser.mediaType(it.url, it.mimeType) == null
+
+        val resolverCandidates = candidateRefs.filter { (_, candidate) ->
+            AnimeBlkomParser.mediaType(candidate.url, candidate.mimeType) == null
         }
-        if (resolverCandidates.isEmpty()) return emittedLinks.isNotEmpty()
+        if (resolverCandidates.isEmpty()) {
+            val result = emittedLinks.isNotEmpty()
+            diagnostics.info(
+                "resolver.summary",
+                "attempted" to 0,
+                "status" to if (result) "direct_sources_present" else "no_sources",
+            )
+            return result
+        }
 
         // Many watch pages advertise several servers, sometimes more than one URL for the same
         // host. Resolve conservatively: never fan out more than two requests at once, and do not
@@ -327,21 +629,80 @@ class AnimeBlkom(private val context: Context) : MainAPI() {
         val semaphore = Semaphore(MAX_CONCURRENT_RESOLVERS)
         val hostLocks = ConcurrentHashMap<String, Mutex>()
         supervisorScope {
-            resolverCandidates.map { candidate ->
+            resolverCandidates.map { (serverId, candidate) ->
                 async {
+                    val startedAt = SystemClock.elapsedRealtime()
+                    val source = AnimeBlkomDiagnosticSession.describeSource(
+                        candidate.url,
+                        AnimeBlkomParser.mediaType(candidate.url, candidate.mimeType),
+                    )
+                    val linkOffers = AtomicInteger()
+                    val subtitleOffers = AtomicInteger()
+                    val candidateLinkCallback: (ExtractorLink) -> Unit = { link ->
+                        linkOffers.incrementAndGet()
+                        deliverLink(link, serverId, candidate.isDownload)
+                    }
+                    val observedSubtitleCallback = subtitleCallbackFor(serverId, candidate.isDownload)
+                    val candidateSubtitleCallback: (SubtitleFile) -> Unit = { subtitle ->
+                        subtitleOffers.incrementAndGet()
+                        observedSubtitleCallback(subtitle)
+                    }
+                    diagnostics.info(
+                        "server.attempt.queued",
+                        "server" to serverId,
+                        "host" to source.host,
+                        "source_kind" to source.kind,
+                        "download" to candidate.isDownload,
+                    )
                     try {
                         val host = runCatching { URI(candidate.url).host.orEmpty().lowercase() }
                             .getOrDefault(candidate.url)
                         val hostLock = synchronized(hostLocks) { hostLocks.getOrPut(host) { Mutex() } }
                         hostLock.withLock {
                             semaphore.withPermit {
-                                resolveCandidate(candidate, candidate.referer, safeSubtitleCallback, safeCallback)
+                                diagnostics.info(
+                                    "server.attempt.start",
+                                    "server" to serverId,
+                                    "host" to source.host,
+                                    "queue_wait_ms" to (SystemClock.elapsedRealtime() - startedAt),
+                                    "parallel_limit" to MAX_CONCURRENT_RESOLVERS,
+                                )
+                                resolveCandidate(
+                                    candidate,
+                                    candidate.referer,
+                                    candidateSubtitleCallback,
+                                    candidateLinkCallback,
+                                    diagnostics,
+                                    serverId,
+                                )
+                                diagnostics.info(
+                                    "server.attempt.finish",
+                                    "server" to serverId,
+                                    "status" to if (linkOffers.get() + subtitleOffers.get() > 0) {
+                                        "callback_observed"
+                                    } else {
+                                        "returned_without_callback"
+                                    },
+                                    "link_offers" to linkOffers.get(),
+                                    "subtitle_offers" to subtitleOffers.get(),
+                                    "duration_ms" to (SystemClock.elapsedRealtime() - startedAt),
+                                )
                             }
                         }
                     } catch (cancelled: CancellationException) {
+                        diagnostics.warn(
+                            "server.attempt.cancelled",
+                            "server" to serverId,
+                            "duration_ms" to (SystemClock.elapsedRealtime() - startedAt),
+                        )
                         throw cancelled
-                    } catch (_: Exception) {
-                        // A failing or offline host must not cancel extraction for other servers.
+                    } catch (exception: Exception) {
+                        diagnostics.warn(
+                            "server.attempt.failed",
+                            "server" to serverId,
+                            "exception" to exception.javaClass.simpleName,
+                            "duration_ms" to (SystemClock.elapsedRealtime() - startedAt),
+                        )
                     }
                 }
             }.awaitAll()
@@ -354,9 +715,13 @@ class AnimeBlkom(private val context: Context) : MainAPI() {
         refererUrl: String,
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit,
+        diagnostics: AnimeBlkomDiagnosticSession,
+        serverId: String,
     ) {
         val directType = AnimeBlkomParser.mediaType(candidate.url, candidate.mimeType)
+        val source = AnimeBlkomDiagnosticSession.describeSource(candidate.url, directType)
         if (directType != null) {
+            diagnostics.info("server.route", "server" to serverId, "route" to "direct_media")
             emitDirectMedia(
                 candidate.url,
                 candidate.label,
@@ -365,37 +730,77 @@ class AnimeBlkom(private val context: Context) : MainAPI() {
                 refererUrl,
                 callback,
                 isDownload = candidate.isDownload,
+                diagnostics = diagnostics,
+                diagnosticOrigin = serverId,
             )
             return
         }
 
         val bkVideoMediaReferer = AnimeBlkomParser.bkVideoMediaReferer(candidate.url)
         if (bkVideoMediaReferer != null) {
+            diagnostics.info("server.route", "server" to serverId, "route" to "bkvideo_embed")
             // Fetch BKVideo's embed once with AnimeBlkom as Referer, then use the site's origin
             // for its signed media URLs. Do not also invoke the generic extractor: that repeats
             // the embed request and can amplify provider-side rate limits on playback retries.
-            val playerHtml = fetchText(candidate.url, "${mainUrl.trimEnd('/')}/")
-            if (!playerHtml.isNullOrBlank()) {
-                AnimeBlkomParser.parseMediaSources(playerHtml, candidate.url).forEach { source ->
-                    emitDirectMedia(
-                        source.url,
-                        source.label.ifBlank { candidate.label },
-                        source.qualityHint ?: candidate.qualityHint,
-                        source.type,
-                        bkVideoMediaReferer,
-                        callback,
-                        isDownload = candidate.isDownload,
-                    )
-                }
+            val playerHtml = fetchText(
+                candidate.url,
+                "${mainUrl.trimEnd('/')}/",
+                diagnostics,
+                "bkvideo_embed_page",
+            )
+            if (playerHtml.isNullOrBlank()) {
+                diagnostics.info(
+                    "server.route.finish",
+                    "server" to serverId,
+                    "route" to "bkvideo_embed",
+                    "status" to "page_unavailable",
+                )
+                return
             }
+            val sources = AnimeBlkomParser.parseMediaSources(playerHtml, candidate.url)
+            diagnostics.info(
+                "media.parse.complete",
+                "page" to "bkvideo_embed",
+                "server" to serverId,
+                "count" to sources.size,
+            )
+            sources.forEachIndexed { index, source ->
+                val origin = "${serverId}_media_${index + 1}"
+                emitDirectMedia(
+                    source.url,
+                    source.label.ifBlank { candidate.label },
+                    source.qualityHint ?: candidate.qualityHint,
+                    source.type,
+                    bkVideoMediaReferer,
+                    callback,
+                    isDownload = candidate.isDownload,
+                    diagnostics = diagnostics,
+                    diagnosticOrigin = origin,
+                )
+            }
+            diagnostics.info(
+                "server.route.finish",
+                "server" to serverId,
+                "route" to "bkvideo_embed",
+                "status" to if (sources.isEmpty()) "no_media_sources" else "media_sources_found",
+                "source_count" to sources.size,
+            )
             return
         }
 
         if (isBlkomPlayer(candidate.url)) {
-            val playerHtml = fetchText(candidate.url, refererUrl)
+            diagnostics.info("server.route", "server" to serverId, "route" to "site_player_embed")
+            val playerHtml = fetchText(candidate.url, refererUrl, diagnostics, "site_player_embed")
             if (!playerHtml.isNullOrBlank()) {
                 val sources = AnimeBlkomParser.parseMediaSources(playerHtml, candidate.url)
-                sources.forEach { source ->
+                diagnostics.info(
+                    "media.parse.complete",
+                    "page" to "site_player_embed",
+                    "server" to serverId,
+                    "count" to sources.size,
+                )
+                sources.forEachIndexed { index, source ->
+                    val origin = "${serverId}_media_${index + 1}"
                     emitDirectMedia(
                         source.url,
                         source.label.ifBlank { candidate.label },
@@ -404,17 +809,48 @@ class AnimeBlkom(private val context: Context) : MainAPI() {
                         candidate.url,
                         callback,
                         isDownload = candidate.isDownload,
+                        diagnostics = diagnostics,
+                        diagnosticOrigin = origin,
                     )
                 }
-                if (sources.isNotEmpty()) return
+                if (sources.isNotEmpty()) {
+                    diagnostics.info(
+                        "server.route.finish",
+                        "server" to serverId,
+                        "route" to "site_player_embed",
+                        "status" to "media_sources_found",
+                        "source_count" to sources.size,
+                    )
+                    return
+                }
             }
+            diagnostics.info(
+                "server.route.fallback",
+                "server" to serverId,
+                "from" to "site_player_embed",
+                "to" to "generic_extractor",
+                "reason" to if (playerHtml.isNullOrBlank()) "page_unavailable" else "no_media_sources",
+            )
         }
 
+        diagnostics.info(
+            "extractor.start",
+            "server" to serverId,
+            "host" to source.host,
+            "source_kind" to source.kind,
+        )
         try {
             loadExtractor(candidate.url, refererUrl, subtitleCallback, callback)
+            diagnostics.info("extractor.finish", "server" to serverId, "status" to "returned")
         } catch (cancelled: CancellationException) {
+            diagnostics.warn("extractor.cancelled", "server" to serverId)
             throw cancelled
-        } catch (_: Exception) {
+        } catch (exception: Exception) {
+            diagnostics.warn(
+                "extractor.exception",
+                "server" to serverId,
+                "exception" to exception.javaClass.simpleName,
+            )
             // Keep resolving the remaining providers when a single host is offline or unsupported.
         }
     }
@@ -427,7 +863,19 @@ class AnimeBlkom(private val context: Context) : MainAPI() {
         referer: String,
         callback: (ExtractorLink) -> Unit,
         isDownload: Boolean = false,
+        diagnostics: AnimeBlkomDiagnosticSession? = null,
+        diagnosticOrigin: String? = null,
     ) {
+        val source = AnimeBlkomDiagnosticSession.describeSource(url, type)
+        diagnostics?.info(
+            "media.emit.start",
+            "origin" to (diagnosticOrigin ?: "unknown_origin"),
+            "host" to source.host,
+            "source_kind" to source.kind,
+            "media_type" to type.name.lowercase(),
+            "quality" to (AnimeBlkomParser.qualityValue(qualityHint, url) ?: -1),
+            "download" to isDownload,
+        )
         val extractorType = when (type) {
             AnimeBlkomMediaType.M3U8 -> ExtractorLinkType.M3U8
             AnimeBlkomMediaType.DASH -> ExtractorLinkType.DASH
@@ -461,45 +909,169 @@ class AnimeBlkom(private val context: Context) : MainAPI() {
         )
     }
 
-    private suspend fun fetchText(url: String, referer: String?): String? {
-        val response = fetchHtmlResponse(url, referer) ?: return null
-        response.usableHtml()?.let { return it }
-        if (!response.isCloudflareChallenge() || !AnimeBlkomParser.isSiteUrl(url)) return null
+    private suspend fun fetchText(
+        url: String,
+        referer: String?,
+        diagnostics: AnimeBlkomDiagnosticSession? = null,
+        requestRole: String = "page",
+    ): String? {
+        val startedAt = SystemClock.elapsedRealtime()
+        val source = diagnostics?.let { AnimeBlkomDiagnosticSession.describeSource(url) }
+        var attempt = 0
+        var lastHttpCode = -1
+        var outcome = "unresolved"
+        diagnostics?.info(
+            "page.fetch.start",
+            "role" to requestRole,
+            "host" to (source?.host ?: "unknown"),
+            "source_kind" to (source?.kind ?: "unclassified"),
+        )
 
-        val cookiesBeforeWait = siteCookieHeader(url).orEmpty()
-        return cloudflareMutex.withLock {
-            // Another request may have opened the WebView and solved the challenge while this
-            // request waited for the shared gate. Reuse those cookies before prompting again.
-            val currentCookies = siteCookieHeader(url).orEmpty()
-            if (currentCookies.isNotBlank() && currentCookies != cookiesBeforeWait) {
-                fetchHtmlResponse(url, referer)?.usableHtml()?.let { return@withLock it }
+        suspend fun requestHtml(): SiteHtmlResponse? {
+            attempt++
+            return fetchHtmlResponse(url, referer, diagnostics, requestRole, attempt).also { response ->
+                if (response != null) lastHttpCode = response.code
+            }
+        }
+
+        try {
+            val response = requestHtml()
+            if (response == null) {
+                outcome = "no_http_response"
+                return null
+            }
+            response.usableHtml()?.let {
+                outcome = "html_loaded"
+                return it
+            }
+            val isChallenge = response.isCloudflareChallenge()
+            if (!isChallenge || !AnimeBlkomParser.isSiteUrl(url)) {
+                outcome = when {
+                    isChallenge -> "challenge_not_handled_for_host"
+                    response.code !in 200..299 -> "http_status_rejected"
+                    else -> "html_unusable"
+                }
+                return null
             }
 
-            val browserResult = showCloudflareWebView(url) ?: return@withLock null
-            savedSiteCookies = mergeCookieHeaders(savedSiteCookies, browserResult.cookies).orEmpty()
+            val cookiesBeforeWait = siteCookieHeader(url).orEmpty()
+            val recoveredHtml = cloudflareMutex.withLock {
+                // Another request may have opened the WebView and solved the challenge while this
+                // request waited for the shared gate. Reuse those cookies before prompting again.
+                val currentCookies = siteCookieHeader(url).orEmpty()
+                if (currentCookies.isNotBlank() && currentCookies != cookiesBeforeWait) {
+                    requestHtml()?.usableHtml()?.let {
+                        outcome = "html_loaded_after_cookie_refresh"
+                        return@withLock it
+                    }
+                }
 
-            // Prefer the normal HTTP client when the clearance cookie is reusable. If Cloudflare
-            // binds clearance to WebView TLS, the verified page HTML is still usable immediately.
-            fetchHtmlResponse(url, referer)?.usableHtml()?.let { return@withLock it }
-            browserResult.html.takeIf {
-                it.isNotBlank() && !AnimeBlkomParser.isCloudflareChallenge(200, it)
+                val browserResult = showCloudflareWebView(url, diagnostics, requestRole)
+                if (browserResult == null) {
+                    outcome = "challenge_unresolved"
+                    return@withLock null
+                }
+                savedSiteCookies = mergeCookieHeaders(savedSiteCookies, browserResult.cookies).orEmpty()
+
+                // Prefer the normal HTTP client when the clearance cookie is reusable. If Cloudflare
+                // binds clearance to WebView TLS, the verified page HTML is still usable immediately.
+                requestHtml()?.usableHtml()?.let {
+                    outcome = "html_loaded_after_webview_http"
+                    return@withLock it
+                }
+                browserResult.html.takeIf {
+                    it.isNotBlank() && !AnimeBlkomParser.isCloudflareChallenge(200, it)
+                }?.also {
+                    outcome = "html_loaded_from_webview"
+                } ?: run {
+                    outcome = "challenge_unresolved"
+                    null
+                }
             }
+            if (recoveredHtml == null && outcome == "unresolved") outcome = "challenge_unresolved"
+            return recoveredHtml
+        } catch (cancelled: CancellationException) {
+            outcome = "cancelled"
+            throw cancelled
+        } catch (exception: Exception) {
+            outcome = "exception"
+            diagnostics?.warn(
+                "page.fetch.exception",
+                "role" to requestRole,
+                "exception" to exception.javaClass.simpleName,
+            )
+            throw exception
+        } finally {
+            diagnostics?.info(
+                "page.fetch.finish",
+                "role" to requestRole,
+                "host" to (source?.host ?: "unknown"),
+                "status" to outcome,
+                "http_code" to lastHttpCode,
+                "attempts" to attempt,
+                "duration_ms" to (SystemClock.elapsedRealtime() - startedAt),
+            )
         }
     }
 
-    private suspend fun fetchHtmlResponse(url: String, referer: String?): SiteHtmlResponse? {
+    private suspend fun fetchHtmlResponse(
+        url: String,
+        referer: String?,
+        diagnostics: AnimeBlkomDiagnosticSession? = null,
+        requestRole: String = "page",
+        attempt: Int = 1,
+    ): SiteHtmlResponse? {
+        val startedAt = SystemClock.elapsedRealtime()
+        val source = diagnostics?.let { AnimeBlkomDiagnosticSession.describeSource(url) }
+        diagnostics?.info(
+            "http.request.start",
+            "role" to requestRole,
+            "attempt" to attempt,
+            "host" to (source?.host ?: "unknown"),
+            "source_kind" to (source?.kind ?: "unclassified"),
+        )
         return try {
             val response = app.get(url, headers = requestHeaders(url, referer))
-            SiteHtmlResponse(
+            val htmlResponse = SiteHtmlResponse(
                 code = response.code,
                 body = response.text,
                 cfMitigated = response.headers["cf-mitigated"],
                 server = response.headers["server"],
                 cfRay = response.headers["cf-ray"],
             )
+            diagnostics?.info(
+                "http.request.finish",
+                "role" to requestRole,
+                "attempt" to attempt,
+                "host" to (source?.host ?: "unknown"),
+                "http_code" to htmlResponse.code,
+                "classification" to when {
+                    htmlResponse.usableHtml() != null -> "usable_html"
+                    htmlResponse.isCloudflareChallenge() -> "challenge_page"
+                    else -> "rejected_html"
+                },
+                "body_chars" to htmlResponse.body.length,
+                "duration_ms" to (SystemClock.elapsedRealtime() - startedAt),
+            )
+            htmlResponse
         } catch (cancelled: CancellationException) {
+            diagnostics?.warn(
+                "http.request.cancelled",
+                "role" to requestRole,
+                "attempt" to attempt,
+                "host" to (source?.host ?: "unknown"),
+                "duration_ms" to (SystemClock.elapsedRealtime() - startedAt),
+            )
             throw cancelled
-        } catch (_: Exception) {
+        } catch (exception: Exception) {
+            diagnostics?.warn(
+                "http.request.exception",
+                "role" to requestRole,
+                "attempt" to attempt,
+                "host" to (source?.host ?: "unknown"),
+                "exception" to exception.javaClass.simpleName,
+                "duration_ms" to (SystemClock.elapsedRealtime() - startedAt),
+            )
             null
         }
     }
@@ -537,8 +1109,47 @@ class AnimeBlkom(private val context: Context) : MainAPI() {
             .takeIf(String::isNotBlank)
     }
 
+    private suspend fun showCloudflareWebView(
+        url: String,
+        diagnostics: AnimeBlkomDiagnosticSession?,
+        requestRole: String,
+    ): WebViewChallengeResult? {
+        val startedAt = SystemClock.elapsedRealtime()
+        val source = diagnostics?.let { AnimeBlkomDiagnosticSession.describeSource(url) }
+        diagnostics?.info(
+            "challenge.webview.start",
+            "role" to requestRole,
+            "host" to (source?.host ?: "unknown"),
+        )
+        return try {
+            val result = showCloudflareWebViewInternal(url)
+            diagnostics?.info(
+                "challenge.webview.finish",
+                "role" to requestRole,
+                "status" to if (result == null) "unresolved" else "page_captured",
+                "duration_ms" to (SystemClock.elapsedRealtime() - startedAt),
+            )
+            result
+        } catch (cancelled: CancellationException) {
+            diagnostics?.warn(
+                "challenge.webview.cancelled",
+                "role" to requestRole,
+                "duration_ms" to (SystemClock.elapsedRealtime() - startedAt),
+            )
+            throw cancelled
+        } catch (exception: Exception) {
+            diagnostics?.warn(
+                "challenge.webview.exception",
+                "role" to requestRole,
+                "exception" to exception.javaClass.simpleName,
+                "duration_ms" to (SystemClock.elapsedRealtime() - startedAt),
+            )
+            throw exception
+        }
+    }
+
     @SuppressLint("SetJavaScriptEnabled")
-    private suspend fun showCloudflareWebView(url: String): WebViewChallengeResult? =
+    private suspend fun showCloudflareWebViewInternal(url: String): WebViewChallengeResult? =
         suspendCancellableCoroutine { continuation ->
             val activity = (context as? Activity)?.takeIf { !it.isFinishing && !it.isDestroyed }
                 ?: CommonActivity.activity?.takeIf { !it.isFinishing && !it.isDestroyed }
