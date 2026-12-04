@@ -585,19 +585,13 @@ class AnimeBlkom(private val context: Context) : MainAPI() {
                 fun dp(value: Int): Int = (value * activity.resources.displayMetrics.density).toInt()
 
                 val instruction = TextView(activity).apply {
-                    text = "أكمل اختبار Cloudflare داخل الصفحة؛ سيتابع التطبيق تلقائيًا بعد نجاحه، ويمكنك أيضًا الضغط على «تم التحقق والمتابعة»."
+                    text = "أكمل اختبار Cloudflare يدويًا داخل الصفحة، ثم اضغط «تم التحقق والمتابعة»."
                     textSize = 14f
                     setPadding(dp(12), dp(8), dp(12), dp(8))
                 }
                 val cookieManager = CookieManager.getInstance()
 
-                fun showVerificationMessage(message: String, showFeedback: Boolean) {
-                    if (!showFeedback) return
-                    instruction.text = message
-                    Toast.makeText(activity, message, Toast.LENGTH_SHORT).show()
-                }
-
-                fun verifyAndCapturePage(isManualAttempt: Boolean = true) {
+                fun verifyAndCapturePage() {
                     if (finished || verificationInProgress) return
                     verificationInProgress = true
                     val inspectScript = """
@@ -634,11 +628,8 @@ class AnimeBlkom(private val context: Context) : MainAPI() {
                                     html.indexOf('challenge-platform') >= 0 ||
                                     html.indexOf('/cdn-cgi/challenge-platform/') >= 0 ||
                                     (html.indexOf('cf-turnstile') >= 0 && html.indexOf('challenges.cloudflare.com') >= 0);
-                                // Text, title, and live challenge widgets remain authoritative even
-                                // when Cloudflare serves them inside a page with AnimeBlkom branding.
-                                // Ignore only soft script markers on a recognized site page.
-                                var challenge = challengeTitle || challengeText || challengeNode ||
-                                    (!sitePage && challengeMarkup);
+                                var challenge = challengeTitle || (!sitePage &&
+                                    (challengeText || challengeNode || challengeMarkup));
                                 return (d.readyState === 'complete' ? 'ready' : 'loading') + '|' +
                                     (challenge ? 'challenge' : 'clear');
                             } catch (e) { return 'loading|challenge'; }
@@ -654,21 +645,20 @@ class AnimeBlkom(private val context: Context) : MainAPI() {
                         val stillChallenged = state.getOrNull(1) != "clear"
                         if (!ready || stillChallenged) {
                             verificationInProgress = false
-                            showVerificationMessage(
-                                if (stillChallenged) {
-                                    "لم يكتمل التحقق بعد. أكمل الاختبار داخل WebView؛ سيستمر التحقق تلقائيًا."
-                                } else {
-                                    "انتظر اكتمال تحميل الموقع ثم حاول المتابعة مجددًا."
-                                },
-                                isManualAttempt,
-                            )
+                            instruction.text = if (stillChallenged) {
+                                "لم يكتمل التحقق بعد. أكمل الاختبار داخل WebView ثم حاول المتابعة مجددًا."
+                            } else {
+                                "انتظر اكتمال تحميل الموقع ثم اضغط «تم التحقق والمتابعة»."
+                            }
+                            Toast.makeText(activity, instruction.text, Toast.LENGTH_SHORT).show()
                             return@inspectPage
                         }
 
                         val currentUrl = webView.url.orEmpty()
                         if (!AnimeBlkomParser.isSiteUrl(currentUrl)) {
                             verificationInProgress = false
-                            showVerificationMessage("ارجع إلى صفحة blkom.com ثم حاول المتابعة.", isManualAttempt)
+                            instruction.text = "ارجع إلى صفحة blkom.com ثم اضغط متابعة."
+                            Toast.makeText(activity, instruction.text, Toast.LENGTH_SHORT).show()
                             return@inspectPage
                         }
 
@@ -679,12 +669,10 @@ class AnimeBlkom(private val context: Context) : MainAPI() {
                             val html = runCatching {
                                 JSONTokener(rawHtml ?: "null").nextValue() as? String
                             }.getOrNull().orEmpty()
-                            if (!AnimeBlkomParser.isVerifiedWebViewPage(currentUrl, html)) {
+                            if (html.isBlank() || AnimeBlkomParser.isCloudflareChallenge(200, html)) {
                                 verificationInProgress = false
-                                showVerificationMessage(
-                                    "ما زالت صفحة التحقق ظاهرة. أكملها داخل WebView؛ سيستمر التحقق تلقائيًا.",
-                                    isManualAttempt,
-                                )
+                                instruction.text = "ما زالت صفحة التحقق ظاهرة. أكملها ثم حاول مرة أخرى."
+                                Toast.makeText(activity, instruction.text, Toast.LENGTH_SHORT).show()
                                 return@capturePage
                             }
 
@@ -696,14 +684,6 @@ class AnimeBlkom(private val context: Context) : MainAPI() {
                             savedSiteCookies = mergeCookieHeaders(savedSiteCookies, cookies).orEmpty()
                             complete(WebViewChallengeResult(html, cookies))
                         }
-                    }
-                }
-
-                val autoVerificationRunnable = object : Runnable {
-                    override fun run() {
-                        if (finished) return
-                        verifyAndCapturePage(isManualAttempt = false)
-                        handler.postDelayed(this, CLOUDFLARE_AUTO_VERIFY_INTERVAL_MS)
                     }
                 }
 
@@ -773,17 +753,12 @@ class AnimeBlkom(private val context: Context) : MainAPI() {
                 webView.webViewClient = object : WebViewClient() {
                     override fun onPageStarted(view: WebView?, pageUrl: String?, favicon: Bitmap?) {
                         super.onPageStarted(view, pageUrl, favicon)
-                        instruction.text = "جارٍ تحميل صفحة الموقع والتحقق تلقائيًا…"
-                        handler.removeCallbacks(autoVerificationRunnable)
+                        instruction.text = "جارٍ تحميل صفحة الموقع والتحقق…"
                     }
 
                     override fun onPageFinished(view: WebView?, pageUrl: String?) {
                         super.onPageFinished(view, pageUrl)
-                        val finishedUrl = pageUrl ?: view?.url.orEmpty()
-                        if (!AnimeBlkomParser.isSiteUrl(finishedUrl)) return
-                        instruction.text = "تم تحميل صفحة الموقع؛ يجري التحقق تلقائيًا، ويمكنك استخدام الزر يدويًا."
-                        handler.removeCallbacks(autoVerificationRunnable)
-                        handler.postDelayed(autoVerificationRunnable, CLOUDFLARE_AUTO_VERIFY_DELAY_MS)
+                        instruction.text = "أكمل الاختبار إن ظهر، ثم اضغط «تم التحقق والمتابعة»."
                     }
 
                     override fun shouldOverrideUrlLoading(
@@ -872,8 +847,6 @@ class AnimeBlkom(private val context: Context) : MainAPI() {
     private companion object {
         const val DEFAULT_USER_AGENT = "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
         const val CLOUDFLARE_TIMEOUT_MS = 180_000L
-        const val CLOUDFLARE_AUTO_VERIFY_DELAY_MS = 500L
-        const val CLOUDFLARE_AUTO_VERIFY_INTERVAL_MS = 1_000L
         const val MAX_CONCURRENT_RESOLVERS = 2
         @Volatile private var savedSiteCookies = ""
         val CATALOG_PATHS = setOf("animes-list", "anime-list", "movie-list", "ova-list", "ona-list", "special-list")
