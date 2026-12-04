@@ -162,17 +162,24 @@ internal object AnimeBlkomParser {
         )
         if (challengeTitles.any(title::contains)) return true
 
-        // A post-challenge page can still contain Cloudflare scripts or harmless text such as
-        // "Ray ID". Treat a recognizable AnimeBlkom document as success before inspecting those
-        // broad source-level markers, otherwise the UI can reject a page the user already passed.
-        val hasAnimeBlkomSignature = title.contains("animeblkom") || title.contains("أنمي بالكوم") ||
-            document.select("a[href]").any { anchor ->
-                val path = runCatching { URI(anchor.attr("href")).path.orEmpty().lowercase(Locale.ROOT) }
-                    .getOrDefault("")
-                listOf("/watch/", "/anime/", "/movie/", "/ova/", "/ona/", "/special/")
-                    .any(path::startsWith)
-            }
-        if (hasAnimeBlkomSignature) return false
+        val challengeText = listOf(
+            "checking your browser",
+            "checking if the site connection is secure",
+            "just a moment",
+            "verify you are human",
+            "attention required",
+            "error 1020",
+            "you have been blocked",
+        )
+        val hasLiveChallengeNode = document.select(
+            "#challenge-form, #challenge-stage, #cf-challenge-running, " +
+                ".cf-browser-verification, .cf-turnstile",
+        ).isNotEmpty()
+        if (hasLiveChallengeNode || challengeText.any(visibleText::contains)) return true
+
+        // Successful pages may retain Cloudflare scripts or a harmless Ray ID in the footer.
+        // Treat a recognizable AnimeBlkom page as usable before checking those soft markers.
+        if (hasAnimeBlkomSignature(document)) return false
 
         val challengeMarkup = listOf(
             "cf-browser-verification",
@@ -184,38 +191,25 @@ internal object AnimeBlkomParser {
         if (challengeMarkup.any(lower::contains)) return true
         if (lower.contains("cf-turnstile") && lower.contains("challenges.cloudflare.com")) return true
 
-        val challengeText = listOf(
-            "checking your browser",
-            "checking if the site connection is secure",
-            "just a moment",
-            "verify you are human",
-            "attention required",
-            "error 1020",
-            "you have been blocked",
-        )
-        return challengeText.any(visibleText::contains) ||
-            (visibleText.contains("ray id") && hasCloudflareSignal)
+        return visibleText.contains("ray id") && hasCloudflareSignal
     }
 
-    fun isVerifiedWebViewPage(pageUrl: String?, html: String?): Boolean =
-        !pageUrl.isNullOrBlank() && isSiteUrl(pageUrl) &&
-            !html.isNullOrBlank() && !isCloudflareChallenge(code = 200, body = html)
+    fun isVerifiedWebViewPage(pageUrl: String?, html: String?): Boolean {
+        if (pageUrl.isNullOrBlank() || !isSiteUrl(pageUrl) || html.isNullOrBlank()) return false
+        if (isCloudflareChallenge(code = 200, body = html)) return false
+        return hasAnimeBlkomSignature(Jsoup.parse(html, pageUrl))
+    }
 
-    fun canAutomaticallyAcceptWebViewPage(
-        pageUrl: String?,
-        html: String?,
-        challengeObserved: Boolean,
-        cookieHeader: String?,
-    ): Boolean = isVerifiedWebViewPage(pageUrl, html) &&
-        (challengeObserved || hasCloudflareClearanceCookie(cookieHeader))
-
-    fun hasCloudflareClearanceCookie(cookieHeader: String?): Boolean =
-        cookieHeader.orEmpty().split(';').any { cookie ->
-            val separator = cookie.indexOf('=')
-            separator > 0 && cookie.substring(0, separator).trim()
-                .equals("cf_clearance", ignoreCase = true) &&
-                cookie.substring(separator + 1).trim().isNotEmpty()
-        }
+    private fun hasAnimeBlkomSignature(document: org.jsoup.nodes.Document): Boolean {
+        val title = document.title().lowercase(Locale.ROOT)
+        return title.contains("animeblkom") || title.contains("أنمي بالكوم") ||
+            document.select("a[href]").any { anchor ->
+                val path = runCatching { URI(anchor.attr("href")).path.orEmpty().lowercase(Locale.ROOT) }
+                    .getOrDefault("")
+                listOf("/watch/", "/anime/", "/movie/", "/ova/", "/ona/", "/special/")
+                    .any(path::startsWith)
+            }
+    }
 
     fun kindForDetailUrl(rawUrl: String, baseUrl: String = SITE_URL): AnimeBlkomKind? {
         val absolute = absoluteUrl(rawUrl, baseUrl) ?: return null

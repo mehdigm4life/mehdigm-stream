@@ -76,37 +76,40 @@ class AnimeBlkomParserTest {
         assertFalse(AnimeBlkomParser.isVerifiedWebViewPage("https://example.org/", sitePage))
         assertFalse(AnimeBlkomParser.isVerifiedWebViewPage("https://blkom.com/", challengePage))
         assertFalse(AnimeBlkomParser.isVerifiedWebViewPage("https://blkom.com/", " "))
+        assertFalse(AnimeBlkomParser.isVerifiedWebViewPage("https://blkom.com/", "<html><title>Welcome</title></html>"))
         assertFalse(AnimeBlkomParser.isVerifiedWebViewPage(null, sitePage))
     }
 
     @Test
-    fun autoAcceptRequiresChallengeTransitionOrClearanceCookie() {
-        val sitePage = "<html><title>AnimeBlkom</title><a href='/watch/demo/1'>Episode</a></html>"
-        val challengePage = "<html><title>Just a moment...</title><div id='challenge-platform'></div></html>"
+    fun acceptsHomepageReturnedByPostAtTheSameRootUrl() {
+        val postResponsePage = """
+            <!doctype html>
+            <html lang="ar" dir="rtl">
+              <head>
+                <title>أنمي بالكوم - الرئيسية - انمي مترجم أون لاين بالكوم Animeblkom</title>
+              </head>
+              <body><a href="/anime-list">المسلسلات</a></body>
+            </html>
+        """.trimIndent()
 
-        assertTrue(
-            AnimeBlkomParser.canAutomaticallyAcceptWebViewPage(
-                "https://blkom.com/", sitePage, challengeObserved = true, cookieHeader = null,
-            ),
-        )
-        assertTrue(
-            AnimeBlkomParser.canAutomaticallyAcceptWebViewPage(
-                "https://www.blkom.com/", sitePage, challengeObserved = false,
-                cookieHeader = "other=value; CF_CLEARANCE=clearance-token",
-            ),
-        )
-        assertFalse(
-            AnimeBlkomParser.canAutomaticallyAcceptWebViewPage(
-                "https://blkom.com/", sitePage, challengeObserved = false, cookieHeader = "other=value",
-            ),
-        )
-        assertFalse(
-            AnimeBlkomParser.canAutomaticallyAcceptWebViewPage(
-                "https://blkom.com/", challengePage, challengeObserved = true,
-                cookieHeader = "cf_clearance=clearance-token",
-            ),
-        )
-        assertFalse(AnimeBlkomParser.hasCloudflareClearanceCookie("other=value; cf_clearance="))
+        assertTrue(AnimeBlkomParser.isVerifiedWebViewPage("https://blkom.com/", postResponsePage))
+    }
+
+    @Test
+    fun rejectsBrandedSitePageWhileCloudflareChallengeIsStillVisible() {
+        val html = """
+            <html>
+              <head><title>AnimeBlkom</title></head>
+              <body>
+                <a href="/watch/demo/1">Episode</a>
+                <div class="cf-turnstile"></div>
+                <p>Verify you are human</p>
+              </body>
+            </html>
+        """.trimIndent()
+
+        assertTrue(AnimeBlkomParser.isCloudflareChallenge(200, html))
+        assertFalse(AnimeBlkomParser.isVerifiedWebViewPage("https://blkom.com/", html))
     }
 
     @Test
@@ -123,6 +126,7 @@ class AnimeBlkomParserTest {
         """.trimIndent()
 
         assertFalse(AnimeBlkomParser.isCloudflareChallenge(200, html))
+        assertTrue(AnimeBlkomParser.isVerifiedWebViewPage("https://blkom.com/", html))
     }
 
     @Test
