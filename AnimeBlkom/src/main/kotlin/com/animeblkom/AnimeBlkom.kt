@@ -900,10 +900,11 @@ class AnimeBlkom(private val context: Context) : MainAPI() {
                 type = extractorType,
             ) {
                 this.referer = referer
-                this.headers = buildMap {
-                    put("User-Agent", userAgent)
-                    put("Referer", referer)
-                }
+                this.headers = AnimeBlkomMediaHeaders.forDirectMedia(
+                    url = url,
+                    userAgent = userAgent,
+                    referer = referer,
+                )
                 this.quality = quality
             },
         )
