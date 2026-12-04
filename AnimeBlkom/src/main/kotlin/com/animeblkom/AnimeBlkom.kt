@@ -560,20 +560,36 @@ class AnimeBlkom(private val context: Context) : MainAPI() {
                                 var d = document;
                                 var html = (d.documentElement && d.documentElement.outerHTML || '').toLowerCase();
                                 var title = (d.title || '').toLowerCase();
-                                var challenge = html.indexOf('cf-browser-verification') >= 0 ||
+                                var visibleText = (d.body && d.body.innerText || '').toLowerCase();
+                                var siteLinks = d.querySelectorAll(
+                                    'a[href*="/watch/"], a[href*="/anime/"], a[href*="/movie/"], ' +
+                                    'a[href*="/ova/"], a[href*="/ona/"], a[href*="/special/"]'
+                                ).length > 0;
+                                var sitePage = title.indexOf('animeblkom') >= 0 ||
+                                    title.indexOf('أنمي بالكوم') >= 0 || siteLinks;
+                                var challengeTitle = title.indexOf('checking your browser') >= 0 ||
+                                    title.indexOf('just a moment') >= 0 ||
+                                    title.indexOf('attention required') >= 0 ||
+                                    title.indexOf('verify you are human') >= 0;
+                                var challengeText = visibleText.indexOf('checking your browser') >= 0 ||
+                                    visibleText.indexOf('checking if the site connection is secure') >= 0 ||
+                                    visibleText.indexOf('just a moment') >= 0 ||
+                                    visibleText.indexOf('verify you are human') >= 0 ||
+                                    visibleText.indexOf('attention required') >= 0 ||
+                                    visibleText.indexOf('error 1020') >= 0 ||
+                                    visibleText.indexOf('you have been blocked') >= 0;
+                                var challengeNode = !!d.querySelector(
+                                    '#challenge-form, #challenge-stage, #cf-challenge-running, ' +
+                                    '.cf-browser-verification, .cf-turnstile'
+                                );
+                                var challengeMarkup = html.indexOf('cf-browser-verification') >= 0 ||
                                     html.indexOf('cf-chl-') >= 0 ||
                                     html.indexOf('__cf_chl') >= 0 ||
                                     html.indexOf('challenge-platform') >= 0 ||
                                     html.indexOf('/cdn-cgi/challenge-platform/') >= 0 ||
-                                    html.indexOf('checking your browser') >= 0 ||
-                                    html.indexOf('just a moment') >= 0 ||
-                                    html.indexOf('verify you are human') >= 0 ||
-                                    html.indexOf('error 1020') >= 0 ||
-                                    html.indexOf('you have been blocked') >= 0 ||
-                                    html.indexOf('ray id') >= 0 ||
-                                    title.indexOf('checking your browser') >= 0 ||
-                                    title.indexOf('just a moment') >= 0 ||
                                     (html.indexOf('cf-turnstile') >= 0 && html.indexOf('challenges.cloudflare.com') >= 0);
+                                var challenge = challengeTitle || (!sitePage &&
+                                    (challengeText || challengeNode || challengeMarkup));
                                 return (d.readyState === 'complete' ? 'ready' : 'loading') + '|' +
                                     (challenge ? 'challenge' : 'clear');
                             } catch (e) { return 'loading|challenge'; }

@@ -131,13 +131,48 @@ internal object AnimeBlkomParser {
     ): Boolean {
         if (cfMitigatedHeader.equals("challenge", ignoreCase = true)) return true
 
-        val lower = body.take(128_000).lowercase(Locale.ROOT)
-        val challengeMarkers = listOf(
+        val boundedBody = body.take(128_000)
+        val lower = boundedBody.lowercase(Locale.ROOT)
+        val blockedStatus = code == 403 || code == 429 || code == 503 || code in 520..526 || code == 530
+        val hasCloudflareSignal = serverHeader?.contains("cloudflare", ignoreCase = true) == true ||
+            !cfRayHeader.isNullOrBlank() || lower.contains("cloudflare")
+        if (blockedStatus && hasCloudflareSignal) return true
+
+        val document = Jsoup.parse(boundedBody)
+        val title = document.title().lowercase(Locale.ROOT)
+        val visibleText = document.body()?.text().orEmpty().lowercase(Locale.ROOT)
+        val challengeTitles = listOf(
+            "just a moment",
+            "checking your browser",
+            "checking if the site connection is secure",
+            "attention required",
+            "verify you are human",
+        )
+        if (challengeTitles.any(title::contains)) return true
+
+        // A post-challenge page can still contain Cloudflare scripts or harmless text such as
+        // "Ray ID". Treat a recognizable AnimeBlkom document as success before inspecting those
+        // broad source-level markers, otherwise the UI can reject a page the user already passed.
+        val hasAnimeBlkomSignature = title.contains("animeblkom") || title.contains("أنمي بالكوم") ||
+            document.select("a[href]").any { anchor ->
+                val path = runCatching { URI(anchor.attr("href")).path.orEmpty().lowercase(Locale.ROOT) }
+                    .getOrDefault("")
+                listOf("/watch/", "/anime/", "/movie/", "/ova/", "/ona/", "/special/")
+                    .any(path::startsWith)
+            }
+        if (hasAnimeBlkomSignature) return false
+
+        val challengeMarkup = listOf(
             "cf-browser-verification",
             "cf-chl-",
             "__cf_chl",
             "challenge-platform",
             "/cdn-cgi/challenge-platform/",
+        )
+        if (challengeMarkup.any(lower::contains)) return true
+        if (lower.contains("cf-turnstile") && lower.contains("challenges.cloudflare.com")) return true
+
+        val challengeText = listOf(
             "checking your browser",
             "checking if the site connection is secure",
             "just a moment",
@@ -145,15 +180,9 @@ internal object AnimeBlkomParser {
             "attention required",
             "error 1020",
             "you have been blocked",
-            "ray id",
         )
-        if (challengeMarkers.any(lower::contains)) return true
-        if (lower.contains("cf-turnstile") && lower.contains("challenges.cloudflare.com")) return true
-
-        val blockedStatus = code == 403 || code == 429 || code == 503 || code in 520..526 || code == 530
-        val hasCloudflareSignal = serverHeader?.contains("cloudflare", ignoreCase = true) == true ||
-            !cfRayHeader.isNullOrBlank() || lower.contains("cloudflare")
-        return blockedStatus && hasCloudflareSignal
+        return challengeText.any(visibleText::contains) ||
+            (visibleText.contains("ray id") && hasCloudflareSignal)
     }
 
     fun kindForDetailUrl(rawUrl: String, baseUrl: String = SITE_URL): AnimeBlkomKind? {

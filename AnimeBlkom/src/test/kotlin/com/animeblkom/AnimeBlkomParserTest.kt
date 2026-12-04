@@ -63,6 +63,22 @@ class AnimeBlkomParserTest {
     }
 
     @Test
+    fun acceptsARealSitePageEvenIfItsHtmlContainsCloudflareScriptMarkers() {
+        val html = """
+            <html>
+              <head><title>آخر الحلقات - AnimeBlkom</title></head>
+              <body>
+                <script src="/cdn-cgi/challenge-platform/scripts/jsd/main.js"></script>
+                <p>Ray ID: retained in a diagnostic footer</p>
+                <a href="/watch/one-piece/1180">One Piece الحلقة 1180</a>
+              </body>
+            </html>
+        """.trimIndent()
+
+        assertFalse(AnimeBlkomParser.isCloudflareChallenge(200, html))
+    }
+
+    @Test
     fun parsesCurrentBlkomSearchAndHomepageRouteShapes() {
         val searchHtml = """
             <article class="item">
