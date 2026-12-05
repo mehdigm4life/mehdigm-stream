@@ -5,6 +5,7 @@ on:
   push:
     paths:
       - 'CartoonAnime/**'
+      - '.github/workflows/build-cartoonanime.yml'
 
 permissions:
   contents: write
@@ -33,8 +34,8 @@ jobs:
       - name: Grant execute permission for gradlew
         run: chmod +x gradlew
 
-      - name: Build CartoonAnime plugin
-        run: ./gradlew :CartoonAnime:make
+      - name: Test and build CartoonAnime plugin
+        run: ./gradlew :CartoonAnime:testDebugUnitTest :CartoonAnime:make
 
       - name: Upload CartoonAnime.cs3 artifact
         uses: actions/upload-artifact@v4
