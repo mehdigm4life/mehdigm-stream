@@ -2,7 +2,7 @@ import org.gradle.api.artifacts.ExternalModuleDependency
 import org.gradle.api.artifacts.FileCollectionDependency
 import com.lagradost.cloudstream3.gradle.tasks.CompileDexTask
 
-version = 11
+version = 12
 
 cloudstream {
     description = "سيما ناو — مشاهدة وتحميل أحدث الأفلام والمسلسلات العربية والأجنبية والتركية والآسيوية والأنمي والبرامج بجودات متعددة."

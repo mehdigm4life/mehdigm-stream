@@ -46,10 +46,11 @@ import java.util.concurrent.atomic.AtomicBoolean
 /**
  * CimaNow's `/loadon/` countdown/Turnstile bridge and `/watching/` extraction fallback.
  *
- * On Android, the gateway WebView uses a mobile Chrome-compatible User-Agent derived from the
+ * On Android, the gateway WebView keeps a mobile Chrome-compatible User-Agent derived from the
  * installed Chromium version: it removes only Android WebView's `; wv` and `Version/4.0` markers,
- * keeps the device's Android/mobile identity, and aligns User-Agent Client Hints when supported.
- * This is browser compatibility, not a full Chrome process or a way to override a server-side WAF.
+ * preserves the device's Android/mobile identity, and, when supported, applies the Brave brand
+ * Client Hints observed in the successful gateway HAR. This mirrors those request headers only; it
+ * does not turn WebView into Brave or guarantee acceptance by a server-side WAF.
  * Only actual interactive challenges are exposed for user action; static access-denial pages fail fast.
  * AndroidX WebKit is bundled because the official `.cs3` packaging task does not bundle external
  * AARs; its optional APIs remain feature-guarded for older System WebView versions.
@@ -80,6 +81,39 @@ object CimaNowGatewaySolver {
         OVERLAY,
         WATCH_BUTTON,
         WAITING_BUTTON,
+    }
+
+    internal data class ClientHintBrandVersion(
+        val brand: String,
+        val majorVersion: String,
+        val fullVersion: String,
+    )
+
+    private fun chromiumFullVersion(userAgent: String): String? =
+        Regex("""Chrome/([0-9]+(?:\.[0-9]+){1,3})""", RegexOption.IGNORE_CASE)
+            .find(userAgent)
+            ?.groupValues
+            ?.getOrNull(1)
+
+    internal fun braveClientHintBrandVersions(userAgent: String): List<ClientHintBrandVersion>? {
+        val version = chromiumFullVersion(userAgent) ?: return null
+        val major = version.substringBefore('.')
+        return listOf(
+            ClientHintBrandVersion("Chromium", major, version),
+            ClientHintBrandVersion("Not.A/Brand", "24", "24.0.0.0"),
+            ClientHintBrandVersion("Brave", major, version),
+        )
+    }
+
+    // The HAR's `/watching/` request used Google Chrome; keep the Brave override limited to the gateway.
+    private fun chromeClientHintBrandVersions(userAgent: String): List<ClientHintBrandVersion>? {
+        val version = chromiumFullVersion(userAgent) ?: return null
+        val major = version.substringBefore('.')
+        return listOf(
+            ClientHintBrandVersion("Not(A:Brand", "24", "24.0.0.0"),
+            ClientHintBrandVersion("Chromium", major, version),
+            ClientHintBrandVersion("Google Chrome", major, version),
+        )
     }
 
     internal fun manualInteractionReason(probeResult: String): ManualInteractionReason? = when {
@@ -196,56 +230,54 @@ object CimaNowGatewaySolver {
             ?: error("AndroidX WebKit BrandVersion.Builder.build() returned null")
     }
 
-    private fun applyAndroidChromeUserAgentMetadata(settings: WebSettings, userAgent: String): Boolean =
-        runCatching {
-            if (!isAndroidxWebKitFeatureSupported("USER_AGENT_METADATA")) return@runCatching false
-            val version = Regex("""Chrome/([0-9]+(?:\.[0-9]+){1,3})""", RegexOption.IGNORE_CASE)
-                .find(userAgent)
-                ?.groupValues
-                ?.get(1)
-                ?: return@runCatching false
-            val major = version.substringBefore('.')
-            val brands = listOf(
-                buildReflectiveBrandVersion("Not(A:Brand", "24", "24.0.0.0"),
-                buildReflectiveBrandVersion("Chromium", major, version),
-                buildReflectiveBrandVersion("Google Chrome", major, version),
-            )
-            val metadataBuilderClass = Class.forName("androidx.webkit.UserAgentMetadata\$Builder")
-            val metadataBuilder = metadataBuilderClass.getConstructor().newInstance()
-            setReflectiveBuilderValue(metadataBuilder, "setBrandVersionList", brands)
-            setReflectiveBuilderValue(metadataBuilder, "setFullVersion", version)
-            setReflectiveBuilderValue(metadataBuilder, "setPlatform", "Android")
-            val release = Build.VERSION.RELEASE.trim()
-            val platformVersion = when {
-                release.matches(Regex("\\d+")) -> "$release.0.0"
-                release.matches(Regex("\\d+\\.\\d+")) -> "$release.0"
-                else -> release
+    private fun applyAndroidUserAgentMetadata(
+        settings: WebSettings,
+        userAgent: String,
+        clientHintBrands: List<ClientHintBrandVersion>,
+    ): Boolean = runCatching {
+        if (!isAndroidxWebKitFeatureSupported("USER_AGENT_METADATA")) return@runCatching false
+        val chromiumBrand = clientHintBrands.firstOrNull { it.brand == "Chromium" }
+            ?: return@runCatching false
+        val version = chromiumBrand.fullVersion
+        val brands = clientHintBrands.map { brand ->
+            buildReflectiveBrandVersion(brand.brand, brand.majorVersion, brand.fullVersion)
+        }
+        val metadataBuilderClass = Class.forName("androidx.webkit.UserAgentMetadata\$Builder")
+        val metadataBuilder = metadataBuilderClass.getConstructor().newInstance()
+        setReflectiveBuilderValue(metadataBuilder, "setBrandVersionList", brands)
+        setReflectiveBuilderValue(metadataBuilder, "setFullVersion", version)
+        setReflectiveBuilderValue(metadataBuilder, "setPlatform", "Android")
+        val release = Build.VERSION.RELEASE.trim()
+        val platformVersion = when {
+            release.matches(Regex("\\d+")) -> "$release.0.0"
+            release.matches(Regex("\\d+\\.\\d+")) -> "$release.0"
+            else -> release
+        }
+        if (platformVersion.isNotBlank()) {
+            setReflectiveBuilderValue(metadataBuilder, "setPlatformVersion", platformVersion)
+        }
+        val architecture = Build.SUPPORTED_ABIS.firstOrNull()?.let { abi ->
+            when {
+                abi.startsWith("arm", ignoreCase = true) -> "arm"
+                abi.startsWith("x86", ignoreCase = true) -> "x86"
+                else -> ""
             }
-            if (platformVersion.isNotBlank()) {
-                setReflectiveBuilderValue(metadataBuilder, "setPlatformVersion", platformVersion)
-            }
-            val architecture = Build.SUPPORTED_ABIS.firstOrNull()?.let { abi ->
-                when {
-                    abi.startsWith("arm", ignoreCase = true) -> "arm"
-                    abi.startsWith("x86", ignoreCase = true) -> "x86"
-                    else -> ""
-                }
-            }.orEmpty()
-            if (architecture.isNotBlank()) {
-                setReflectiveBuilderValue(metadataBuilder, "setArchitecture", architecture)
-            }
-            setReflectiveBuilderValue(metadataBuilder, "setModel", Build.MODEL.orEmpty())
-            setReflectiveBuilderValue(metadataBuilder, "setMobile", userAgent.contains("Mobile", ignoreCase = true))
-            setReflectiveBuilderValue(metadataBuilder, "setBitness", if (Build.SUPPORTED_64_BIT_ABIS.isNotEmpty()) 64 else 32)
-            setReflectiveBuilderValue(metadataBuilder, "setWow64", false)
-            val metadata = metadataBuilderClass.getMethod("build").invoke(metadataBuilder)
-                ?: return@runCatching false
-            val metadataClass = Class.forName("androidx.webkit.UserAgentMetadata")
-            Class.forName("androidx.webkit.WebSettingsCompat")
-                .getMethod("setUserAgentMetadata", WebSettings::class.java, metadataClass)
-                .invoke(null, settings, metadata)
-            true
-        }.getOrDefault(false)
+        }.orEmpty()
+        if (architecture.isNotBlank()) {
+            setReflectiveBuilderValue(metadataBuilder, "setArchitecture", architecture)
+        }
+        setReflectiveBuilderValue(metadataBuilder, "setModel", Build.MODEL.orEmpty())
+        setReflectiveBuilderValue(metadataBuilder, "setMobile", userAgent.contains("Mobile", ignoreCase = true))
+        setReflectiveBuilderValue(metadataBuilder, "setBitness", if (Build.SUPPORTED_64_BIT_ABIS.isNotEmpty()) 64 else 32)
+        setReflectiveBuilderValue(metadataBuilder, "setWow64", false)
+        val metadata = metadataBuilderClass.getMethod("build").invoke(metadataBuilder)
+            ?: return@runCatching false
+        val metadataClass = Class.forName("androidx.webkit.UserAgentMetadata")
+        Class.forName("androidx.webkit.WebSettingsCompat")
+            .getMethod("setUserAgentMetadata", WebSettings::class.java, metadataClass)
+            .invoke(null, settings, metadata)
+        true
+    }.getOrDefault(false)
 
     internal fun unwrapHrefLi(url: String): String? {
         val clean = url.trim()
@@ -517,19 +549,21 @@ object CimaNowGatewaySolver {
                     cacheMode = WebSettings.LOAD_DEFAULT
                     setSupportMultipleWindows(true)
                     javaScriptCanOpenWindowsAutomatically = true
-                    // Preserve the device's real Android/mobile Chrome profile; remove only the two
-                    // legacy markers WebView appends to its default UA. This is not desktop spoofing.
+                    // Preserve the real Android/mobile Chromium UA; remove only WebView's `; wv`
+                    // and `Version/4.0` markers. The metadata below changes the observed brand hints,
+                    // not the installed Chromium version or the Android/mobile platform identity.
                     userAgentString = chromeCompatibleUa
                 }
 
-                val uaMetadataMode = if (chromeCompatibleUa != rawDefaultUa &&
-                    applyAndroidChromeUserAgentMetadata(wv.settings, chromeCompatibleUa)
-                ) {
-                    "android-chrome-metadata"
-                } else if (chromeCompatibleUa != rawDefaultUa) {
-                    "android-no-hints-fallback"
-                } else {
-                    "native"
+                val isAndroidChromiumUa = isChromeCompatibleAndroidUserAgent(chromeCompatibleUa)
+                val gatewayClientHintBrands = braveClientHintBrandVersions(chromeCompatibleUa)
+                val braveHintsApplied = isAndroidChromiumUa && gatewayClientHintBrands != null &&
+                    applyAndroidUserAgentMetadata(wv.settings, chromeCompatibleUa, gatewayClientHintBrands)
+                val uaMetadataMode = when {
+                    braveHintsApplied -> "android-brave-client-hints"
+                    isAndroidChromiumUa && chromeCompatibleUa != rawDefaultUa -> "android-ua-no-client-hints"
+                    isAndroidChromiumUa -> "android-native-client-hints"
+                    else -> "native"
                 }
 
                 // Keep network requests and WebView navigation on the same Android/mobile identity.
@@ -1139,7 +1173,7 @@ object CimaNowGatewaySolver {
 
                     suppressXRequestedWithHeader(wv.settings)
                     val targetUa = CimaNowNetwork.preferredUserAgent
-                    var androidChromeIdentityInherited = false
+                    var androidChromiumIdentityInherited = false
                     wv.settings.apply {
                         javaScriptEnabled = true
                         domStorageEnabled = true
@@ -1155,13 +1189,15 @@ object CimaNowGatewaySolver {
                         javaScriptCanOpenWindowsAutomatically = false
                         // Preserve the Android/mobile User-Agent parity used to mint the token.
                         val defaultUa = userAgentString.orEmpty()
-                        if (targetUa.isNotBlank() && targetUa != defaultUa && targetUa != CimaNowNetwork.MOBILE_UA) {
-                            userAgentString = targetUa
-                            androidChromeIdentityInherited = isChromeCompatibleAndroidUserAgent(targetUa)
+                        if (targetUa.isNotBlank() && targetUa != CimaNowNetwork.MOBILE_UA) {
+                            if (targetUa != defaultUa) userAgentString = targetUa
+                            androidChromiumIdentityInherited = isChromeCompatibleAndroidUserAgent(targetUa)
                         }
                     }
-                    if (androidChromeIdentityInherited) {
-                        val hintsSet = applyAndroidChromeUserAgentMetadata(wv.settings, targetUa)
+                    if (androidChromiumIdentityInherited) {
+                        val watchPageClientHintBrands = chromeClientHintBrandVersions(targetUa)
+                        val hintsSet = watchPageClientHintBrands != null &&
+                            applyAndroidUserAgentMetadata(wv.settings, targetUa, watchPageClientHintBrands)
                         logInfo("Watching WebView inherited Android Chrome-compatible UA (clientHints=$hintsSet)")
                     }
 

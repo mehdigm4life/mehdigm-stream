@@ -262,6 +262,27 @@ class CimaNowLiveE2ETest {
     }
 
     @Test
+    fun testBraveClientHintsMatchCapturedGatewayHarWithoutHardcodingEngineVersion() {
+        val capturedGatewayUa =
+            "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Mobile Safari/537.36"
+        assertEquals(
+            listOf(
+                CimaNowGatewaySolver.ClientHintBrandVersion("Chromium", "158", "158.0.0.0"),
+                CimaNowGatewaySolver.ClientHintBrandVersion("Not.A/Brand", "24", "24.0.0.0"),
+                CimaNowGatewaySolver.ClientHintBrandVersion("Brave", "158", "158.0.0.0"),
+            ),
+            CimaNowGatewaySolver.braveClientHintBrandVersions(capturedGatewayUa),
+        )
+
+        val anotherWebViewUa =
+            "Mozilla/5.0 (Linux; Android 14; Pixel) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.7871.63 Mobile Safari/537.36"
+        val anotherVersionBrands = CimaNowGatewaySolver.braveClientHintBrandVersions(anotherWebViewUa)
+        assertEquals("150", anotherVersionBrands?.first { it.brand == "Chromium" }?.majorVersion)
+        assertEquals("150.0.7871.63", anotherVersionBrands?.last { it.brand == "Brave" }?.fullVersion)
+        assertNull(CimaNowGatewaySolver.braveClientHintBrandVersions("unknown WebView"))
+    }
+
+    @Test
     fun testOnlyInteractiveGatewayStatesRequireVisibleManualWebView() {
         assertEquals(
             CimaNowGatewaySolver.ManualInteractionReason.WATCH_BUTTON,
