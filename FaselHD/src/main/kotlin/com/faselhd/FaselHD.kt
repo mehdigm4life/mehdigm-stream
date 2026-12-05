@@ -89,7 +89,7 @@ class FaselHD(private val context: Context) : MainAPI() {
     }
 
     // ------------------------------------------------------------------
-    // قاعدة الطلبات + حل Cloudflare (WebView مخفي)
+    // قاعدة الطلبات + تحقق Cloudflare يدوي عبر WebView ظاهر
     // ------------------------------------------------------------------
 
     private val cfLock = Mutex()
@@ -191,27 +191,10 @@ class FaselHD(private val context: Context) : MainAPI() {
         listOf(403, 429, 503, 520, 521, 522, 523, 524, 525, 526, 530)
             .any { code -> message.contains(code.toString()) }
 
-    private fun isCloudflareChallenge(code: Int, html: String): Boolean {
-        if (isCloudflareStatusCode(code)) return true
-        val lower = html.take(32_000).lowercase()
-        val explicitMarkers = listOf(
-            "<title>just a moment",
-            "cf-browser-verification",
-            "cf-chl-widget",
-            "__cf_chl_opt",
-            "challenge-running",
-            "checking your browser",
-            "checking if the site connection is secure",
-            "attention required",
-            "verify you are human",
-            "/cdn-cgi/challenge-platform/",
-        )
-        val turnstileChallenge = lower.contains("cf-turnstile") &&
-            (lower.contains("_cf_chl_") || lower.contains("verify you are human") || lower.contains("just a moment"))
-        return explicitMarkers.any { marker -> lower.contains(marker) } || turnstileChallenge
-    }
+    private fun isCloudflareChallenge(code: Int, html: String): Boolean =
+        isCloudflareStatusCode(code) || CloudflareSolver.isCloudflareChallengePage("", html)
 
-    // Keep ordinary HTTP attempts short; Cloudflare and network-level failures get one WebView fallback.
+    // Keep ordinary HTTP attempts short; suspected Cloudflare/network failures get one visible WebView fallback.
     private suspend fun smartGet(url: String, referer: String? = null): Document {
         val cleanUrl = toAbsolute(url, mainUrl) ?: url.trim()
         var challengeDetected = false
@@ -235,13 +218,12 @@ class FaselHD(private val context: Context) : MainAPI() {
                     return document
                 }
                 if (isCloudflareChallenge(response.code, html) ||
-                    (response.code in 200..299 && html.isBlank()) ||
-                    (response.code !in 200..299 && response.code !in 300..308)
+                    (response.code in 200..299 && html.isBlank())
                 ) {
-                    // Like the reference plugin, any unsuccessful HTTP status gets a Chromium attempt.
                     challengeDetected = true
                     break
                 }
+                // Do not open a manual verification window for ordinary 4xx/5xx site errors.
                 return document
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -312,7 +294,7 @@ class FaselHD(private val context: Context) : MainAPI() {
         }
 
         if (!challengeDetected) return null
-        cfLock.withLock { CloudflareSolver.solve(activeActivity(), base, userAgent) }
+        if (cfLock.withLock { CloudflareSolver.solve(activeActivity(), base, userAgent) } == null) return null
         currentCookies = runCatching { CookieManager.getInstance().getCookie(base) }.getOrNull().orEmpty()
 
         return try {
