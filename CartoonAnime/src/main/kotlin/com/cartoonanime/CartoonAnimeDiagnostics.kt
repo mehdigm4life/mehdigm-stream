@@ -84,7 +84,7 @@ internal class CartoonAnimeDiagnosticSession(operationName: String) {
         private val phonePattern = Regex("""(?<!\w)\+?\d[\d(). -]{7,}\d(?!\w)""")
         private val ipv4Pattern = Regex("""\b(?:\d{1,3}\.){3}\d{1,3}\b""")
         private val deviceBlockPattern = Regex(
-            """(?i)(?:(?:device|phone|android|fingerprint|attestation|integrity|hardware|ip)[\s_-]{0,30}(?:ban(?:ned)?|block(?:ed)?|blacklist(?:ed)?|deny|reject(?:ed)?|restrict(?:ed)?)|(?:ban(?:ned)?|block(?:ed)?|blacklist(?:ed)?|deny|reject(?:ed)?|restrict(?:ed)?)[\s_-]{0,30}(?:device|phone|android|fingerprint|attestation|integrity|hardware|ip))""",
+            """(?i)(?:(?:device|phone|android|fingerprint|attestation|integrity|hardware|ip)[\s_-]{0,30}(?:(?:is|has[\s_-]+been)[\s_-]+)?(?:ban(?:ned)?|block(?:ed)?|blacklist(?:ed)?|den(?:y|ied)|reject(?:ed)?|restrict(?:ed)?)|(?:ban(?:ned)?|block(?:ed)?|blacklist(?:ed)?|den(?:y|ied)|reject(?:ed)?|restrict(?:ed)?)[\s_-]{0,30}(?:by[\s_-]+)?(?:device|phone|android|fingerprint|attestation|integrity|hardware|ip))""",
         )
         private val generalBlockPattern = Regex(
             """(?i)\b(?:banned|blocked|blacklisted|access denied|not allowed|temporarily restricted)\b""",
