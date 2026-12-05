@@ -28,6 +28,7 @@ import com.lagradost.cloudstream3.HomePageResponse
 import com.lagradost.cloudstream3.LoadResponse
 import com.lagradost.cloudstream3.MainAPI
 import com.lagradost.cloudstream3.MainPageRequest
+import com.lagradost.cloudstream3.Score
 import com.lagradost.cloudstream3.SearchResponse
 import com.lagradost.cloudstream3.SearchResponseList
 import com.lagradost.cloudstream3.SubtitleFile
@@ -653,7 +654,8 @@ class FaselHD(private val context: Context) : MainAPI() {
             ?.text()?.replace(Regex("\\s+"), " ")?.trim()?.takeIf { it.isNotBlank() }
             ?: doc.selectFirst("meta[property='og:title']")?.attr("content")?.trim()?.takeIf { it.isNotBlank() }
             ?: return null
-        val title = stripFaselHDRating(rawTitle).takeIf { it.isNotBlank() } ?: return null
+        val titleInfo = parseFaselHDTitle(rawTitle)
+        val title = titleInfo.title.takeIf { it.isNotBlank() } ?: return null
 
         val plot = doc.selectFirst(".singleDesc p, .story p, .entry-content p")?.text()?.trim()
             ?.takeIf { it.isNotBlank() }
@@ -740,6 +742,7 @@ class FaselHD(private val context: Context) : MainAPI() {
             val type = if (isAnime) TvType.Anime else TvType.TvSeries
             return newTvSeriesLoadResponse(title, pageUrl, type, episodes) {
                 this.posterUrl = poster
+                titleInfo.rating?.let { this.score = Score.from10(it) }
                 this.plot = plot
                 this.tags = tags
             }
@@ -748,6 +751,7 @@ class FaselHD(private val context: Context) : MainAPI() {
         val movieType = if (isAnime) TvType.AnimeMovie else TvType.Movie
         return newMovieLoadResponse(title, pageUrl, movieType, pageUrl) {
             this.posterUrl = poster
+            titleInfo.rating?.let { this.score = Score.from10(it) }
             this.plot = plot
             this.tags = tags
         }
