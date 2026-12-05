@@ -41,6 +41,7 @@ class AnimeBlkomCookieSessionTest {
         assertFalse(verifiedSession.matches("https://blkom.com.evil.example/anime/demo", "https://blkom.com", userAgent))
         assertFalse(verifiedSession.matches("https://blkom.com/anime/demo", "https://other.example", userAgent))
         assertFalse(verifiedSession.matches("https://blkom.com/anime/demo", "https://blkom.com", "$userAgent changed"))
+        assertFalse(verifiedSession.matches("https://www.blkom.com:8443/anime/demo", "https://blkom.com", userAgent))
         assertFalse(verifiedSession.matches("http://blkom.com/anime/demo", "https://blkom.com", userAgent))
     }
 
