@@ -1,0 +1,56 @@
+package com.animeblkom
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class AnimeBlkomCookieSessionTest {
+    @Test
+    fun storesOnlyCloudflareCookiesAndPreservesCookieValues() {
+        val rawHeader = "site_pref=dark; cf_clearance=clearance==; __cf_bm=bot-cookie; cf_chl_rc_i=challenge-cookie"
+        val session = AnimeBlkomCookieSession.createSession(
+            rawHeader,
+            "https://BLKOM.com:443/anime/one-piece",
+            "Mobile Chrome/124",
+        )
+
+        assertEquals(
+            "cf_clearance=clearance==; __cf_bm=bot-cookie; cf_chl_rc_i=challenge-cookie",
+            session?.cookieHeader,
+        )
+        assertEquals("https://blkom.com", session?.siteOrigin)
+        assertEquals("clearance==", AnimeBlkomCookieSession.clearanceValue(session?.cookieHeader))
+        assertEquals("value=with=equals", AnimeBlkomCookieSession.parseCookieHeader("token=value=with=equals").single().value)
+    }
+
+    @Test
+    fun sessionMatchesOnlyBlkomHostsAndTheOriginalUserAgent() {
+        val userAgent = "Mobile Chrome/124"
+        val session = AnimeBlkomCookieSession.createSession(
+            "cf_clearance=verified-token; __cf_bm=bot-cookie",
+            "https://blkom.com/",
+            userAgent,
+        )
+
+        assertNotNull(session)
+        val verifiedSession = session!!
+        assertTrue(verifiedSession.matches("https://www.blkom.com/anime/demo", "https://blkom.com", userAgent))
+        assertFalse(verifiedSession.matches("https://blkom.com.evil.example/anime/demo", "https://blkom.com", userAgent))
+        assertFalse(verifiedSession.matches("https://blkom.com/anime/demo", "https://other.example", userAgent))
+        assertFalse(verifiedSession.matches("https://blkom.com/anime/demo", "https://blkom.com", "$userAgent changed"))
+        assertFalse(verifiedSession.matches("https://www.blkom.com:8443/anime/demo", "https://blkom.com", userAgent))
+        assertFalse(verifiedSession.matches("http://blkom.com/anime/demo", "https://blkom.com", userAgent))
+    }
+
+    @Test
+    fun doesNotCreateAReusableSessionWithoutClearanceOrValidOrigin() {
+        val userAgent = "Mobile Chrome/124"
+        assertNull(AnimeBlkomCookieSession.createSession("__cf_bm=bot-cookie", "https://blkom.com", userAgent))
+        assertNull(AnimeBlkomCookieSession.createSession("cf_clearance=token", "not-a-url", userAgent))
+        assertNull(AnimeBlkomCookieSession.createSession("cf_clearance=token", "https://blkom.com", " "))
+    }
+
+}
