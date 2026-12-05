@@ -2,6 +2,11 @@ name: Build Shahid4u Plugin
 
 on:
   workflow_dispatch:
+  push:
+    paths:
+      - 'Shahid4u/**'
+      - '.github/workflows/build-shahid4u.yml'
+
 permissions:
   contents: write
 

@@ -2,6 +2,10 @@ name: Build Animezid Plugin
 
 on:
   workflow_dispatch:
+  push:
+    paths:
+      - 'Animezid/**'
+
 permissions:
   contents: write
 

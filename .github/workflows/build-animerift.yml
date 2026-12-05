@@ -2,6 +2,17 @@ name: Build AnimeRift Plugin
 
 on:
   workflow_dispatch:
+  push:
+    paths:
+      - 'AnimeRift/**'
+      - 'plugins.json'
+      - 'gradle/**'
+      - 'build.gradle.kts'
+      - 'settings.gradle'
+      - 'settings.gradle.kts'
+      - 'gradlew'
+      - '.github/workflows/build-animerift.yml'
+
 permissions:
   contents: write
 
