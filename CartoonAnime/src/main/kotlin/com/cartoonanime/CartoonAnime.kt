@@ -69,6 +69,7 @@ class CartoonAnime(private val appContext: Context) : MainAPI() {
 
     // Static signing key and app protocol constants confirmed in the V27 APK.
     private val hmacSecret = "Eb6bi_DNiNd70i1qiJJ1bZSQHtFBYtqZxEijjJd2FzikYrpUplEu9n9vQyfhB9VN"
+    // Upstream app's wire-protocol version, separate from this plugin's catalog version.
     private val appVersion = "27"
     private val sessionKeyAlias = "cartoonanime_v27_session_key"
     private val strongBoxProbeAlias = "cartoonanime_v27_strongbox_probe"
