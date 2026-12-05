@@ -2,6 +2,7 @@ package com.anime3rb
 
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.content.Context
 import android.app.Dialog
 import android.graphics.Bitmap
 import android.os.Handler
@@ -52,7 +53,7 @@ import org.jsoup.nodes.Element
 import java.net.URI
 import kotlin.coroutines.resume
 
-class Anime3rb(private val context: android.content.Context) : MainAPI() {
+class Anime3rb(private val context: Context) : MainAPI() {
     override var mainUrl = "https://anime3rb.com"
     override var name = "أنمي عرب (Anime3rb)"
     override val hasMainPage = true
@@ -63,8 +64,13 @@ class Anime3rb(private val context: android.content.Context) : MainAPI() {
     companion object {
         const val TAG = "Anime3rb"
         @Volatile private var savedCookies: String = ""
+        @Volatile private var savedCookiesUserAgent: String = ""
         private const val USER_AGENT = "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
         private const val CLOUDFLARE_TIMEOUT_MS = 180_000L
+        private const val CF_SESSION_PREFS = "anime3rb_cf_session_v1"
+        private const val KEY_CF_COOKIES = "cf_cookies"
+        private const val KEY_CF_ORIGIN = "cf_origin"
+        private const val KEY_CF_USER_AGENT = "cf_user_agent"
         val TITLE_EP_REGEX = Regex("الحلق(?:ة|ه)\\s*[0-9٠-٩۰-۹]+")
     }
 
@@ -74,6 +80,9 @@ class Anime3rb(private val context: android.content.Context) : MainAPI() {
     )
 
     private val cloudflareMutex = Mutex()
+    private val cloudflareSessionPreferences by lazy {
+        context.applicationContext.getSharedPreferences(CF_SESSION_PREFS, Context.MODE_PRIVATE)
+    }
     private val userAgent: String by lazy {
         runCatching {
             WebSettings.getDefaultUserAgent(context)
@@ -85,6 +94,65 @@ class Anime3rb(private val context: android.content.Context) : MainAPI() {
         }.getOrNull()?.takeIf(String::isNotBlank) ?: USER_AGENT
     }
 
+    private fun storedCloudflareSession(): Anime3rbCloudflareSession? {
+        val preferences = cloudflareSessionPreferences
+        val rawCookies = preferences.getString(KEY_CF_COOKIES, null)
+        val rawOrigin = preferences.getString(KEY_CF_ORIGIN, null)
+        val rawUserAgent = preferences.getString(KEY_CF_USER_AGENT, null)
+        val session = Anime3rbCookieSession.createSession(rawCookies, rawOrigin, rawUserAgent)
+        if (session == null && (rawCookies != null || rawOrigin != null || rawUserAgent != null)) {
+            clearStoredCloudflareSession()
+        }
+        return session
+    }
+
+    private fun currentSiteCookies(targetUrl: String = "$mainUrl/"): String {
+        val activeUserAgent = userAgent
+        if (savedCookiesUserAgent.isNotBlank() && savedCookiesUserAgent != activeUserAgent) {
+            savedCookies = ""
+        }
+        savedCookiesUserAgent = activeUserAgent
+        if (!isAnime3rbUrl(targetUrl)) return ""
+
+        val persisted = storedCloudflareSession()
+            ?.takeIf { it.matches(targetUrl, mainUrl, activeUserAgent) }
+            ?.cookieHeader
+        // A persisted snapshot was written only after WebView verification, so let it replace
+        // any older Cloudflare values retained in the in-memory response-cookie jar.
+        savedCookies = Anime3rbParser.mergeRequestCookieHeader(savedCookies, persisted).orEmpty()
+        return savedCookies
+    }
+
+    private fun saveCloudflareSession(cookieHeader: String?): Boolean {
+        val session = Anime3rbCookieSession.createSession(cookieHeader, mainUrl, userAgent) ?: return false
+        return runCatching {
+            cloudflareSessionPreferences.edit()
+                .putString(KEY_CF_COOKIES, session.cookieHeader)
+                .putString(KEY_CF_ORIGIN, session.siteOrigin)
+                .putString(KEY_CF_USER_AGENT, session.userAgent)
+                .commit()
+        }.getOrDefault(false)
+    }
+
+    private fun clearStoredCloudflareSession() {
+        runCatching {
+            cloudflareSessionPreferences.edit()
+                .remove(KEY_CF_COOKIES)
+                .remove(KEY_CF_ORIGIN)
+                .remove(KEY_CF_USER_AGENT)
+                .apply()
+        }
+    }
+
+    private fun clearRejectedCloudflareSession(rejectedCookies: String) {
+        val rejectedClearance = Anime3rbCookieSession.clearanceValue(rejectedCookies) ?: return
+        if (Anime3rbCookieSession.clearanceValue(savedCookies) == rejectedClearance) {
+            savedCookies = Anime3rbCookieSession.removeCloudflareCookies(savedCookies).orEmpty()
+        }
+        val persistedClearance = Anime3rbCookieSession.clearanceValue(storedCloudflareSession()?.cookieHeader)
+        if (persistedClearance == rejectedClearance) clearStoredCloudflareSession()
+    }
+
     override val mainPage = mainPageOf(
         "$mainUrl/" to "الرئيسية"
     )
@@ -94,31 +162,41 @@ class Anime3rb(private val context: android.content.Context) : MainAPI() {
     private fun siteHeaders(referer: String? = null): Map<String, String> = buildMap {
         put("User-Agent", userAgent)
         referer?.takeIf(String::isNotBlank)?.let { put("Referer", it) }
-        savedCookies.takeIf(String::isNotBlank)?.let { put("Cookie", it) }
+        currentSiteCookies(referer?.takeIf(::isAnime3rbUrl) ?: "$mainUrl/")
+            .takeIf(String::isNotBlank)
+            ?.let { put("Cookie", it) }
     }
 
-    private fun refreshedHeaders(headers: Map<String, String>): Map<String, String> =
-        headers.toMutableMap().apply {
-            remove("Cookie")
-            savedCookies.takeIf(String::isNotBlank)?.let { put("Cookie", it) }
-        }
+    private fun refreshedHeaders(
+        headers: Map<String, String>,
+        targetUrl: String = "$mainUrl/",
+    ): Map<String, String> = headers.toMutableMap().apply {
+        remove("Cookie")
+        currentSiteCookies(targetUrl).takeIf(String::isNotBlank)?.let { put("Cookie", it) }
+    }
 
     private fun responseHeader(headers: Headers, name: String): String? = headers[name]
 
-    private fun rememberResponseCookies(headers: Headers) {
+    private fun rememberResponseCookies(headers: Headers, targetUrl: String) {
+        if (!isAnime3rbUrl(targetUrl)) return
+        val currentCookies = currentSiteCookies(targetUrl)
         savedCookies = Anime3rbParser.mergeCookieHeader(
-            savedCookies,
+            currentCookies,
             responseHeader(headers, "set-cookie"),
         ).orEmpty()
     }
 
     private fun rememberWebViewCookies(cookies: String?) {
-        savedCookies = Anime3rbParser.mergeRequestCookieHeader(savedCookies, cookies).orEmpty()
+        val currentCookies = currentSiteCookies()
+        savedCookies = Anime3rbParser.mergeRequestCookieHeader(currentCookies, cookies).orEmpty()
     }
 
     private fun isAnime3rbUrl(url: String): Boolean {
-        val host = runCatching { URI(url).host.orEmpty().lowercase() }.getOrDefault("")
-        return host == "anime3rb.com" || host.endsWith(".anime3rb.com")
+        val uri = runCatching { URI(url) }.getOrNull() ?: return false
+        val scheme = uri.scheme?.lowercase() ?: return false
+        val host = uri.host?.lowercase() ?: return false
+        return scheme == "https" && uri.port in listOf(-1, 443) &&
+            (host == "anime3rb.com" || host.endsWith(".anime3rb.com"))
     }
 
     private suspend fun getTextSmart(
@@ -134,33 +212,70 @@ class Anime3rb(private val context: android.content.Context) : MainAPI() {
             return null
         }
         val body = response.text
-        rememberResponseCookies(response.headers)
+        rememberResponseCookies(response.headers, url)
         val mitigated = responseHeader(response.headers, "cf-mitigated")
         if (Anime3rbParser.isCloudflareChallenge(response.code, body, mitigated)) {
-            val session = cloudflareMutex.withLock {
+            if (!isAnime3rbUrl(challengePageUrl)) return null
+            val cookiesBeforeWait = currentSiteCookies(challengePageUrl)
+            return cloudflareMutex.withLock {
                 if (!isAnime3rbUrl(challengePageUrl)) return@withLock null
-                solveCloudflareWithWebView(challengePageUrl)
-            } ?: return null
-            rememberWebViewCookies(session.cookies)
-            if (session.html.isNotBlank() && !Anime3rbParser.isCloudflareChallenge(200, session.html)) {
-                return session.html
-            }
 
-            val retry = try {
-                app.get(url, headers = refreshedHeaders(headers))
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (_: Exception) {
-                return null
-            }
-            rememberResponseCookies(retry.headers)
-            return retry.text.takeIf {
-                retry.code in 200..399 && it.isNotBlank() &&
-                    !Anime3rbParser.isCloudflareChallenge(
-                        retry.code,
-                        it,
-                        responseHeader(retry.headers, "cf-mitigated"),
-                    )
+                // A concurrent request may have solved the challenge while this one waited for
+                // the WebView gate. Retry once with the newly persisted, verified cookies first.
+                val currentCookies = currentSiteCookies(challengePageUrl)
+                if (currentCookies != cookiesBeforeWait) {
+                    val refreshed = try {
+                        app.get(url, headers = refreshedHeaders(headers, url))
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        return@withLock null
+                    }
+                    rememberResponseCookies(refreshed.headers, url)
+                    val refreshedMitigated = responseHeader(refreshed.headers, "cf-mitigated")
+                    if (refreshed.code in 200..399 && refreshed.text.isNotBlank() &&
+                        !Anime3rbParser.isCloudflareChallenge(refreshed.code, refreshed.text, refreshedMitigated)
+                    ) {
+                        return@withLock refreshed.text
+                    }
+                    if (!Anime3rbParser.isCloudflareChallenge(
+                            refreshed.code,
+                            refreshed.text,
+                            refreshedMitigated,
+                        )
+                    ) {
+                        return@withLock null
+                    }
+                }
+
+                clearRejectedCloudflareSession(currentSiteCookies(challengePageUrl))
+                val browserResult = solveCloudflareWithWebView(challengePageUrl) ?: return@withLock null
+                rememberWebViewCookies(browserResult.cookies)
+                if (Anime3rbCookieSession.clearanceValue(browserResult.cookies) != null) {
+                    saveCloudflareSession(browserResult.cookies)
+                }
+                if (browserResult.html.isNotBlank() &&
+                    !Anime3rbParser.isCloudflareChallenge(200, browserResult.html)
+                ) {
+                    return@withLock browserResult.html
+                }
+
+                val retry = try {
+                    app.get(url, headers = refreshedHeaders(headers, url))
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    return@withLock null
+                }
+                rememberResponseCookies(retry.headers, url)
+                retry.text.takeIf {
+                    retry.code in 200..399 && it.isNotBlank() &&
+                        !Anime3rbParser.isCloudflareChallenge(
+                            retry.code,
+                            it,
+                            responseHeader(retry.headers, "cf-mitigated"),
+                        )
+                }
             }
         }
 
@@ -184,33 +299,68 @@ class Anime3rb(private val context: android.content.Context) : MainAPI() {
             return null
         }
         val body = response.text
-        rememberResponseCookies(response.headers)
+        rememberResponseCookies(response.headers, url)
         val mitigated = responseHeader(response.headers, "cf-mitigated")
         if (Anime3rbParser.isCloudflareChallenge(response.code, body, mitigated)) {
-            val session = cloudflareMutex.withLock {
+            if (!isAnime3rbUrl(challengePageUrl)) return null
+            val cookiesBeforeWait = currentSiteCookies(challengePageUrl)
+            return cloudflareMutex.withLock {
                 if (!isAnime3rbUrl(challengePageUrl)) return@withLock null
-                solveCloudflareWithWebView(challengePageUrl)
-            } ?: return null
-            rememberWebViewCookies(session.cookies)
-            if (session.html.isNotBlank() && !Anime3rbParser.isCloudflareChallenge(200, session.html)) {
-                return session.html
-            }
 
-            val retry = try {
-                app.post(url, headers = refreshedHeaders(headers), json = payload)
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (_: Exception) {
-                return null
-            }
-            rememberResponseCookies(retry.headers)
-            return retry.text.takeIf {
-                retry.code == 200 && it.isNotBlank() &&
-                    !Anime3rbParser.isCloudflareChallenge(
-                        retry.code,
-                        it,
-                        responseHeader(retry.headers, "cf-mitigated"),
-                    )
+                val currentCookies = currentSiteCookies(challengePageUrl)
+                if (currentCookies != cookiesBeforeWait) {
+                    val refreshed = try {
+                        app.post(url, headers = refreshedHeaders(headers, url), json = payload)
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        return@withLock null
+                    }
+                    rememberResponseCookies(refreshed.headers, url)
+                    val refreshedMitigated = responseHeader(refreshed.headers, "cf-mitigated")
+                    if (refreshed.code == 200 && refreshed.text.isNotBlank() &&
+                        !Anime3rbParser.isCloudflareChallenge(refreshed.code, refreshed.text, refreshedMitigated)
+                    ) {
+                        return@withLock refreshed.text
+                    }
+                    if (!Anime3rbParser.isCloudflareChallenge(
+                            refreshed.code,
+                            refreshed.text,
+                            refreshedMitigated,
+                        )
+                    ) {
+                        return@withLock null
+                    }
+                }
+
+                clearRejectedCloudflareSession(currentSiteCookies(challengePageUrl))
+                val browserResult = solveCloudflareWithWebView(challengePageUrl) ?: return@withLock null
+                rememberWebViewCookies(browserResult.cookies)
+                if (Anime3rbCookieSession.clearanceValue(browserResult.cookies) != null) {
+                    saveCloudflareSession(browserResult.cookies)
+                }
+                if (browserResult.html.isNotBlank() &&
+                    !Anime3rbParser.isCloudflareChallenge(200, browserResult.html)
+                ) {
+                    return@withLock browserResult.html
+                }
+
+                val retry = try {
+                    app.post(url, headers = refreshedHeaders(headers, url), json = payload)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    return@withLock null
+                }
+                rememberResponseCookies(retry.headers, url)
+                retry.text.takeIf {
+                    retry.code == 200 && it.isNotBlank() &&
+                        !Anime3rbParser.isCloudflareChallenge(
+                            retry.code,
+                            it,
+                            responseHeader(retry.headers, "cf-mitigated"),
+                        )
+                }
             }
         }
 
@@ -234,6 +384,7 @@ class Anime3rb(private val context: android.content.Context) : MainAPI() {
                 continuation.resume(null)
                 return@suspendCancellableCoroutine
             }
+            val initialCookies = currentSiteCookies(url)
 
             val handler = Handler(Looper.getMainLooper())
             var cancelCurrent: (() -> Unit)? = null
@@ -348,7 +499,7 @@ class Anime3rb(private val context: android.content.Context) : MainAPI() {
                 runCatching {
                     cookieManager.setAcceptCookie(true)
                     cookieManager.setAcceptThirdPartyCookies(webView, true)
-                    savedCookies.split(';').map(String::trim).filter { it.contains('=') }.forEach { pair ->
+                    initialCookies.split(';').map(String::trim).filter { it.contains('=') }.forEach { pair ->
                         cookieManager.setCookie(mainUrl, "$pair; Path=/; Secure")
                     }
                     cookieManager.flush()
