@@ -603,8 +603,14 @@ object CimaNowCrypto {
     @Volatile
     var vaultDebugLogger: ((String) -> Unit)? = null
 
-    fun unlockWatchingVault(rawHtml: String): WatchingVaultHandle? {
-        unlockWatchingVaultRhino(rawHtml)?.let { return it }
+    fun unlockWatchingVault(rawHtml: String): WatchingVaultHandle? =
+        unlockWatchingVault(rawHtml, null)
+
+    fun unlockWatchingVault(
+        rawHtml: String,
+        coreXhrResponse: ((String) -> String?)?,
+    ): WatchingVaultHandle? {
+        unlockWatchingVaultRhino(rawHtml, coreXhrResponse)?.let { return it }
         val legacy = decodeWatchingVaultStaticV12(rawHtml) ?: return null
         return WatchingVaultHandle(legacy)
     }
@@ -625,7 +631,10 @@ object CimaNowCrypto {
             return target.attributes().firstOrNull { it.key.equals(name, ignoreCase = true) }?.value.orEmpty()
         }
 
-        fun b64(s: String): String = String(b64Decode(s), Charsets.UTF_8)
+        // JavaScript `atob()` returns a binary/Latin-1 string, not decoded UTF-8 text.
+        // V15's first-stage xorshift payload is arbitrary binary and is later read through
+        // `charCodeAt`; decoding it as UTF-8 corrupts every non-ASCII byte before the XOR.
+        fun b64(s: String): String = String(b64Decode(s), Charsets.ISO_8859_1)
 
         fun capture(code: String) {
             if (code.length > 200) captured.add(code)
@@ -633,9 +642,15 @@ object CimaNowCrypto {
     }
 
     @Suppress("unused")
-    class RhinoWatchingBridge(private val outerDoc: Document) {
+    class RhinoWatchingBridge(
+        private val outerDoc: Document,
+        private val coreXhrResponse: ((String) -> String?)? = null,
+    ) {
         var decryptedHtml: String = ""
         var decryptedDoc: Document? = null
+
+        fun respondToCoreXhr(url: String): String? =
+            runCatching { coreXhrResponse?.invoke(url) }.getOrNull()
 
         fun hasOuterEl(id: String): Boolean = outerDoc.getElementById(id) != null
 
@@ -715,6 +730,24 @@ object CimaNowCrypto {
             val bootShim = """
                 var window = this, self = this, globalThis = this;
                 function atob(s) { return String(__bb.b64(String(s))); }
+                function setTimeout() { return 1; }
+                function clearTimeout() {}
+                function Blob(parts) {
+                    this._t = '';
+                    if (parts && typeof parts.length !== 'undefined') {
+                        for (var i = 0; i < parts.length; i++) this._t += String(parts[i]);
+                    }
+                }
+                var URL = {
+                    createObjectURL: function(blob) {
+                        var code = blob && blob._t ? String(blob._t) : '';
+                        if (code) __bb.capture(code);
+                        return code ? 'blob:rhino-capture' : '';
+                    },
+                    revokeObjectURL: function() {}
+                };
+                window.Blob = Blob;
+                window.URL = URL;
                 var document = {
                     currentScript: {
                         id: ${JSONObject.quote(bootId)},
@@ -758,7 +791,10 @@ object CimaNowCrypto {
         return captured.maxByOrNull { it.length }
     }
 
-    private fun unlockWatchingVaultRhino(rawHtml: String): WatchingVaultHandle? {
+    private fun unlockWatchingVaultRhino(
+        rawHtml: String,
+        coreXhrResponse: ((String) -> String?)? = null,
+    ): WatchingVaultHandle? {
         if (rawHtml.length < 512) return null
         val outerDoc = Jsoup.parse(rawHtml)
         val s2Code = unpackWatchingBootstrapRhino(outerDoc) ?: run {
@@ -770,7 +806,7 @@ object CimaNowCrypto {
             return null
         }
 
-        val bridge = RhinoWatchingBridge(outerDoc)
+        val bridge = RhinoWatchingBridge(outerDoc, coreXhrResponse)
         val rhinoLock = Any()
         val scope: Scriptable
 
@@ -812,9 +848,25 @@ object CimaNowCrypto {
                     return String(__h.utf8FromLatin1(parts.join('')));
                 };
                 window.TextDecoder = TextDecoder;
-                function XMLHttpRequest() { this._url = ''; }
-                XMLHttpRequest.prototype.open = function(m, u) { this._url = String(u); };
-                XMLHttpRequest.prototype.send = function() {};
+                function XMLHttpRequest() {
+                    this._url = '';
+                    this.readyState = 0;
+                    this.status = 0;
+                    this.responseText = '';
+                    this.onreadystatechange = null;
+                }
+                XMLHttpRequest.prototype.open = function(m, u) {
+                    this._url = String(u);
+                    this.readyState = 1;
+                };
+                XMLHttpRequest.prototype.send = function() {
+                    var response = __h.respondToCoreXhr(String(this._url || ''));
+                    if (response === null || typeof response === 'undefined') return;
+                    this.status = 200;
+                    this.readyState = 4;
+                    this.responseText = String(response);
+                    if (typeof this.onreadystatechange === 'function') this.onreadystatechange();
+                };
                 window.XMLHttpRequest = XMLHttpRequest;
 
                 function makeStyleObj() {
