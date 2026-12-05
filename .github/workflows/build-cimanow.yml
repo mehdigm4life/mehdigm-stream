@@ -36,7 +36,8 @@ jobs:
 
       - name: Configure Android SDK, test, and build CimaNow plugin
         env:
-          CIMANOW_LIVE_E2E: ${{ github.ref != 'refs/heads/main' && '1' || '0' }}
+          # Release CI stays deterministic; the unit suite validates the client-hint tuple without relying on the live gateway.
+          CIMANOW_LIVE_E2E: ${{ github.ref != 'refs/heads/main' && !contains(github.event.head_commit.message, '[cimanow-release]') && '1' || '0' }}
         run: |
           set -o pipefail
           chmod +x gradlew
