@@ -33,10 +33,21 @@ import kotlin.coroutines.resume
  * A fresh CloudStream session can require an explicit confirmation even when the server reuses a clear page;
  * no challenge interaction is automated or simulated.
  */
-internal class ManualVerificationProgress(private val challengeUrl: String) {
+internal class ManualVerificationProgress(
+    private val challengeUrl: String,
+    private val minimumSettleMs: Long = 7_000L,
+    private val stablePageMs: Long = 2_500L,
+    private val networkIdleMs: Long = 2_000L,
+    private val domQuietMsRequired: Long = 2_000L,
+    private val clockMs: () -> Long = { System.nanoTime() / 1_000_000L },
+) {
     private var confirmationRequested = false
-    private var stableReadyPageCount = 0
+    private var confirmationStartedAtMs: Long? = null
     private var lastReadyPageUrl: String? = null
+    private var lastContentSignature: String? = null
+    private var stableSinceMs: Long? = null
+    private var networkIdleSinceMs: Long? = null
+    private var lastNetworkActivityToken: Long? = null
 
     val isConfirmationRequested: Boolean
         get() = confirmationRequested
@@ -45,28 +56,72 @@ internal class ManualVerificationProgress(private val challengeUrl: String) {
     fun requestConfirmation(): String? {
         if (confirmationRequested) return null
         confirmationRequested = true
-        resetStablePage()
+        confirmationStartedAtMs = clockMs()
+        resetPageStability()
         return challengeUrl
     }
 
-    fun observePage(pageUrl: String, isReady: Boolean, challengeActive: Boolean): Boolean {
-        if (!confirmationRequested) return false
-        if (!isReady || challengeActive || pageUrl.isBlank()) {
-            resetStablePage()
+    /** Waits for a full load, an idle network, and an unchanged DOM before allowing the WebView to close. */
+    fun observePage(
+        pageUrl: String,
+        isReady: Boolean,
+        challengeActive: Boolean,
+        contentSignature: String = pageUrl,
+        pendingRequests: Int = 0,
+        unfinishedImages: Int = 0,
+        domQuietForMs: Long = REQUIRED_DOM_QUIET_MS,
+        webViewProgress: Int = 100,
+        networkActivityToken: Long = 0L,
+        nowMs: Long = clockMs(),
+    ): Boolean {
+        val confirmedAt = confirmationStartedAtMs ?: return false
+        val resourcesStillLoading = pendingRequests > 0 || unfinishedImages > 0 || webViewProgress < 100
+        if (!confirmationRequested || pageUrl.isBlank() || !isReady || challengeActive || resourcesStillLoading ||
+            domQuietForMs < domQuietMsRequired
+        ) {
+            resetPageStability()
+            if (networkActivityToken != 0L) lastNetworkActivityToken = networkActivityToken
             return false
         }
-        if (lastReadyPageUrl != pageUrl) {
+
+        val networkActivityChanged = networkActivityToken != 0L &&
+            lastNetworkActivityToken != null &&
+            lastNetworkActivityToken != networkActivityToken
+        if (networkActivityToken != 0L) lastNetworkActivityToken = networkActivityToken
+        if (networkActivityChanged) {
+            resetPageStability()
+            networkIdleSinceMs = nowMs
+            return false
+        }
+
+        val signature = contentSignature.ifBlank { pageUrl }
+        if (lastReadyPageUrl != pageUrl || lastContentSignature != signature) {
             lastReadyPageUrl = pageUrl
-            stableReadyPageCount = 1
-            return false
+            lastContentSignature = signature
+            stableSinceMs = nowMs
+            networkIdleSinceMs = nowMs
+        } else if (stableSinceMs == null) {
+            stableSinceMs = nowMs
         }
-        stableReadyPageCount++
-        return stableReadyPageCount >= 2
+        if (networkIdleSinceMs == null) networkIdleSinceMs = nowMs
+
+        val confirmedDurationMs = nowMs - confirmedAt
+        val stableDurationMs = nowMs - (stableSinceMs ?: nowMs)
+        val networkIdleDurationMs = nowMs - (networkIdleSinceMs ?: nowMs)
+        return confirmedDurationMs >= minimumSettleMs &&
+            stableDurationMs >= stablePageMs &&
+            networkIdleDurationMs >= networkIdleMs
     }
 
-    private fun resetStablePage() {
-        stableReadyPageCount = 0
+    private fun resetPageStability() {
         lastReadyPageUrl = null
+        lastContentSignature = null
+        stableSinceMs = null
+        networkIdleSinceMs = null
+    }
+
+    internal companion object {
+        const val REQUIRED_DOM_QUIET_MS = 2_000L
     }
 }
 
@@ -79,6 +134,11 @@ object CloudflareSolver {
         val title: String,
         val html: String,
         val readyState: String,
+        val contentSignature: String,
+        val pendingRequests: Int,
+        val unfinishedImages: Int,
+        val domQuietForMs: Long,
+        val networkActivityToken: Long,
     )
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -170,7 +230,7 @@ object CloudflareSolver {
                     }
                     val messageView = TextView(activity).apply {
                         text = if (requireManualConfirmation) {
-                            "أكمل تحدي Cloudflare يدويًا ثم اضغط «تحقق والمتابعة» مرة واحدة لإنهاء التحقق لهذه الجلسة."
+                            "أكمل تحدي Cloudflare يدويًا ثم اضغط «تحقق والمتابعة» مرة واحدة؛ سأنتظر اكتمال الأقسام والصور قبل الإغلاق."
                         } else {
                             "أكمل تحقق Cloudflare يدويًا عند ظهوره. إذا كانت الصفحة الأصلية مفتوحة بالفعل فسيُتابع الطلب تلقائيًا؛ وإلا اضغط «تحقق والمتابعة» مرة واحدة."
                         }
@@ -212,37 +272,190 @@ object CloudflareSolver {
                         mainHandler.postDelayed(poll, delayMs)
                     }
 
-                    val readinessScript = """
+                    val networkTrackingScript = """
                         (function() {
                           try {
-                            var d = document.documentElement;
-                            var html = d ? (d.outerHTML || "") : "";
-                            return {
-                              url: location.href || "",
-                              title: document.title || "",
-                              html: html.slice(0, 32000),
-                              readyState: document.readyState || ""
-                            };
-                          } catch (e) {
-                            return { url: location.href || "", title: "", html: "", readyState: "" };
-                          }
+                            var tracker = window.__faselhdLoadTracker;
+                            if (!tracker) {
+                              tracker = { pending: 0, lastNetworkActivity: Date.now(), lastDomMutation: Date.now() };
+                              window.__faselhdLoadTracker = tracker;
+                            }
+                            function beginRequest() {
+                              tracker.pending = (tracker.pending || 0) + 1;
+                              tracker.lastNetworkActivity = Date.now();
+                            }
+                            function finishRequest() {
+                              tracker.pending = Math.max(0, (tracker.pending || 0) - 1);
+                              tracker.lastNetworkActivity = Date.now();
+                            }
+                            function isSameOriginRequest(input) {
+                              try {
+                                var raw = typeof input === "string" ? input : (input && input.url) || "";
+                                return !raw || new URL(raw, location.href).origin === location.origin;
+                              } catch (e) { return true; }
+                            }
+                            if (!tracker.fetchWrapped && typeof window.fetch === "function") {
+                              var originalFetch = window.fetch;
+                              window.fetch = function() {
+                                var track = isSameOriginRequest(arguments[0]);
+                                if (track) beginRequest();
+                                var result;
+                                try {
+                                  result = originalFetch.apply(this, arguments);
+                                } catch (e) {
+                                  if (track) finishRequest();
+                                  throw e;
+                                }
+                                return Promise.resolve(result).then(function(value) {
+                                  if (track) finishRequest();
+                                  return value;
+                                }, function(error) {
+                                  if (track) finishRequest();
+                                  throw error;
+                                });
+                              };
+                              tracker.fetchWrapped = true;
+                            }
+                            if (!tracker.xhrOpenWrapped && window.XMLHttpRequest) {
+                              var originalOpen = XMLHttpRequest.prototype.open;
+                              XMLHttpRequest.prototype.open = function(method, url) {
+                                this.__faselhdTrackRequest = isSameOriginRequest(url);
+                                return originalOpen.apply(this, arguments);
+                              };
+                              tracker.xhrOpenWrapped = true;
+                            }
+                            if (!tracker.xhrWrapped && window.XMLHttpRequest) {
+                              var originalSend = XMLHttpRequest.prototype.send;
+                              XMLHttpRequest.prototype.send = function() {
+                                var xhr = this;
+                                var track = xhr.__faselhdTrackRequest !== false;
+                                var done = false;
+                                function finishOnce() {
+                                  if (done) return;
+                                  done = true;
+                                  if (track) finishRequest();
+                                }
+                                if (track) beginRequest();
+                                xhr.addEventListener("loadend", finishOnce);
+                                try {
+                                  return originalSend.apply(xhr, arguments);
+                                } catch (e) {
+                                  finishOnce();
+                                  throw e;
+                                }
+                              };
+                              tracker.xhrWrapped = true;
+                            }
+                            if (!tracker.observer && window.MutationObserver && document.documentElement) {
+                              tracker.observer = new MutationObserver(function(records) {
+                                if (records && records.length) tracker.lastDomMutation = Date.now();
+                              });
+                              tracker.observer.observe(document.documentElement, {
+                                childList: true,
+                                characterData: true,
+                                subtree: true,
+                                attributes: true,
+                                attributeFilter: ["src", "srcset", "data-src", "data-lazy-src", "data-original"]
+                              });
+                            }
+                          } catch (e) {}
                         })();
                     """.trimIndent()
-                    val fullPageScript = """
-                        (function() {
-                          try {
-                            var d = document.documentElement;
-                            return {
-                              url: location.href || "",
-                              title: document.title || "",
-                              html: d ? (d.outerHTML || "") : "",
-                              readyState: document.readyState || ""
-                            };
-                          } catch (e) {
-                            return { url: location.href || "", title: "", html: "", readyState: "" };
-                          }
-                        })();
-                    """.trimIndent()
+
+                    fun pageSnapshotScript(includeFullHtml: Boolean): String {
+                        val serializedHtml = if (includeFullHtml) "html" else "html.slice(0, 32000)"
+                        return """
+                            (function() {
+                              try {
+                                var d = document.documentElement;
+                                var html = d ? (d.outerHTML || "") : "";
+                                var text = d ? (d.innerText || d.textContent || "") : "";
+                                var images = Array.prototype.slice.call(document.images || []);
+                                var imageSignature = [];
+                                var unfinishedImages = 0;
+                                function isNearViewport(img) {
+                                  try {
+                                    var rect = img.getBoundingClientRect();
+                                    var height = window.innerHeight || document.documentElement.clientHeight || 0;
+                                    return rect.width > 0 && rect.height > 0 && rect.bottom >= -100 && rect.top <= height + 100;
+                                  } catch (e) { return false; }
+                                }
+                                images.forEach(function(img) {
+                                  var src = img.currentSrc || img.getAttribute("src") || img.getAttribute("data-src") ||
+                                    img.getAttribute("data-lazy-src") || img.getAttribute("data-original") || "";
+                                  imageSignature.push(src + ":" + (img.complete ? "1" : "0"));
+                                  if (!src || src.indexOf("data:") === 0 || src === "about:blank" || img.complete) return;
+                                  var lazy = (img.getAttribute("loading") || "").toLowerCase() === "lazy";
+                                  var highPriority = (img.getAttribute("fetchpriority") || "").toLowerCase() === "high";
+                                  if (!lazy || highPriority || isNearViewport(img)) unfinishedImages++;
+                                });
+                                var cards = document.querySelectorAll(".blockMovie, .postDiv, .epDivHome, .swiper-slide").length;
+                                var signatureSource = html + "|" + text.length + "|" + cards + "|" + imageSignature.join("|");
+                                var hash = 0;
+                                for (var i = 0; i < signatureSource.length; i++) {
+                                  hash = ((hash * 31) + signatureSource.charCodeAt(i)) | 0;
+                                }
+                                var tracker = window.__faselhdLoadTracker || null;
+                                return {
+                                  url: location.href || "",
+                                  title: document.title || "",
+                                  html: $serializedHtml,
+                                  readyState: document.readyState || "",
+                                  contentSignature: signatureSource.length + ":" + hash + ":" + cards + ":" + images.length,
+                                  pendingRequests: tracker ? (tracker.pending || 0) : 0,
+                                  unfinishedImages: unfinishedImages,
+                                  domQuietForMs: tracker ? Math.max(0, Date.now() - (tracker.lastDomMutation || Date.now())) : 2147483647,
+                                  networkActivityToken: tracker ? (tracker.lastNetworkActivity || 0) : 0
+                                };
+                              } catch (e) {
+                                return {
+                                  url: location.href || "", title: "", html: "", readyState: "",
+                                  contentSignature: "", pendingRequests: 0, unfinishedImages: 0,
+                                  domQuietForMs: 0, networkActivityToken: 0
+                                };
+                              }
+                            })();
+                        """.trimIndent()
+                    }
+                    val readinessScript = pageSnapshotScript(includeFullHtml = false)
+                    val fullPageScript = pageSnapshotScript(includeFullHtml = true)
+
+                    fun isCurrentChallenge(snapshot: PageSnapshot?): Boolean = if (snapshot != null) {
+                        isCloudflareChallengePage(snapshot.title, snapshot.html)
+                    } else {
+                        isVerificationBlockedStatus(mainFrameHttpStatus)
+                    }
+
+                    fun observeLoadedPage(snapshot: PageSnapshot?, view: WebView): Boolean {
+                        val challengeActive = isCurrentChallenge(snapshot)
+                        val ready = snapshot != null &&
+                            isHttpPage(snapshot.url) &&
+                            isReadyForManualConfirmation(snapshot.readyState, snapshot.title, snapshot.html)
+                        return verificationProgress.observePage(
+                            pageUrl = snapshot?.url.orEmpty(),
+                            isReady = ready,
+                            challengeActive = challengeActive,
+                            contentSignature = snapshot?.contentSignature.orEmpty(),
+                            pendingRequests = snapshot?.pendingRequests ?: 0,
+                            unfinishedImages = snapshot?.unfinishedImages ?: 0,
+                            domQuietForMs = snapshot?.domQuietForMs ?: 0L,
+                            webViewProgress = view.progress,
+                            networkActivityToken = snapshot?.networkActivityToken ?: 0L,
+                        )
+                    }
+
+                    fun loadingStatus(snapshot: PageSnapshot?, progress: Int): String = when {
+                        snapshot == null -> "جارٍ فحص تحميل الصفحة…"
+                        !isHttpPage(snapshot.url) -> "جارٍ انتظار صفحة الموقع الأصلية…"
+                        isCurrentChallenge(snapshot) -> "أكمل تحقق Cloudflare ثم انتظر اكتمال تحميل الموقع."
+                        !snapshot.readyState.equals("complete", ignoreCase = true) || progress < 100 ->
+                            "جارٍ تحميل الصفحة بالكامل…"
+                        snapshot.pendingRequests > 0 -> "جارٍ تحميل الأقسام والبيانات؛ لن تُغلق الصفحة قبل انتهاء الطلبات."
+                        snapshot.unfinishedImages > 0 -> "جارٍ تحميل الصور الظاهرة…"
+                        snapshot.domQuietForMs < ManualVerificationProgress.REQUIRED_DOM_QUIET_MS ->
+                            "المحتوى ما زال يتغير؛ جارٍ انتظار اكتمال القوائم والصور."
+                        else -> "تم تحميل الموارد؛ جارٍ التأكد من استقرار كل المحتوى قبل الإغلاق…"
+                    }
 
                     fun captureVerifiedPage(view: WebView) {
                         if (finished.get() || !verificationProgress.isConfirmationRequested) return
@@ -251,28 +464,13 @@ object CloudflareSolver {
                             inspectionInProgress = false
                             if (finished.get() || !verificationProgress.isConfirmationRequested) return@evaluateJavascript
                             val snapshot = parseSnapshot(rawSnapshot)
-                            val challengeActive = isVerificationBlockedStatus(mainFrameHttpStatus) ||
-                                (snapshot?.let { isCloudflareChallengePage(it.title, it.html) } ?: false)
-                            val ready = snapshot != null &&
-                                isHttpPage(snapshot.url) &&
-                                isReadyForManualConfirmation(snapshot.readyState, snapshot.title, snapshot.html)
-                            val verificationComplete = verificationProgress.observePage(
-                                pageUrl = snapshot?.url.orEmpty(),
-                                isReady = ready,
-                                challengeActive = challengeActive,
-                            )
-                            if (snapshot != null && verificationComplete) {
+                            if (snapshot != null && observeLoadedPage(snapshot, view)) {
                                 runCatching { cookieManager.flush() }
                                 complete(Jsoup.parse(snapshot.html, snapshot.url))
                                 return@evaluateJavascript
                             }
 
-                            statusView?.text = when {
-                                snapshot == null -> "تعذّر فحص الصفحة بعد التحميل؛ سأعيد الفحص تلقائيًا."
-                                !isHttpPage(snapshot.url) -> "جارٍ انتظار صفحة الموقع الأصلية…"
-                                challengeActive -> "أكمل تحقق Cloudflare يدويًا؛ سيتم الإغلاق تلقائيًا بعد زوال التحدي."
-                                else -> "الصفحة تتغير أو ما زالت تُحمّل؛ سأعيد الفحص تلقائيًا."
-                            }
+                            statusView?.text = loadingStatus(snapshot, view.progress)
                             scheduleVerificationPoll(VERIFICATION_POLL_INTERVAL_MS)
                         }
                     }
@@ -292,31 +490,13 @@ object CloudflareSolver {
                                 inspectionInProgress = false
                                 if (finished.get() || !verificationProgress.isConfirmationRequested) return@evaluateJavascript
                                 val snapshot = parseSnapshot(rawSnapshot)
-                                val challengeActive = isVerificationBlockedStatus(mainFrameHttpStatus) ||
-                                    (snapshot?.let { isCloudflareChallengePage(it.title, it.html) } ?: false)
-                                val ready = snapshot != null &&
-                                    isHttpPage(snapshot.url) &&
-                                    isReadyForManualConfirmation(snapshot.readyState, snapshot.title, snapshot.html)
-                                val verificationComplete = verificationProgress.observePage(
-                                    pageUrl = snapshot?.url.orEmpty(),
-                                    isReady = ready,
-                                    challengeActive = challengeActive,
-                                )
-                                if (snapshot != null && verificationComplete) {
-                                    statusView?.text = "تم تحميل الصفحة؛ جارٍ إنهاء التحقق تلقائيًا…"
+                                if (snapshot != null && observeLoadedPage(snapshot, currentView)) {
+                                    statusView?.text = "اكتمل التحميل؛ جارٍ حفظ الصفحة الآن…"
                                     captureVerifiedPage(currentView)
                                     return@evaluateJavascript
                                 }
 
-                                statusView?.text = when {
-                                    snapshot == null -> "جارٍ انتظار صفحة التحقق…"
-                                    !isHttpPage(snapshot.url) -> "جارٍ الرجوع إلى الصفحة التي ظهر فيها التحدي…"
-                                    !snapshot.readyState.equals("complete", ignoreCase = true) || snapshot.html.isBlank() ->
-                                        "جارٍ تحميل الصفحة الأصلية؛ سيتم فحصها تلقائيًا."
-                                    challengeActive ->
-                                        "أكمل تحقق Cloudflare يدويًا؛ سيتم الإغلاق تلقائيًا بعد زوال التحدي."
-                                    else -> "جارٍ التأكد من استقرار الصفحة…"
-                                }
+                                statusView?.text = loadingStatus(snapshot, currentView.progress)
                                 scheduleVerificationPoll(VERIFICATION_POLL_INTERVAL_MS)
                             }
                         }
@@ -380,9 +560,10 @@ object CloudflareSolver {
                             super.onPageStarted(view, pageUrl, favicon)
                             mainFrameHttpStatus = null
                             if (finished.get()) return
+                            view?.evaluateJavascript(networkTrackingScript, null)
                             if (verificationProgress.isConfirmationRequested) {
                                 waitingForTargetPageStart = false
-                                statusView?.text = "جارٍ الرجوع إلى صفحة التحدي وفحصها تلقائيًا…"
+                                statusView?.text = "جارٍ تحميل الصفحة وجميع الأقسام والصور…"
                                 continueButton?.isEnabled = false
                                 scheduleVerificationPoll(250L)
                             } else {
@@ -394,14 +575,15 @@ object CloudflareSolver {
                         override fun onPageFinished(view: WebView?, pageUrl: String?) {
                             super.onPageFinished(view, pageUrl)
                             if (finished.get()) return
+                            view?.evaluateJavascript(networkTrackingScript, null)
                             if (verificationProgress.isConfirmationRequested) {
                                 waitingForTargetPageStart = false
-                                statusView?.text = "تم تحميل الصفحة؛ جارٍ فحصها تلقائيًا."
+                                statusView?.text = "جارٍ تحميل جميع الأقسام والصور والتحقق من استقرار الصفحة…"
                                 continueButton?.isEnabled = false
                                 scheduleVerificationPoll(0L)
                             } else {
                                 statusView?.text = if (requireManualConfirmation) {
-                                    "حتى إذا لم يظهر التحدي بسبب ملفات الارتباط، اضغط «تحقق والمتابعة» مرة واحدة لإكمال هذه الجلسة."
+                                    "حتى إذا لم يظهر التحدي بسبب ملفات الارتباط، اضغط «تحقق والمتابعة» وسأنتظر اكتمال الأقسام والصور قبل الإغلاق."
                                 } else {
                                     "إذا كان التحقق منتهيًا فسيُتابع الطلب تلقائيًا؛ وإلا أكمله يدويًا واضغط «تحقق والمتابعة» مرة واحدة."
                                 }
@@ -416,8 +598,7 @@ object CloudflareSolver {
                                                 return@evaluateJavascript
                                             }
                                             val snapshot = parseSnapshot(rawSnapshot)
-                                            val challengeActive = isVerificationBlockedStatus(mainFrameHttpStatus) ||
-                                                (snapshot?.let { isCloudflareChallengePage(it.title, it.html) } ?: false)
+                                            val challengeActive = isCurrentChallenge(snapshot)
                                             val ready = snapshot != null &&
                                                 isHttpPage(snapshot.url) &&
                                                 isReadyForManualConfirmation(snapshot.readyState, snapshot.title, snapshot.html) &&
@@ -473,16 +654,17 @@ object CloudflareSolver {
                         val currentView = webView
                         if (currentView == null || finished.get()) return@setOnClickListener
                         val challengeUrl = verificationProgress.requestConfirmation() ?: return@setOnClickListener
+                        mainFrameHttpStatus = null
 
                         checkButton.isEnabled = false
                         continueButton?.isEnabled = false
                         if (isSamePageUrl(currentView.url.orEmpty(), challengeUrl)) {
                             waitingForTargetPageStart = false
-                            statusView?.text = "الصفحة الأصلية مفتوحة؛ جارٍ التأكد تلقائيًا من انتهاء التحقق…"
+                            statusView?.text = "جارٍ انتظار اكتمال جميع الأقسام والصور واستقرار الصفحة…"
                             scheduleVerificationPoll(0L)
                         } else {
                             waitingForTargetPageStart = true
-                            statusView?.text = "جارٍ الرجوع إلى الصفحة التي ظهر فيها التحدي؛ سيتم الفحص والإغلاق تلقائيًا بعد نجاح التحقق."
+                            statusView?.text = "جارٍ إعادة تحميل الصفحة؛ سأنتظر اكتمال الأقسام والصور والطلبات قبل الإغلاق…"
                             runCatching { currentView.loadUrl(challengeUrl) }.onFailure {
                                 waitingForTargetPageStart = false
                                 statusView?.text = "تعذّر فتح صفحة التحقق الأصلية."
@@ -556,6 +738,11 @@ object CloudflareSolver {
                 title = objectValue.optString("title"),
                 html = objectValue.optString("html"),
                 readyState = objectValue.optString("readyState"),
+                contentSignature = objectValue.optString("contentSignature"),
+                pendingRequests = objectValue.optInt("pendingRequests", 0),
+                unfinishedImages = objectValue.optInt("unfinishedImages", 0),
+                domQuietForMs = objectValue.optLong("domQuietForMs", 0L),
+                networkActivityToken = objectValue.optLong("networkActivityToken", 0L),
             )
         }.getOrNull()
     }

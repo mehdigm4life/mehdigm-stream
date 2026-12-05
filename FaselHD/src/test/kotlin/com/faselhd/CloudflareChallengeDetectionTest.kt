@@ -179,38 +179,193 @@ class CloudflareChallengeDetectionTest {
     }
 
     @Test
-    fun oneConfirmationReturnsToOriginalChallengeUrlAndCompletesAutomatically() {
+    fun oneConfirmationWaitsForMinimumLoadAndStabilityWindows() {
+        var nowMs = 0L
         val challengeUrl = "https://faselhd.example/episode/123"
-        val progress = ManualVerificationProgress(challengeUrl)
+        val progress = ManualVerificationProgress(
+            challengeUrl = challengeUrl,
+            minimumSettleMs = 3_000L,
+            stablePageMs = 1_000L,
+            networkIdleMs = 1_000L,
+            domQuietMsRequired = 1_000L,
+            clockMs = { nowMs },
+        )
 
         assertFalse(progress.observePage(challengeUrl, isReady = true, challengeActive = false))
         assertEquals(challengeUrl, progress.requestConfirmation())
         assertNull(progress.requestConfirmation())
         assertFalse(progress.observePage(challengeUrl, isReady = true, challengeActive = false))
+        nowMs = 1_000L
+        assertFalse(progress.observePage(challengeUrl, isReady = true, challengeActive = false))
+        nowMs = 2_000L
+        assertFalse(progress.observePage(challengeUrl, isReady = true, challengeActive = false))
+        nowMs = 3_000L
         assertTrue(progress.observePage(challengeUrl, isReady = true, challengeActive = false))
+    }
+
+    @Test
+    fun waitsForRequestsImagesAndContentChangesBeforeClosing() {
+        var nowMs = 0L
+        val progress = ManualVerificationProgress(
+            challengeUrl = "https://faselhd.example/",
+            minimumSettleMs = 5_000L,
+            stablePageMs = 1_500L,
+            networkIdleMs = 1_000L,
+            domQuietMsRequired = 1_000L,
+            clockMs = { nowMs },
+        )
+        progress.requestConfirmation()
+
+        assertFalse(
+            progress.observePage(
+                pageUrl = "https://faselhd.example/",
+                isReady = true,
+                challengeActive = false,
+                pendingRequests = 2,
+                networkActivityToken = 10L,
+                nowMs = nowMs,
+            ),
+        )
+        nowMs = 2_000L
+        assertFalse(
+            progress.observePage(
+                pageUrl = "https://faselhd.example/",
+                isReady = true,
+                challengeActive = false,
+                networkActivityToken = 20L,
+                nowMs = nowMs,
+            ),
+        )
+        nowMs = 3_000L
+        assertFalse(
+            progress.observePage(
+                pageUrl = "https://faselhd.example/",
+                isReady = true,
+                challengeActive = false,
+                unfinishedImages = 1,
+                networkActivityToken = 20L,
+                nowMs = nowMs,
+            ),
+        )
+        nowMs = 4_500L
+        assertFalse(
+            progress.observePage(
+                pageUrl = "https://faselhd.example/",
+                isReady = true,
+                challengeActive = false,
+                contentSignature = "five-cards-loaded",
+                networkActivityToken = 30L,
+                nowMs = nowMs,
+            ),
+        )
+        nowMs = 5_500L
+        assertFalse(
+            progress.observePage(
+                pageUrl = "https://faselhd.example/",
+                isReady = true,
+                challengeActive = false,
+                contentSignature = "five-cards-loaded",
+                networkActivityToken = 30L,
+                nowMs = nowMs,
+            ),
+        )
+        nowMs = 7_000L
+        assertTrue(
+            progress.observePage(
+                pageUrl = "https://faselhd.example/",
+                isReady = true,
+                challengeActive = false,
+                contentSignature = "five-cards-loaded",
+                networkActivityToken = 30L,
+                nowMs = nowMs,
+            ),
+        )
+    }
+
+    @Test
+    fun waitsForWebViewProgressAndQuietDomBeforeClosing() {
+        var nowMs = 0L
+        val progress = ManualVerificationProgress(
+            challengeUrl = "https://faselhd.example/",
+            minimumSettleMs = 3_000L,
+            stablePageMs = 1_000L,
+            networkIdleMs = 1_000L,
+            domQuietMsRequired = 1_000L,
+            clockMs = { nowMs },
+        )
+        progress.requestConfirmation()
+
+        assertFalse(
+            progress.observePage(
+                pageUrl = "https://faselhd.example/",
+                isReady = true,
+                challengeActive = false,
+                webViewProgress = 75,
+                nowMs = nowMs,
+            ),
+        )
+        nowMs = 1_000L
+        assertFalse(
+            progress.observePage(
+                pageUrl = "https://faselhd.example/",
+                isReady = true,
+                challengeActive = false,
+                domQuietForMs = 500L,
+                nowMs = nowMs,
+            ),
+        )
+        nowMs = 2_000L
+        assertFalse(progress.observePage("https://faselhd.example/", isReady = true, challengeActive = false, nowMs = nowMs))
+        nowMs = 3_000L
+        assertTrue(progress.observePage("https://faselhd.example/", isReady = true, challengeActive = false, nowMs = nowMs))
     }
 
     @Test
     fun keepsMonitoringUntilCloudflareChallengeDisappears() {
+        var nowMs = 0L
         val challengeUrl = "https://faselhd.example/"
-        val progress = ManualVerificationProgress(challengeUrl)
+        val progress = ManualVerificationProgress(
+            challengeUrl = challengeUrl,
+            minimumSettleMs = 2_000L,
+            stablePageMs = 1_000L,
+            networkIdleMs = 1_000L,
+            domQuietMsRequired = 1_000L,
+            clockMs = { nowMs },
+        )
         assertEquals(challengeUrl, progress.requestConfirmation())
 
-        assertFalse(progress.observePage(challengeUrl, isReady = false, challengeActive = true))
-        assertFalse(progress.observePage(challengeUrl, isReady = true, challengeActive = true))
-        assertFalse(progress.observePage(challengeUrl, isReady = true, challengeActive = false))
-        assertTrue(progress.observePage(challengeUrl, isReady = true, challengeActive = false))
+        assertFalse(progress.observePage(challengeUrl, isReady = false, challengeActive = true, nowMs = nowMs))
+        nowMs = 1_000L
+        assertFalse(progress.observePage(challengeUrl, isReady = true, challengeActive = true, nowMs = nowMs))
+        nowMs = 2_000L
+        assertFalse(progress.observePage(challengeUrl, isReady = true, challengeActive = false, nowMs = nowMs))
+        nowMs = 3_000L
+        assertTrue(progress.observePage(challengeUrl, isReady = true, challengeActive = false, nowMs = nowMs))
     }
 
     @Test
-    fun requiresTheSameReadyPageToRemainStableBeforeCompleting() {
-        val progress = ManualVerificationProgress("https://faselhd.example/")
+    fun requiresTheSameReadyPageAndDomToRemainStableBeforeCompleting() {
+        var nowMs = 0L
+        val progress = ManualVerificationProgress(
+            challengeUrl = "https://faselhd.example/",
+            minimumSettleMs = 2_500L,
+            stablePageMs = 1_000L,
+            networkIdleMs = 1_000L,
+            domQuietMsRequired = 1_000L,
+            clockMs = { nowMs },
+        )
         progress.requestConfirmation()
 
-        assertFalse(progress.observePage("https://faselhd.example/", isReady = true, challengeActive = false))
-        assertFalse(progress.observePage("https://faselhd.example/login", isReady = true, challengeActive = false))
-        assertFalse(progress.observePage("https://faselhd.example/login", isReady = false, challengeActive = false))
-        assertFalse(progress.observePage("https://faselhd.example/login", isReady = true, challengeActive = false))
-        assertTrue(progress.observePage("https://faselhd.example/login", isReady = true, challengeActive = false))
+        assertFalse(progress.observePage("https://faselhd.example/", isReady = true, challengeActive = false, nowMs = nowMs))
+        nowMs = 1_000L
+        assertFalse(progress.observePage("https://faselhd.example/login", isReady = true, challengeActive = false, nowMs = nowMs))
+        nowMs = 1_500L
+        assertFalse(progress.observePage("https://faselhd.example/login", isReady = false, challengeActive = false, nowMs = nowMs))
+        nowMs = 2_000L
+        assertFalse(progress.observePage("https://faselhd.example/login", isReady = true, challengeActive = false, nowMs = nowMs))
+        nowMs = 2_500L
+        assertFalse(progress.observePage("https://faselhd.example/login", isReady = true, challengeActive = false, nowMs = nowMs))
+        nowMs = 3_000L
+        assertTrue(progress.observePage("https://faselhd.example/login", isReady = true, challengeActive = false, nowMs = nowMs))
     }
 }
