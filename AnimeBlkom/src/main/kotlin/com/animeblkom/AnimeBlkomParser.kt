@@ -669,9 +669,23 @@ internal object AnimeBlkomParser {
         }
     }
 
-    /** Only visit a title's download page when the watch page exposes no viewing server. */
-    fun shouldLoadDownloadPageFallback(candidates: List<AnimeBlkomSourceCandidate>): Boolean =
-        candidates.none { !it.isDownload }
+    /**
+     * The download page is an independent fallback when there is no watch source, or when every
+     * watch source is served by BKVideo. The latter matters because BKVideo can expose every
+     * quality while its shared media backend is returning 503; another page may still offer a
+     * different provider for the same episode.
+     */
+    fun shouldLoadDownloadPageFallback(candidates: List<AnimeBlkomSourceCandidate>): Boolean {
+        val watchCandidates = candidates.filterNot { it.isDownload }
+        return watchCandidates.isEmpty() || watchCandidates.all { isBkVideoHost(it.url) }
+    }
+
+    private fun isBkVideoHost(rawUrl: String?): Boolean {
+        val absolute = absoluteUrl(rawUrl, SITE_URL) ?: return false
+        val host = runCatching { URI(absolute).host.orEmpty().lowercase(Locale.ROOT) }
+            .getOrDefault("")
+        return host == "bkvideo.site" || host.endsWith(".bkvideo.site")
+    }
 
     fun qualityValue(rawHint: String?, rawUrl: String? = null): Int? {
         val text = (rawHint.orEmpty() + " " + rawUrl.orEmpty()).lowercase(Locale.ROOT)

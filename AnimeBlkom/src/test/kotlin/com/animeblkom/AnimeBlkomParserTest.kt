@@ -270,15 +270,65 @@ class AnimeBlkomParserTest {
     }
 
     @Test
-    fun onlyLoadsTheDownloadPageWhenTheWatchPageHasNoViewingServer() {
-        val candidates = AnimeBlkomParser.parseSourceCandidates(
-            "<section class='watch-servers'><iframe src='https://bkvideo.site/embedvideo/demo'></iframe></section>",
-            "https://blkom.com/watch/demo/1",
+    fun loadsDownloadPageWhenWatchSourcesAreMissingOrLimitedToBkVideo() {
+        val watchUrl = "https://blkom.com/watch/demo/1"
+        fun candidate(url: String, isDownload: Boolean = false) = AnimeBlkomSourceCandidate(
+            url = url,
+            label = "server",
+            qualityHint = null,
+            isDownload = isDownload,
+            referer = watchUrl,
         )
 
-        assertEquals(1, candidates.size)
-        assertFalse(AnimeBlkomParser.shouldLoadDownloadPageFallback(candidates))
+        val bkVideoSources = listOf(
+            candidate("https://bkvideo.site/embedvideo/demo"),
+            candidate("https://bkvideo.site/player/demo-360"),
+            candidate("https://videos.bkvideo.site/videos/160/demo/720p.mp4"),
+        )
+
         assertTrue(AnimeBlkomParser.shouldLoadDownloadPageFallback(emptyList()))
+        assertTrue(
+            AnimeBlkomParser.shouldLoadDownloadPageFallback(
+                listOf(candidate("https://bkvideo.site/player/download", isDownload = true)),
+            ),
+        )
+        assertTrue(AnimeBlkomParser.shouldLoadDownloadPageFallback(bkVideoSources))
+    }
+
+    @Test
+    fun doesNotLoadDownloadPageWhenAnIndependentWatchProviderIsPresent() {
+        val watchUrl = "https://blkom.com/watch/demo/1"
+        val candidates = listOf(
+            AnimeBlkomSourceCandidate(
+                url = "https://bkvideo.site/embedvideo/demo",
+                label = "BKVideo",
+                qualityHint = null,
+                isDownload = false,
+                referer = watchUrl,
+            ),
+            AnimeBlkomSourceCandidate(
+                url = "https://mirror.example/embed/demo",
+                label = "Mirror",
+                qualityHint = null,
+                isDownload = false,
+                referer = watchUrl,
+            ),
+        )
+
+        assertFalse(AnimeBlkomParser.shouldLoadDownloadPageFallback(candidates))
+        assertFalse(
+            AnimeBlkomParser.shouldLoadDownloadPageFallback(
+                listOf(
+                    AnimeBlkomSourceCandidate(
+                        url = "https://bkvideo.site.example/embed/demo",
+                        label = "Not BKVideo",
+                        qualityHint = null,
+                        isDownload = false,
+                        referer = watchUrl,
+                    ),
+                ),
+            ),
+        )
     }
 
     @Test

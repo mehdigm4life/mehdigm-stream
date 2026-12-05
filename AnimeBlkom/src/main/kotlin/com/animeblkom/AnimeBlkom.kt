@@ -598,10 +598,11 @@ class AnimeBlkom(private val context: Context) : MainAPI() {
         val needsDownloadFallback = AnimeBlkomParser.shouldLoadDownloadPageFallback(watchCandidates)
         val shouldFetchDownloadPage = episodeNumber != null && downloadPageUrl != null && needsDownloadFallback
         val downloadFallbackReason = when {
-            !needsDownloadFallback -> "watch_sources_present"
+            !needsDownloadFallback -> "independent_watch_source_present"
             episodeNumber == null -> "episode_number_unavailable"
             downloadPageUrl == null -> "title_page_unavailable"
-            else -> "fallback_required"
+            watchCandidates.any { !it.isDownload } -> "only_bkvideo_watch_sources"
+            else -> "no_watch_source"
         }
         diagnostics.info(
             "download.fallback.decision",
