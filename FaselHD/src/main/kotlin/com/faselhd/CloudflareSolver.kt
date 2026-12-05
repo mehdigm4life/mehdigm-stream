@@ -119,7 +119,7 @@ object CloudflareSolver {
                         setPadding(dp(activity, 8), dp(activity, 4), dp(activity, 8), dp(activity, 4))
                     }
                     val messageView = TextView(activity).apply {
-                        text = "أكمل التحقق يدويًا داخل الصفحة. عندما تظهر صفحة الموقع، اضغط «تحقق والمتابعة». لن تُغلق النافذة تلقائيًا."
+                        text = "أكمل تحقق Cloudflare يدويًا. بعد اجتيازه وظهور صفحة ويب، اضغط «تحقق والمتابعة» لإغلاق النافذة ومتابعة الطلب."
                         textSize = 14f
                         setTextColor(Color.rgb(220, 222, 228))
                         gravity = Gravity.CENTER_VERTICAL or Gravity.RIGHT
@@ -269,18 +269,17 @@ object CloudflareSolver {
                                 checkButton.isEnabled = true
                                 return@evaluateJavascript
                             }
-                            if (!snapshot.readyState.equals("complete", ignoreCase = true) || snapshot.html.isBlank()) {
-                                statusView?.text = "الصفحة ما زالت تُحمّل. انتظر اكتمالها ثم أعد الفحص."
+                            if (!isHttpPage(snapshot.url)) {
+                                statusView?.text = "انتظر حتى تُحمّل صفحة ويب باستخدام HTTP أو HTTPS، ثم أعد الفحص."
                                 checkButton.isEnabled = true
                                 return@evaluateJavascript
                             }
-                            if (!isSitePage(url, snapshot.url)) {
-                                statusView?.text = "ارجع إلى صفحة FaselHD داخل WebView قبل المتابعة."
-                                checkButton.isEnabled = true
-                                return@evaluateJavascript
-                            }
-                            if (isCloudflareChallengePage(snapshot.title, snapshot.html)) {
-                                statusView?.text = "ما زالت صفحة تحقق Cloudflare ظاهرة. أكملها يدويًا ثم اضغط «تحقق والمتابعة» مجددًا."
+                            if (!isReadyForManualConfirmation(snapshot.readyState, snapshot.title, snapshot.html)) {
+                                statusView?.text = if (!snapshot.readyState.equals("complete", ignoreCase = true) || snapshot.html.isBlank()) {
+                                    "الصفحة ما زالت تُحمّل. انتظر اكتمالها ثم أعد الفحص."
+                                } else {
+                                    "ما زالت صفحة تحقق Cloudflare ظاهرة. أكملها يدويًا ثم اضغط «تحقق والمتابعة» مجددًا."
+                                }
                                 checkButton.isEnabled = true
                                 return@evaluateJavascript
                             }
@@ -308,6 +307,12 @@ object CloudflareSolver {
                 }
             }
         }
+
+    /** Confirmation depends on the current page and challenge state, not the request's original URL. */
+    internal fun isReadyForManualConfirmation(readyState: String, title: String, html: String): Boolean =
+        readyState.equals("complete", ignoreCase = true) &&
+            html.isNotBlank() &&
+            !isCloudflareChallengePage(title, html)
 
     /** Shared detector for HTTP responses and the user-confirmed WebView page. */
     internal fun isCloudflareChallengePage(title: String, html: String): Boolean {
@@ -352,16 +357,12 @@ object CloudflareSolver {
         }.getOrNull()
     }
 
-    private fun isSitePage(initialUrl: String, currentUrl: String): Boolean {
-        val initial = Uri.parse(initialUrl)
-        val current = Uri.parse(currentUrl)
-        val initialHost = initial.host?.lowercase()?.removePrefix("www.") ?: return false
-        val currentHost = current.host?.lowercase()?.removePrefix("www.") ?: return false
-        if (current.scheme != "http" && current.scheme != "https") return false
-        return currentHost == initialHost ||
-            currentHost.endsWith(".$initialHost") ||
-            initialHost.endsWith(".$currentHost")
-    }
+    /** Do not bind the confirmation to the request's starting URL or host. */
+    private fun isHttpPage(url: String): Boolean = runCatching {
+        val current = Uri.parse(url)
+        !current.host.isNullOrBlank() &&
+            (current.scheme.equals("http", ignoreCase = true) || current.scheme.equals("https", ignoreCase = true))
+    }.getOrDefault(false)
 
     private fun dp(activity: Activity, value: Int): Int =
         (value * activity.resources.displayMetrics.density + 0.5f).toInt()
