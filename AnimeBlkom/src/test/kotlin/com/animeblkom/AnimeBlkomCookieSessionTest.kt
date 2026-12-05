@@ -23,7 +23,7 @@ class AnimeBlkomCookieSessionTest {
         )
         assertEquals("https://blkom.com", session?.siteOrigin)
         assertEquals("clearance==", AnimeBlkomCookieSession.clearanceValue(session?.cookieHeader))
-        assertEquals("token=value=with=equals", AnimeBlkomCookieSession.parseCookieHeader("token=value=with=equals").single().value)
+        assertEquals("value=with=equals", AnimeBlkomCookieSession.parseCookieHeader("token=value=with=equals").single().value)
     }
 
     @Test
