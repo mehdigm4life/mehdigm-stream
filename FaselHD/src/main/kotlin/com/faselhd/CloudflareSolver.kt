@@ -26,13 +26,37 @@ import org.json.JSONObject
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.resume
 
 /**
  * Shows a normal, interactive WebView when FaselHD requires a Cloudflare check.
- * The user completes any challenge themselves; one explicit confirmation starts the automatic
- * reload and readiness check. No challenge interaction is simulated by the extension.
+ * The user completes any challenge themselves; an already-cleared initial page continues automatically,
+ * while one explicit confirmation returns a navigated WebView to the original URL. No challenge is simulated.
  */
+internal class CloudflareVerificationState(
+    private val recheckGracePeriodMs: Long = 10_000L,
+    private val clockMs: () -> Long = { System.nanoTime() / 1_000_000L },
+) {
+    private val generation = AtomicLong(0L)
+    private val lastVerifiedAtMs = AtomicLong(Long.MIN_VALUE)
+
+    fun snapshot(): Long = generation.get()
+
+    fun recordVerifiedSession() {
+        lastVerifiedAtMs.set(clockMs())
+        generation.incrementAndGet()
+    }
+
+    fun needsRecheckAfterWaiting(snapshot: Long): Boolean {
+        if (generation.get() != snapshot) return true
+        val verifiedAt = lastVerifiedAtMs.get()
+        if (verifiedAt == Long.MIN_VALUE) return false
+        val ageMs = clockMs() - verifiedAt
+        return ageMs >= 0L && ageMs <= recheckGracePeriodMs
+    }
+}
+
 internal class ManualVerificationProgress(private val challengeUrl: String) {
     private var confirmationRequested = false
     private var stableReadyPageCount = 0
@@ -99,6 +123,7 @@ object CloudflareSolver {
             var verificationRunnable: Runnable? = null
             var waitingForTargetPageStart = false
             var inspectionInProgress = false
+            var initialPageFinished = false
             var mainFrameHttpStatus: Int? = null
             val verificationProgress = ManualVerificationProgress(url)
 
@@ -163,7 +188,7 @@ object CloudflareSolver {
                         setPadding(dp(activity, 8), dp(activity, 4), dp(activity, 8), dp(activity, 4))
                     }
                     val messageView = TextView(activity).apply {
-                        text = "أكمل تحقق Cloudflare يدويًا. اضغط «تحقق والمتابعة» مرة واحدة؛ سيعود WebView إلى صفحة التحدي ويفحصها تلقائيًا حتى ينجح التحقق."
+                        text = "أكمل تحقق Cloudflare يدويًا عند ظهوره. إذا كانت الصفحة الأصلية مفتوحة بالفعل فسيُتابع الطلب تلقائيًا؛ وإلا اضغط «تحقق والمتابعة» مرة واحدة."
                         textSize = 14f
                         setTextColor(Color.rgb(220, 222, 228))
                         gravity = Gravity.CENTER_VERTICAL or Gravity.RIGHT
@@ -390,8 +415,39 @@ object CloudflareSolver {
                                 continueButton?.isEnabled = false
                                 scheduleVerificationPoll(0L)
                             } else {
-                                statusView?.text = "بعد إكمال التحقق، اضغط «تحقق والمتابعة» مرة واحدة."
+                                statusView?.text = "إذا كان التحقق منتهيًا فسيُتابع الطلب تلقائيًا؛ وإلا أكمله يدويًا واضغط «تحقق والمتابعة» مرة واحدة."
                                 continueButton?.isEnabled = true
+                                if (!initialPageFinished) {
+                                    initialPageFinished = true
+                                    val initialView = view
+                                    if (initialView != null) {
+                                        val finishedUrl = pageUrl.orEmpty()
+                                        initialView.evaluateJavascript(readinessScript) { rawSnapshot ->
+                                            if (finished.get() || verificationProgress.isConfirmationRequested) {
+                                                return@evaluateJavascript
+                                            }
+                                            val snapshot = parseSnapshot(rawSnapshot)
+                                            val challengeActive = isVerificationBlockedStatus(mainFrameHttpStatus) ||
+                                                (snapshot?.let { isCloudflareChallengePage(it.title, it.html) } ?: false)
+                                            val ready = snapshot != null &&
+                                                isHttpPage(snapshot.url) &&
+                                                isReadyForManualConfirmation(snapshot.readyState, snapshot.title, snapshot.html) &&
+                                                !challengeActive
+                                            val isAlreadyVerifiedInitialPage = snapshot != null && shouldAutoContinueInitialPage(
+                                                pageUrl = snapshot.url,
+                                                targetUrl = url,
+                                                finishedUrl = finishedUrl,
+                                                isReady = ready,
+                                                challengeActive = challengeActive,
+                                            )
+                                            if (isAlreadyVerifiedInitialPage && verificationProgress.requestConfirmation() != null) {
+                                                continueButton?.isEnabled = false
+                                                statusView?.text = "تم تجاوز التحقق مسبقًا؛ جارٍ متابعة الطلب تلقائيًا…"
+                                                scheduleVerificationPoll(0L)
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
 
@@ -430,12 +486,18 @@ object CloudflareSolver {
 
                         checkButton.isEnabled = false
                         continueButton?.isEnabled = false
-                        waitingForTargetPageStart = true
-                        statusView?.text = "جارٍ الرجوع إلى الصفحة التي ظهر فيها التحدي؛ سيتم الفحص والإغلاق تلقائيًا بعد نجاح التحقق."
-                        runCatching { currentView.loadUrl(challengeUrl) }.onFailure {
+                        if (isSamePageUrl(currentView.url.orEmpty(), challengeUrl)) {
                             waitingForTargetPageStart = false
-                            statusView?.text = "تعذّر إعادة تحميل الصفحة؛ جارٍ فحص الصفحة الحالية تلقائيًا."
+                            statusView?.text = "الصفحة الأصلية مفتوحة؛ جارٍ التأكد تلقائيًا من انتهاء التحقق…"
                             scheduleVerificationPoll(0L)
+                        } else {
+                            waitingForTargetPageStart = true
+                            statusView?.text = "جارٍ الرجوع إلى الصفحة التي ظهر فيها التحدي؛ سيتم الفحص والإغلاق تلقائيًا بعد نجاح التحقق."
+                            runCatching { currentView.loadUrl(challengeUrl) }.onFailure {
+                                waitingForTargetPageStart = false
+                                statusView?.text = "تعذّر فتح صفحة التحقق الأصلية."
+                                complete(null)
+                            }
                         }
                     }
 
@@ -510,6 +572,58 @@ object CloudflareSolver {
 
     internal fun isVerificationBlockedStatus(statusCode: Int?): Boolean =
         statusCode == 403 || statusCode == 429 || statusCode == 503
+
+    /** Ignores fragments, default ports, and a trailing slash when deciding whether WebView is already at the target. */
+    internal fun isSamePageUrl(firstUrl: String, secondUrl: String): Boolean {
+        fun normalized(url: String): String? = runCatching {
+            val parsed = java.net.URI(url)
+            val scheme = parsed.scheme?.lowercase() ?: return@runCatching null
+            val host = parsed.host?.lowercase() ?: return@runCatching null
+            if (scheme != "http" && scheme != "https") return@runCatching null
+            val port = when {
+                parsed.port == 80 && scheme == "http" -> -1
+                parsed.port == 443 && scheme == "https" -> -1
+                else -> parsed.port
+            }
+            val path = parsed.rawPath.orEmpty().ifBlank { "/" }.let {
+                if (it.length > 1) it.trimEnd('/') else it
+            }
+            buildString {
+                append(scheme).append("://").append(host)
+                if (port >= 0) append(':').append(port)
+                append(path)
+                parsed.rawQuery?.let { append('?').append(it) }
+            }
+        }.getOrNull()
+        return normalized(firstUrl) != null && normalized(firstUrl) == normalized(secondUrl)
+    }
+
+    internal fun isSameOriginUrl(firstUrl: String, secondUrl: String): Boolean {
+        fun origin(url: String): Triple<String, String, Int>? = runCatching {
+            val parsed = java.net.URI(url)
+            val scheme = parsed.scheme?.lowercase() ?: return@runCatching null
+            val host = parsed.host?.lowercase() ?: return@runCatching null
+            if (scheme != "http" && scheme != "https") return@runCatching null
+            val port = when {
+                parsed.port >= 0 -> parsed.port
+                scheme == "https" -> 443
+                else -> 80
+            }
+            Triple(scheme, host, port)
+        }.getOrNull()
+        return origin(firstUrl) != null && origin(firstUrl) == origin(secondUrl)
+    }
+
+    internal fun shouldAutoContinueInitialPage(
+        pageUrl: String,
+        targetUrl: String,
+        finishedUrl: String,
+        isReady: Boolean,
+        challengeActive: Boolean,
+    ): Boolean = isReady &&
+        !challengeActive &&
+        isSameOriginUrl(pageUrl, targetUrl) &&
+        (finishedUrl.isBlank() || isSamePageUrl(pageUrl, finishedUrl))
 
     /** Do not bind the confirmation to the request's starting URL or host. */
     private fun isHttpPage(url: String): Boolean = runCatching {
