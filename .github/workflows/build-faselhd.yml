@@ -29,8 +29,11 @@ jobs:
       - name: Grant execute permission for gradlew
         run: chmod +x gradlew
 
+      - name: Test FaselHD plugin
+        run: ./gradlew :FaselHD:testDebugUnitTest --no-daemon --stacktrace --console=plain
+
       - name: Build FaselHD plugin
-        run: ./gradlew :FaselHD:make
+        run: ./gradlew :FaselHD:make --no-daemon --stacktrace --console=plain
 
       - name: Upload FaselHD.cs3 artifact
         uses: actions/upload-artifact@v4

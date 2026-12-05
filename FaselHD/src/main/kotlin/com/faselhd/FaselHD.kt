@@ -398,6 +398,7 @@ class FaselHD(private val context: Context) : MainAPI() {
             ?.takeIf { it.isNotBlank() }
             ?: selectFirst("img[alt]")?.attr("alt")?.trim()?.takeIf { it.isNotBlank() }
             ?: return null
+        if (isFaselPlusPromotionalCard(title, href)) return null
         val poster = selectFirst("img")?.posterUrl(base)
         val path = href.substringBefore('?').lowercase()
         val type = when {
@@ -495,6 +496,7 @@ class FaselHD(private val context: Context) : MainAPI() {
             val slides = doc.select("#homeSlide .swiper-slide").mapNotNull { slide ->
                 val href = toAbsolute(slide.selectFirst("a")?.attr("href"), docBase) ?: return@mapNotNull null
                 val title = slide.selectFirst(".h1 a, .h1, h1, h2")?.text()?.trim() ?: return@mapNotNull null
+                if (isFaselPlusPromotionalCard(title, href)) return@mapNotNull null
                 val poster = slide.selectFirst(".poster img, img")?.posterUrl(docBase)
                 newMovieSearchResponse(title, href, TvType.Movie) {
                     this.posterUrl = poster
