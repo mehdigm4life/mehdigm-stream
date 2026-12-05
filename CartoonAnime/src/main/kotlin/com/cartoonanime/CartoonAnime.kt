@@ -12,6 +12,7 @@ import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.Qualities
 import com.lagradost.cloudstream3.utils.newExtractorLink
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import okhttp3.FormBody
 import okhttp3.Response as OkHttpResponse
@@ -32,6 +33,9 @@ import java.security.spec.ECGenParameterSpec
 import java.util.Locale
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
+
+private class SessionRetrySuppressedException(retryAfterMs: Long) :
+    IllegalStateException("Session bootstrap is cooling down after a recent failure; retry in ${retryAfterMs}ms")
 
 /**
  * CartoonAnime provider for CloudStream.
@@ -79,6 +83,8 @@ class CartoonAnime(private val appContext: Context) : MainAPI() {
 
     private val rng = SecureRandom()
     private val sessionMutex = Mutex()
+    // A rejected session challenge is not retried by every concurrent home-page row.
+    private val sessionFailureCooldown = SessionFailureCooldown(30_000L)
 
     @Volatile private var sessionToken: String? = null
     @Volatile private var sessionExpiresAt: Long = 0L
@@ -91,7 +97,7 @@ class CartoonAnime(private val appContext: Context) : MainAPI() {
             "provider_initialized",
             "api_route" to CartoonAnimeDiagnosticSession.safeRoute(apiBase),
             "app_protocol_version" to appVersion,
-            "plugin_version" to "5",
+            "plugin_version" to "6",
             "android_sdk" to Build.VERSION.SDK_INT,
             "android_release" to Build.VERSION.RELEASE,
             "security_patch" to if (Build.VERSION.SDK_INT >= 23) Build.VERSION.SECURITY_PATCH else "unsupported",
@@ -154,6 +160,8 @@ class CartoonAnime(private val appContext: Context) : MainAPI() {
         response.header("Server")?.takeIf { it.isNotBlank() }?.let { put("server", it) }
         response.header("Retry-After")?.takeIf { it.isNotBlank() }?.let { put("retry_after", it) }
         response.header("Content-Type")?.takeIf { it.isNotBlank() }?.let { put("content_type", it) }
+        response.header("CF-Ray")?.takeIf { it.isNotBlank() }?.let { put("cf_ray", it) }
+        response.header("CF-Mitigated")?.takeIf { it.isNotBlank() }?.let { put("cf_mitigated", it) }
         response.headers.names().takeIf { it.isNotEmpty() }
             ?.let { put("header_names", it.sorted().joinToString(",")) }
     }
@@ -197,6 +205,28 @@ class CartoonAnime(private val appContext: Context) : MainAPI() {
                 last = IllegalStateException(
                     "HTTP ${resp.code} from ${CartoonAnimeDiagnosticSession.safeRoute(url)}"
                 )
+                if (resp.code !in 500..599) {
+                    diagnostics.warn(
+                        "http_retry_stopped_non_server_status",
+                        "method" to "POST",
+                        "route" to url,
+                        "status" to resp.code,
+                        "attempt" to attempt,
+                        "classification" to CartoonAnimeDiagnosticSession.classifyResponse(resp.code, responseBody),
+                    )
+                    break
+                }
+                if (attempt < 3) {
+                    val backoffMs = 500L * (1L shl (attempt - 1))
+                    diagnostics.info(
+                        "http_retry_backoff",
+                        "method" to "POST",
+                        "route" to url,
+                        "attempt" to attempt,
+                        "delay_ms" to backoffMs,
+                    )
+                    delay(backoffMs)
+                }
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
@@ -209,6 +239,17 @@ class CartoonAnime(private val appContext: Context) : MainAPI() {
                     "elapsed_ms" to (SystemClock.elapsedRealtime() - startedAt),
                 )
                 last = error
+                if (attempt < 3) {
+                    val backoffMs = 500L * (1L shl (attempt - 1))
+                    diagnostics.info(
+                        "http_retry_backoff",
+                        "method" to "POST",
+                        "route" to url,
+                        "attempt" to attempt,
+                        "delay_ms" to backoffMs,
+                    )
+                    delay(backoffMs)
+                }
             }
         }
         throw last ?: IllegalStateException("request failed: ${CartoonAnimeDiagnosticSession.safeRoute(url)}")
@@ -556,6 +597,15 @@ class CartoonAnime(private val appContext: Context) : MainAPI() {
                 diagnostics.warn("session_renew_unavailable_starting_new_session")
             }
 
+            val retryAfterMs = sessionFailureCooldown.remainingMs(SystemClock.elapsedRealtime())
+            if (retryAfterMs > 0L) {
+                diagnostics.warn(
+                    "session_initialization_suppressed_after_recent_failure",
+                    "retry_after_ms" to retryAfterMs,
+                )
+                throw SessionRetrySuppressedException(retryAfterMs)
+            }
+
             diagnostics.info(
                 "session_initialization_started",
                 "force_refresh" to force,
@@ -624,6 +674,7 @@ class CartoonAnime(private val appContext: Context) : MainAPI() {
             sessionToken = token
             sessionExpiresAt = obj.optLong("exp", now + 3600L)
             updateSessionClockSkew(token, now)
+            sessionFailureCooldown.clear()
             diagnostics.info(
                 "session_initialized",
                 "token_length" to token.length,
@@ -634,7 +685,10 @@ class CartoonAnime(private val appContext: Context) : MainAPI() {
             return token
         } catch (error: CancellationException) {
             throw error
+        } catch (error: SessionRetrySuppressedException) {
+            throw error
         } catch (error: Exception) {
+            sessionFailureCooldown.recordFailure(SystemClock.elapsedRealtime())
             diagnostics.exception("session_initialization_failed", error)
             throw error
         } finally {

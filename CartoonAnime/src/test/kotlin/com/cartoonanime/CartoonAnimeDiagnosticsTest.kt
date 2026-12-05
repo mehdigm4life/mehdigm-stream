@@ -58,6 +58,31 @@ class CartoonAnimeDiagnosticsTest {
     }
 
     @Test
+    fun classifyResponseIdentifiesCloudflareChallengeSeparately() {
+        assertEquals(
+            "cloudflare_edge_block_or_challenge",
+            CartoonAnimeDiagnosticSession.classifyResponse(
+                403,
+                "<title>Attention Required! | Cloudflare</title>",
+            ),
+        )
+    }
+
+    @Test
+    fun sessionFailureCooldownSuppressesRetriesUntilItExpires() {
+        val cooldown = SessionFailureCooldown(30_000L)
+
+        assertEquals(0L, cooldown.remainingMs(1_000L))
+        cooldown.recordFailure(1_000L)
+        assertEquals(30_000L, cooldown.remainingMs(1_000L))
+        assertEquals(1L, cooldown.remainingMs(30_999L))
+        assertEquals(0L, cooldown.remainingMs(31_000L))
+        cooldown.recordFailure(40_000L)
+        cooldown.clear()
+        assertEquals(0L, cooldown.remainingMs(40_000L))
+    }
+
+    @Test
     fun classifyResponseIdentifiesNetworkAndHttpFailures() {
         assertEquals("rate_limited", CartoonAnimeDiagnosticSession.classifyResponse(429, "slow down"))
         assertEquals("remote_server_error", CartoonAnimeDiagnosticSession.classifyResponse(503, "unavailable"))

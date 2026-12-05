@@ -118,7 +118,7 @@
         "iconUrl": "https://github.com/mehdigm4life/mehdigm-stream/raw/refs/heads/main/build/cartoonanime.jpeg",
         "apiVersion": 1,
         "repositoryUrl": "https://github.com/mehdigm4life/mehdigm-stream",
-        "fileSize": 96921,
+        "fileSize": 99668,
         "status": 1,
         "language": "ar",
         "authors": [
@@ -130,7 +130,7 @@
             "Movie",
             "Cartoon"
         ],
-        "version": 5,
+        "version": 6,
         "internalName": "CartoonAnime",
         "url": "https://github.com/mehdigm4life/mehdigm-stream/raw/refs/heads/main/build/CartoonAnime.cs3",
         "name": "مسلسلات كرتون وأنمي (CartoonAnime)",

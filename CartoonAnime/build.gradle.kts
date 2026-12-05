@@ -1,4 +1,4 @@
-version = 5
+version = 6
 
 cloudstream {
     description = "مسلسلات كرتون وأنمي — مشاهدة المسلسلات والأفلام المترجمة والمدبلجة."
