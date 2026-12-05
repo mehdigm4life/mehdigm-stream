@@ -85,6 +85,75 @@ class CloudflareChallengeDetectionTest {
     }
 
     @Test
+    fun requestsRecheckAfterAnotherOrRecentVerificationBeforeOpeningAnotherWebView() {
+        var nowMs = 1_000L
+        val state = CloudflareVerificationState(clockMs = { nowMs })
+        val firstRequestVersion = state.snapshot()
+        val queuedRequestVersion = state.snapshot()
+
+        assertFalse(state.needsRecheckAfterWaiting(firstRequestVersion))
+        state.recordVerifiedSession()
+        assertTrue(state.needsRecheckAfterWaiting(firstRequestVersion))
+        assertTrue(state.needsRecheckAfterWaiting(queuedRequestVersion))
+        assertTrue(state.needsRecheckAfterWaiting(state.snapshot()))
+
+        nowMs += 10_001L
+        assertFalse(state.needsRecheckAfterWaiting(state.snapshot()))
+    }
+
+    @Test
+    fun recognizesWhenWebViewIsAlreadyAtTheOriginalChallengePage() {
+        assertTrue(
+            CloudflareSolver.isSamePageUrl(
+                "https://FaselHD.example:443/episode/123/#player",
+                "https://faselhd.example/episode/123",
+            ),
+        )
+        assertFalse(
+            CloudflareSolver.isSamePageUrl(
+                "https://faselhd.example/episode/123",
+                "https://faselhd.example/episode/124",
+            ),
+        )
+        assertFalse(
+            CloudflareSolver.isSamePageUrl(
+                "https://faselhd.example/episode/123?source=one",
+                "https://faselhd.example/episode/123?source=two",
+            ),
+        )
+        assertTrue(
+            CloudflareSolver.isSameOriginUrl(
+                "https://faselhd.example/episode/123",
+                "https://faselhd.example/",
+            ),
+        )
+        assertFalse(
+            CloudflareSolver.isSameOriginUrl(
+                "https://faselhd.example/episode/123",
+                "https://other.example/",
+            ),
+        )
+        assertTrue(
+            CloudflareSolver.shouldAutoContinueInitialPage(
+                pageUrl = "https://faselhd.example/",
+                targetUrl = "https://faselhd.example/watch/123",
+                finishedUrl = "https://faselhd.example/",
+                isReady = true,
+                challengeActive = false,
+            ),
+        )
+        assertFalse(
+            CloudflareSolver.shouldAutoContinueInitialPage(
+                pageUrl = "https://faselhd.example/",
+                targetUrl = "https://faselhd.example/watch/123",
+                finishedUrl = "https://faselhd.example/",
+                isReady = true,
+                challengeActive = true,
+            ),
+        )
+    }
+
+    @Test
     fun oneConfirmationReturnsToOriginalChallengeUrlAndCompletesAutomatically() {
         val challengeUrl = "https://faselhd.example/episode/123"
         val progress = ManualVerificationProgress(challengeUrl)
