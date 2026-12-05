@@ -2,18 +2,6 @@ name: Build Plugins
 
 on:
   workflow_dispatch:
-  push:
-    paths:
-      - 'CimaCloud/**'
-      - 'AnimeDay/**'
-      - 'Animerco/**'
-      - 'StarDima/**'
-      - 'plugins.json'
-      - 'build.gradle.kts'
-      - 'settings.gradle.kts'
-      - 'gradle.properties'
-      - '.github/workflows/build-plugins.yml'
-
 permissions:
   contents: write
 

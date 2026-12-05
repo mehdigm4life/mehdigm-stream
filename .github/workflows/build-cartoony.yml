@@ -2,17 +2,6 @@ name: Build Cartoony Plugin
 
 on:
   workflow_dispatch:
-  push:
-    paths:
-      - 'Cartoony/**'
-      - 'plugins.json'
-      - 'gradle/**'
-      - 'build.gradle.kts'
-      - 'settings.gradle'
-      - 'settings.gradle.kts'
-      - 'gradlew'
-      - '.github/workflows/build-cartoony.yml'
-
 permissions:
   contents: write
 

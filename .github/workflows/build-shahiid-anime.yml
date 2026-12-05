@@ -2,16 +2,6 @@ name: Build Shahiid Anime Plugin
 
 on:
   workflow_dispatch:
-  push:
-    paths:
-      - 'ShahiidAnime/**'
-      - 'plugins.json'
-      - 'settings.gradle.kts'
-      - 'build.gradle.kts'
-      - 'gradle/**'
-      - 'gradlew'
-      - '.github/workflows/build-shahiid-anime.yml'
-
 permissions:
   contents: write
 
