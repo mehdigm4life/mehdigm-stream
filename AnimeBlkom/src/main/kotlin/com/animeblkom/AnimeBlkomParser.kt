@@ -270,7 +270,7 @@ internal object AnimeBlkomParser {
             ) ?: anchor
             val poster = imageUrl(anchor, baseUrl) ?: imageUrl(card, baseUrl)
             val title = catalogTitle(anchor, card).ifBlank {
-                slugForDetailUrl(url, baseUrl).orEmpty().replace(Regex("[-_]+"), " ").trim()
+                fallbackTitleFromSlug(slugForDetailUrl(url, baseUrl).orEmpty())
             }
             if (title.isBlank()) continue
 
@@ -302,7 +302,7 @@ internal object AnimeBlkomParser {
             ) ?: anchor
             val poster = imageUrl(anchor, baseUrl) ?: imageUrl(card, baseUrl)
             val title = homeTitle(anchor, card).ifBlank {
-                route.slug.replace(Regex("[-_]+"), " ").trim()
+                fallbackTitleFromSlug(route.slug)
             }
             if (title.isBlank()) continue
 
@@ -749,24 +749,62 @@ internal object AnimeBlkomParser {
             anchor.attr("title"),
             imageAlt,
             anchor.text(),
-        ).filterNotNull().map(::cleanTitle).firstOrNull(String::isNotBlank).orEmpty()
+        ).filterNotNull()
+            .map(::cleanTitle)
+            .firstOrNull(::isUsableTitle)
+            .orEmpty()
     }
 
     private fun homeTitle(anchor: Element, card: Element): String {
         val heading = card.selectFirst("h2, h3, h4, .anime-title, .title, .name")?.text()
         val alt = card.selectFirst("img[alt]")?.attr("alt")
             ?: anchor.selectFirst("img[alt]")?.attr("alt")
-        val raw = sequenceOf(heading, alt, anchor.attr("title"), anchor.text())
+        return sequenceOf(heading, alt, anchor.attr("title"), anchor.text())
             .filterNotNull()
             .map { value ->
                 value.replace(Regex("(?i)\\s*(?:الحلقة|الحلقه|episode|ep\\.?)\\s*[:：#-]?\\s*[0-9٠-٩۰-۹]+.*$"), "")
                     .replace(Regex("(?i)\\s*(?:الجزء|part)\\s*[:：#-]?\\s*[0-9٠-٩۰-۹]+.*$"), "")
-                    .trim()
+                    .let(::cleanTitle)
             }
-            .firstOrNull { it.isNotBlank() }
+            .firstOrNull(::isUsableTitle)
             .orEmpty()
-        return cleanTitle(raw)
     }
+
+    private fun isUsableTitle(title: String): Boolean =
+        title.isNotBlank() && !isPlaceholderTitle(title)
+
+    private fun isPlaceholderTitle(raw: String): Boolean {
+        val normalized = cleanTitle(raw)
+            .lowercase(Locale.ROOT)
+            .replace(Regex("[\\u064B-\\u065F\\u0670ـ]"), "")
+            .replace('أ', 'ا')
+            .replace('إ', 'ا')
+            .replace('آ', 'ا')
+            .replace('ى', 'ي')
+            .filter(Char::isLetterOrDigit)
+        return placeholderTitleLabels.any(normalized::contains)
+    }
+
+    private fun fallbackTitleFromSlug(slug: String): String = slug
+        .replace(Regex("[-_]+"), " ")
+        .trim()
+        .split(Regex("\\s+"))
+        .filter(String::isNotBlank)
+        .joinToString(" ") { word -> word.lowercase(Locale.ROOT).replaceFirstChar { it.uppercase() } }
+
+    private val placeholderTitleLabels = setOf(
+        "التفاصيل",
+        "تفاصيلالانمي",
+        "تفاصيلانمي",
+        "animedetails",
+        "detailsofanime",
+        "detailsanime",
+        "details",
+        "detail",
+        "moredetails",
+        "viewdetails",
+        "showdetails",
+    )
 
     private fun cleanTitle(raw: String): String = Parser.unescapeEntities(raw, false)
         .replace(Regex("(?i)\\s*\\((?:anime|movie|ova|ona|special)\\)\\s*$"), "")
