@@ -596,11 +596,21 @@ class AnimeBlkom(private val context: Context) : MainAPI() {
             ?: AnimeBlkomParser.fallbackAnimeUrlForWatch(watchUrl, mainUrl)
         val downloadPageUrl = titlePageUrl?.let { "${it.trimEnd('/')}/download" }
         val needsDownloadFallback = AnimeBlkomParser.shouldLoadDownloadPageFallback(watchCandidates)
-        val shouldFetchDownloadPage = episodeNumber != null && downloadPageUrl != null && needsDownloadFallback
+        val shouldLoadDownloadPage = episodeNumber != null && downloadPageUrl != null && needsDownloadFallback
+        val downloadFallbackKey = if (shouldLoadDownloadPage) {
+            AnimeBlkomDownloadFallbackKey(downloadPageUrl!!, episodeNumber!!)
+        } else {
+            null
+        }
+        val cachedEmptyDownloadFallback = downloadFallbackKey?.let(
+            downloadFallbackEmptyCache::hasSuccessfulEmptyResult,
+        ) == true
+        val shouldFetchDownloadPage = shouldLoadDownloadPage && !cachedEmptyDownloadFallback
         val downloadFallbackReason = when {
             !needsDownloadFallback -> "independent_watch_source_present"
             episodeNumber == null -> "episode_number_unavailable"
             downloadPageUrl == null -> "title_page_unavailable"
+            cachedEmptyDownloadFallback -> "cached_empty_result"
             watchCandidates.any { !it.isDownload } -> "only_bkvideo_watch_sources"
             else -> "no_watch_source"
         }
@@ -608,10 +618,18 @@ class AnimeBlkom(private val context: Context) : MainAPI() {
             "download.fallback.decision",
             "needed" to needsDownloadFallback,
             "requested" to shouldFetchDownloadPage,
+            "cache_hit" to cachedEmptyDownloadFallback,
             "episode_known" to (episodeNumber != null),
             "title_page_available" to (downloadPageUrl != null),
             "reason" to downloadFallbackReason,
         )
+        if (cachedEmptyDownloadFallback) {
+            diagnostics.info(
+                "download.fallback.cache",
+                "result" to "empty_hit",
+                "episode" to episodeNumber,
+            )
+        }
         val downloadPageHtml = if (shouldFetchDownloadPage) {
             fetchText(downloadPageUrl!!, watchUrl, diagnostics, "download_fallback_page")
         } else {
@@ -627,7 +645,8 @@ class AnimeBlkom(private val context: Context) : MainAPI() {
             "page" to "download_page",
             "status" to when {
                 downloadPageHtml != null -> "parsed"
-                shouldFetchDownloadPage -> "fetch_failed"
+                cachedEmptyDownloadFallback -> "cached_empty"
+                shouldLoadDownloadPage -> "fetch_failed"
                 else -> "not_requested"
             },
             "count" to downloadCandidates.size,
@@ -699,8 +718,24 @@ class AnimeBlkom(private val context: Context) : MainAPI() {
             "media.parse.complete",
             "page" to "download_page",
             "count" to downloadSources.size,
-            "status" to if (downloadPageHtml != null) "parsed" else "not_parsed",
+            "status" to when {
+                downloadPageHtml != null -> "parsed"
+                cachedEmptyDownloadFallback -> "cached_empty"
+                shouldLoadDownloadPage -> "fetch_failed"
+                else -> "not_requested"
+            },
         )
+        if (downloadPageHtml != null && downloadCandidates.isEmpty() && downloadSources.isEmpty()) {
+            downloadFallbackKey?.let { key ->
+                downloadFallbackEmptyCache.recordSuccessfulEmptyResult(key)
+                diagnostics.info(
+                    "download.fallback.cache",
+                    "result" to "empty_stored",
+                    "episode" to episodeNumber,
+                    "ttl_ms" to AnimeBlkomDownloadFallbackCache.DEFAULT_TTL_MILLIS,
+                )
+            }
+        }
 
         val emittedLinks = ConcurrentHashMap.newKeySet<String>()
         val emittedSubtitles = ConcurrentHashMap.newKeySet<String>()
@@ -2019,6 +2054,7 @@ class AnimeBlkom(private val context: Context) : MainAPI() {
         const val WEBVIEW_AUTO_CAPTURE_DELAY_MS = 750L
         const val MAX_CONCURRENT_RESOLVERS = 2
         private val globalRequestGate = AnimeBlkomRequestGate()
+        private val downloadFallbackEmptyCache = AnimeBlkomDownloadFallbackCache()
         private const val CF_SESSION_PREFS = "animeblkom_cf_session_v1"
         private const val KEY_CF_COOKIES = "cf_cookies"
         private const val KEY_CF_ORIGIN = "cf_origin"
