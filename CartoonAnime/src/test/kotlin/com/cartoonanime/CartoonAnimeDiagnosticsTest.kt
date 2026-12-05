@@ -65,7 +65,7 @@ class CartoonAnimeDiagnosticsTest {
 
     @Test
     fun safePreviewLimitsLargeBodies() {
-        val preview = CartoonAnimeDiagnosticSession.safePreview("x".repeat(3000), maxChars = 400)
+        val preview = CartoonAnimeDiagnosticSession.safePreview("status response ".repeat(300), maxChars = 400)
         assertEquals(400, preview.length)
     }
 }
