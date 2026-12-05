@@ -32,7 +32,7 @@ class CartoonAnimeDiagnosticsTest {
     @Test
     fun bodyPreviewKeepsBanReasonButRedactsCredentialsAndPersonalData() {
         val preview = CartoonAnimeDiagnosticSession.safePreview(
-            """{"code":"DEVICE_BANNED","message":"This device has been blocked","session":"secret-session","Authorization":"Bearer very-secret","phone":"+1 (555) 123-4567","email":"user@example.test","source":"https://cdn.example.test/file.mp4?token=secret-query"}""",
+            """{"code":"DEVICE_BANNED","message":"This device has been blocked","session":"secret-session","Authorization":"Bearer very-secret","phone":"+1 (555) 123-4567","email":"user@example.test","password" : "private-passphrase","source":"https://cdn.example.test/file.mp4?token=secret-query"}""",
         )
 
         assertTrue(preview.contains("DEVICE_BANNED"))
@@ -42,6 +42,7 @@ class CartoonAnimeDiagnosticsTest {
         assertFalse(preview.contains("123-4567"))
         assertFalse(preview.contains("user@example.test"))
         assertFalse(preview.contains("secret-query"))
+        assertFalse(preview.contains("private-passphrase"))
     }
 
     @Test
