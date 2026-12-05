@@ -59,12 +59,12 @@ import javax.net.ssl.X509TrustManager
 import kotlin.coroutines.resume
 
 /**
- * Network and Cloudflare session transport for EgyDead (v26).
+ * Network and Cloudflare session transport for EgyDead (v27).
  *
- * Cloudflare clearance is acquired only in the user's visible WebView session; cookies are kept
- * in WebView memory and are never copied from a HAR or written to persistent preferences. A
- * detected challenge opens a small interactive verification window, then the solved document and
- * same-session cookies are reused for the pending provider request.
+ * Cloudflare clearance is acquired only in the user's visible WebView session. Its Cloudflare
+ * cookies are snapshotted with the exact site origin and WebView User-Agent so a later app launch
+ * can restore the session; a rejected challenge clears the snapshot and opens the existing
+ * interactive verification window for renewal.
  */
 object EgyDeadNetwork {
     private const val TAG = "EgyDeadNet"
@@ -573,21 +573,90 @@ object EgyDeadNetwork {
     // =========================================================================
 
     private fun resolveStoredCookieHeader(): String? {
-        val cookie = runCatching {
-            CookieManager.getInstance().getCookie(getBaseUrl())
+        val baseUrl = getBaseUrl()
+        val persistedSession = EgyDeadPrefs.savedCloudflareSession()
+            ?.takeIf { it.matches(baseUrl, currentUserAgent) }
+            ?.cookieHeader
+        val liveCookieHeader = runCatching {
+            CookieManager.getInstance().getCookie(baseUrl)
         }.getOrNull()?.takeIf { it.isNotBlank() }
-        if (cookie != null) {
-            savedCookies = cookie
-            return cookie
-        }
-        return savedCookies?.takeIf { it.isNotBlank() }
+        val merged = EgyDeadCookieSession.mergeCookieHeaders(
+            persistedSession,
+            savedCookies,
+            liveCookieHeader
+        )
+        if (merged != null) savedCookies = merged
+        return merged
     }
 
     private fun syncCookiesFromCookieManager(targetUrl: String) {
         runCatching {
             val cookieStr = CookieManager.getInstance().getCookie(targetUrl) ?: return
-            if (cookieStr.isNotBlank()) savedCookies = cookieStr
+            if (cookieStr.isNotBlank()) {
+                savedCookies = cookieStr
+                EgyDeadPrefs.saveCloudflareSession(cookieStr, targetUrl, currentUserAgent)
+            }
         }
+    }
+
+    /** Rehydrates a verified, origin- and UA-matched snapshot into Chromium before the first fetch. */
+    private suspend fun restorePersistedCloudflareSession(
+        targetUrl: String,
+        userAgent: String
+    ): Boolean {
+        val session = EgyDeadPrefs.savedCloudflareSession() ?: return false
+        if (!session.matches(targetUrl, userAgent)) return false
+
+        val manager = runCatching { CookieManager.getInstance() }.getOrNull() ?: return false
+        val existing = runCatching { manager.getCookie(targetUrl) }.getOrNull()
+        val currentByName = EgyDeadCookieSession.parseCookieHeader(existing)
+            .associateBy { it.name.lowercase() }
+        val cookiesToRestore = EgyDeadCookieSession.parseCookieHeader(session.cookieHeader)
+            .filter { currentByName[it.name.lowercase()]?.value != it.value }
+        if (cookiesToRestore.isEmpty()) {
+            if (!existing.isNullOrBlank()) savedCookies = existing
+            return true
+        }
+        val secureOrigin = EgyDeadCookieSession.normalizeOrigin(targetUrl)
+            ?.startsWith("https://", ignoreCase = true) == true
+
+        val restored = withContext(Dispatchers.Main) {
+            withTimeoutOrNull(4_000L) {
+                suspendCancellableCoroutine<Boolean> { continuation ->
+                    val cm = runCatching { CookieManager.getInstance() }.getOrNull()
+                    if (cm == null) {
+                        if (continuation.isActive) continuation.resume(false)
+                        return@suspendCancellableCoroutine
+                    }
+                    cm.setAcceptCookie(true)
+                    val remaining = java.util.concurrent.atomic.AtomicInteger(cookiesToRestore.size)
+                    val allAccepted = AtomicBoolean(true)
+                    fun finish(accepted: Boolean) {
+                        if (!accepted) allAccepted.set(false)
+                        if (remaining.decrementAndGet() == 0) {
+                            runCatching { cm.flush() }
+                            if (continuation.isActive) continuation.resume(allAccepted.get())
+                        }
+                    }
+                    cookiesToRestore.forEach { cookie ->
+                        runCatching {
+                            cm.setCookie(targetUrl, cookie.asSetCookieHeader(secureOrigin)) {
+                                finish(it)
+                            }
+                        }.onFailure {
+                            finish(false)
+                        }
+                    }
+                }
+            } ?: false
+        }
+        if (restored) {
+            runCatching { manager.getCookie(targetUrl) }
+                .getOrNull()
+                ?.takeIf { it.isNotBlank() }
+                ?.let { savedCookies = it }
+        }
+        return restored
     }
 
     /**
@@ -1157,18 +1226,22 @@ object EgyDeadNetwork {
             val activeUa = resolveWebViewUserAgent(activity)
             Log.w(TAG, "Opening interactive Cloudflare verification for $updatedUrl")
             val solver = CloudflareSolver.solve(activity, updatedUrl, activeUa)
-            val cookieValid = solver?.cookies
-                ?.split(';')
-                ?.any { it.trim().startsWith("cf_clearance=", ignoreCase = true) } == true
+            val cookieValid = EgyDeadCookieSession.clearanceValue(solver?.cookies) != null
             val htmlValid = !solver?.html.isNullOrBlank() &&
                 isValidEgyDeadHtml(200, solver?.html.orEmpty())
 
             if (solver != null && (cookieValid || htmlValid)) {
+                val sessionUrl = solver.finalUrl.ifBlank { updatedUrl }
                 if (solver.finalUrl.isNotBlank() && solver.finalUrl != updatedUrl) {
                     updateActiveDomainFromUrl(solver.finalUrl)
                     updatedUrl = rewriteToActiveBase(updatedUrl)
                 }
                 savedCookies = solver.cookies?.takeIf { it.isNotBlank() }
+                if (cookieValid && !solver.cookies.isNullOrBlank() &&
+                    !EgyDeadPrefs.saveCloudflareSession(solver.cookies, sessionUrl, activeUa)
+                ) {
+                    Log.w(TAG, "Cloudflare verification succeeded, but its session snapshot could not be saved")
+                }
                 if (htmlValid) {
                     directHtml = solver.html
                     lastDirectSolvedPage = solver.finalUrl.ifBlank { updatedUrl } to solver.html!!
@@ -1194,6 +1267,7 @@ object EgyDeadNetwork {
         var currentUrl = initialUrl
         val isGet = method.equals("GET", ignoreCase = true)
         val epochBefore = cfSolveEpoch.get()
+        restorePersistedCloudflareSession(currentUrl, resolveWebViewUserAgent(activity))
 
         // 1. Primary fast path: persistent Chromium WebView `window.fetch` (BoringSSL + HTTP/2)
         var res = executeWebViewFetch(activity, method, currentUrl, formParams, referer, headers)
@@ -1207,8 +1281,9 @@ object EgyDeadNetwork {
             }
         }
 
-        // 3. Cloudflare challenge active -> clear only site clearance and hand off to visible verification
-        if (res == null || res.code == 0 || isCloudflareBlock(res.code, res.body)) {
+        // 3. A confirmed Cloudflare rejection clears the old session and opens visible verification.
+        // Transport failures alone do not trigger the interactive WebView.
+        if (res != null && isCloudflareBlock(res.code, res.body)) {
             val (postSolveUrl, directHtml) = runSingleFlightSolverIfNeeded(
                 activity = activity,
                 initialUrl = currentUrl,

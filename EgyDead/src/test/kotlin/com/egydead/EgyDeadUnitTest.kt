@@ -7,6 +7,7 @@ import org.jsoup.Jsoup
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.security.MessageDigest
@@ -16,6 +17,54 @@ import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
 
 class EgyDeadUnitTest {
+
+    @Test
+    fun testCloudflareSessionSnapshotIsScopedToOriginAndUserAgent() {
+        val userAgent = "Mozilla/5.0 (Android 10) Chrome/134.0 Mobile Safari/537.36"
+        val session = EgyDeadCookieSession.createSession(
+            "site_pref=dark; cf_clearance=token==; __cf_bm=bot-cookie; cf_chl_rc_i=challenge-cookie",
+            "https://TV11.egydead.live:443/h3/",
+            userAgent
+        )
+
+        assertNotNull(session)
+        assertEquals(
+            "cf_clearance=token==; __cf_bm=bot-cookie; cf_chl_rc_i=challenge-cookie",
+            session?.cookieHeader
+        )
+        assertEquals("https://tv11.egydead.live", session?.domainOrigin)
+        assertTrue(session?.matches("https://tv11.egydead.live/h3/page", userAgent) == true)
+        assertFalse(session?.matches("https://tv12.egydead.live/h3/page", userAgent) == true)
+        assertFalse(session?.matches("https://tv11.egydead.live/h3/page", "$userAgent ") == true)
+        assertNull(
+            EgyDeadCookieSession.createSession(
+                "site_pref=dark",
+                "https://tv11.egydead.live/",
+                userAgent
+            )
+        )
+    }
+
+    @Test
+    fun testCookieHeaderParsingPreservesValuesAndBuildsSecureCookieAttributes() {
+        val parsed = EgyDeadCookieSession.parseCookieHeader(
+            "token=left=right; cf_clearance=clearance==; __cf_bm=bot"
+        )
+
+        assertEquals("left=right", parsed.first { it.name == "token" }.value)
+        assertEquals(
+            "cf_clearance=clearance==; __cf_bm=bot",
+            EgyDeadCookieSession.cloudflareCookieHeader("token=left=right; cf_clearance=clearance==; __cf_bm=bot")
+        )
+        assertEquals(
+            "cf_clearance=clearance==; Path=/; Secure; HttpOnly",
+            parsed.first { it.name == "cf_clearance" }.asSetCookieHeader(secureOrigin = true)
+        )
+        assertEquals(
+            "cf_clearance=clearance==; token=left=right",
+            EgyDeadCookieSession.mergeCookieHeaders("cf_clearance=old", "cf_clearance=clearance==; token=left=right")
+        )
+    }
 
     @Test
     fun testTitleCleaningAndDubDetection() {

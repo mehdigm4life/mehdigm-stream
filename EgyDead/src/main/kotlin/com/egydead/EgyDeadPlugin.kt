@@ -20,8 +20,7 @@ import com.lagradost.cloudstream3.plugins.Plugin
 class EgyDeadPlugin : Plugin() {
     override fun load(context: Context) {
         EgyDeadPrefs.init(context)
-        // Drop cookie values persisted by older releases; the live WebView cookie jar is authoritative.
-        EgyDeadPrefs.clearStoredCookieCredentials()
+        // Keep the origin- and User-Agent-scoped Cloudflare session across plugin/app reloads.
 
         // Register main provider
         registerMainAPI(EgyDead())
