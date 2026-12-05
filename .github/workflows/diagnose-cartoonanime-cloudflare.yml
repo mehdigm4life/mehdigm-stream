@@ -1,0 +1,28 @@
+name: Diagnose CartoonAnime Cloudflare Access
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/diagnose-cartoonanime-cloudflare.yml'
+      - '.github/scripts/cartoonanime_cloudflare_probe.py'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cartoonanime-cloudflare-probe
+  cancel-in-progress: false
+
+jobs:
+  probe:
+    name: One-shot CartoonAnime session challenge probe
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Send one redacted diagnostic request
+        run: python3 .github/scripts/cartoonanime_cloudflare_probe.py
