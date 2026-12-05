@@ -30,11 +30,49 @@ import kotlin.coroutines.resume
 
 /**
  * Shows a normal, interactive WebView when FaselHD requires a Cloudflare check.
- * The user completes any challenge themselves and explicitly confirms the resulting site page;
- * no challenge interaction is simulated by the extension.
+ * The user completes any challenge themselves; one explicit confirmation starts the automatic
+ * reload and readiness check. No challenge interaction is simulated by the extension.
  */
+internal class ManualVerificationProgress(private val challengeUrl: String) {
+    private var confirmationRequested = false
+    private var stableReadyPageCount = 0
+    private var lastReadyPageUrl: String? = null
+
+    val isConfirmationRequested: Boolean
+        get() = confirmationRequested
+
+    /** Returns the original challenge URL once, then null to make confirmation a one-shot action. */
+    fun requestConfirmation(): String? {
+        if (confirmationRequested) return null
+        confirmationRequested = true
+        resetStablePage()
+        return challengeUrl
+    }
+
+    fun observePage(pageUrl: String, isReady: Boolean, challengeActive: Boolean): Boolean {
+        if (!confirmationRequested) return false
+        if (!isReady || challengeActive || pageUrl.isBlank()) {
+            resetStablePage()
+            return false
+        }
+        if (lastReadyPageUrl != pageUrl) {
+            lastReadyPageUrl = pageUrl
+            stableReadyPageCount = 1
+            return false
+        }
+        stableReadyPageCount++
+        return stableReadyPageCount >= 2
+    }
+
+    private fun resetStablePage() {
+        stableReadyPageCount = 0
+        lastReadyPageUrl = null
+    }
+}
+
 object CloudflareSolver {
     private const val MAX_WAIT_MS = 180_000L
+    private const val VERIFICATION_POLL_INTERVAL_MS = 750L
 
     private data class PageSnapshot(
         val url: String,
@@ -58,9 +96,15 @@ object CloudflareSolver {
             var statusView: TextView? = null
             var continueButton: Button? = null
             var timeoutRunnable: Runnable? = null
+            var verificationRunnable: Runnable? = null
+            var waitingForTargetPageStart = false
+            var inspectionInProgress = false
+            var mainFrameHttpStatus: Int? = null
+            val verificationProgress = ManualVerificationProgress(url)
 
             fun cleanupOnMainThread() {
                 timeoutRunnable?.let(mainHandler::removeCallbacks)
+                verificationRunnable?.let(mainHandler::removeCallbacks)
                 runCatching { dialog?.setOnCancelListener(null) }
                 runCatching { dialog?.setOnDismissListener(null) }
                 runCatching {
@@ -119,7 +163,7 @@ object CloudflareSolver {
                         setPadding(dp(activity, 8), dp(activity, 4), dp(activity, 8), dp(activity, 4))
                     }
                     val messageView = TextView(activity).apply {
-                        text = "أكمل تحقق Cloudflare يدويًا. بعد اجتيازه وظهور صفحة ويب، اضغط «تحقق والمتابعة» لإغلاق النافذة ومتابعة الطلب."
+                        text = "أكمل تحقق Cloudflare يدويًا. اضغط «تحقق والمتابعة» مرة واحدة؛ سيعود WebView إلى صفحة التحدي ويفحصها تلقائيًا حتى ينجح التحقق."
                         textSize = 14f
                         setTextColor(Color.rgb(220, 222, 228))
                         gravity = Gravity.CENTER_VERTICAL or Gravity.RIGHT
@@ -151,6 +195,123 @@ object CloudflareSolver {
                     webView = web
                     cookieManager.setAcceptThirdPartyCookies(web, true)
                     web.webChromeClient = WebChromeClient()
+
+                    fun scheduleVerificationPoll(delayMs: Long = 0L) {
+                        val poll = verificationRunnable ?: return
+                        mainHandler.removeCallbacks(poll)
+                        mainHandler.postDelayed(poll, delayMs)
+                    }
+
+                    val readinessScript = """
+                        (function() {
+                          try {
+                            var d = document.documentElement;
+                            var html = d ? (d.outerHTML || "") : "";
+                            return {
+                              url: location.href || "",
+                              title: document.title || "",
+                              html: html.slice(0, 32000),
+                              readyState: document.readyState || ""
+                            };
+                          } catch (e) {
+                            return { url: location.href || "", title: "", html: "", readyState: "" };
+                          }
+                        })();
+                    """.trimIndent()
+                    val fullPageScript = """
+                        (function() {
+                          try {
+                            var d = document.documentElement;
+                            return {
+                              url: location.href || "",
+                              title: document.title || "",
+                              html: d ? (d.outerHTML || "") : "",
+                              readyState: document.readyState || ""
+                            };
+                          } catch (e) {
+                            return { url: location.href || "", title: "", html: "", readyState: "" };
+                          }
+                        })();
+                    """.trimIndent()
+
+                    fun captureVerifiedPage(view: WebView) {
+                        if (finished.get() || !verificationProgress.isConfirmationRequested) return
+                        inspectionInProgress = true
+                        view.evaluateJavascript(fullPageScript) { rawSnapshot ->
+                            inspectionInProgress = false
+                            if (finished.get() || !verificationProgress.isConfirmationRequested) return@evaluateJavascript
+                            val snapshot = parseSnapshot(rawSnapshot)
+                            val challengeActive = isVerificationBlockedStatus(mainFrameHttpStatus) ||
+                                (snapshot?.let { isCloudflareChallengePage(it.title, it.html) } ?: false)
+                            val ready = snapshot != null &&
+                                isHttpPage(snapshot.url) &&
+                                isReadyForManualConfirmation(snapshot.readyState, snapshot.title, snapshot.html)
+                            val verificationComplete = verificationProgress.observePage(
+                                pageUrl = snapshot?.url.orEmpty(),
+                                isReady = ready,
+                                challengeActive = challengeActive,
+                            )
+                            if (snapshot != null && verificationComplete) {
+                                runCatching { cookieManager.flush() }
+                                complete(Jsoup.parse(snapshot.html, snapshot.url))
+                                return@evaluateJavascript
+                            }
+
+                            statusView?.text = when {
+                                snapshot == null -> "تعذّر فحص الصفحة بعد التحميل؛ سأعيد الفحص تلقائيًا."
+                                !isHttpPage(snapshot.url) -> "جارٍ انتظار صفحة الموقع الأصلية…"
+                                challengeActive -> "أكمل تحقق Cloudflare يدويًا؛ سيتم الإغلاق تلقائيًا بعد زوال التحدي."
+                                else -> "الصفحة تتغير أو ما زالت تُحمّل؛ سأعيد الفحص تلقائيًا."
+                            }
+                            scheduleVerificationPoll(VERIFICATION_POLL_INTERVAL_MS)
+                        }
+                    }
+
+                    val verificationMonitor = object : Runnable {
+                        override fun run() {
+                            if (finished.get() || !verificationProgress.isConfirmationRequested) return
+                            if (waitingForTargetPageStart) return
+                            val currentView = webView ?: return
+                            if (inspectionInProgress) {
+                                scheduleVerificationPoll(VERIFICATION_POLL_INTERVAL_MS)
+                                return
+                            }
+
+                            inspectionInProgress = true
+                            currentView.evaluateJavascript(readinessScript) { rawSnapshot ->
+                                inspectionInProgress = false
+                                if (finished.get() || !verificationProgress.isConfirmationRequested) return@evaluateJavascript
+                                val snapshot = parseSnapshot(rawSnapshot)
+                                val challengeActive = isVerificationBlockedStatus(mainFrameHttpStatus) ||
+                                    (snapshot?.let { isCloudflareChallengePage(it.title, it.html) } ?: false)
+                                val ready = snapshot != null &&
+                                    isHttpPage(snapshot.url) &&
+                                    isReadyForManualConfirmation(snapshot.readyState, snapshot.title, snapshot.html)
+                                val verificationComplete = verificationProgress.observePage(
+                                    pageUrl = snapshot?.url.orEmpty(),
+                                    isReady = ready,
+                                    challengeActive = challengeActive,
+                                )
+                                if (snapshot != null && verificationComplete) {
+                                    statusView?.text = "تم تحميل الصفحة؛ جارٍ إنهاء التحقق تلقائيًا…"
+                                    captureVerifiedPage(currentView)
+                                    return@evaluateJavascript
+                                }
+
+                                statusView?.text = when {
+                                    snapshot == null -> "جارٍ انتظار صفحة التحقق…"
+                                    !isHttpPage(snapshot.url) -> "جارٍ الرجوع إلى الصفحة التي ظهر فيها التحدي…"
+                                    !snapshot.readyState.equals("complete", ignoreCase = true) || snapshot.html.isBlank() ->
+                                        "جارٍ تحميل الصفحة الأصلية؛ سيتم فحصها تلقائيًا."
+                                    challengeActive ->
+                                        "أكمل تحقق Cloudflare يدويًا؛ سيتم الإغلاق تلقائيًا بعد زوال التحدي."
+                                    else -> "جارٍ التأكد من استقرار الصفحة…"
+                                }
+                                scheduleVerificationPoll(VERIFICATION_POLL_INTERVAL_MS)
+                            }
+                        }
+                    }
+                    verificationRunnable = verificationMonitor
 
                     val controls = LinearLayout(activity).apply {
                         orientation = LinearLayout.HORIZONTAL
@@ -207,16 +368,29 @@ object CloudflareSolver {
                     web.webViewClient = object : WebViewClient() {
                         override fun onPageStarted(view: WebView?, pageUrl: String?, favicon: android.graphics.Bitmap?) {
                             super.onPageStarted(view, pageUrl, favicon)
-                            if (!finished.get()) {
-                                statusView?.text = "جارٍ تحميل الصفحة… أكمل التحقق إذا ظهر، ثم اضغط «تحقق والمتابعة»."
+                            mainFrameHttpStatus = null
+                            if (finished.get()) return
+                            if (verificationProgress.isConfirmationRequested) {
+                                waitingForTargetPageStart = false
+                                statusView?.text = "جارٍ الرجوع إلى صفحة التحدي وفحصها تلقائيًا…"
+                                continueButton?.isEnabled = false
+                                scheduleVerificationPoll(250L)
+                            } else {
+                                statusView?.text = "جارٍ تحميل الصفحة… أكمل التحقق إذا ظهر."
                                 continueButton?.isEnabled = false
                             }
                         }
 
                         override fun onPageFinished(view: WebView?, pageUrl: String?) {
                             super.onPageFinished(view, pageUrl)
-                            if (!finished.get()) {
-                                statusView?.text = "إذا انتهى التحقق وظهرت صفحة الموقع، اضغط «تحقق والمتابعة»."
+                            if (finished.get()) return
+                            if (verificationProgress.isConfirmationRequested) {
+                                waitingForTargetPageStart = false
+                                statusView?.text = "تم تحميل الصفحة؛ جارٍ فحصها تلقائيًا."
+                                continueButton?.isEnabled = false
+                                scheduleVerificationPoll(0L)
+                            } else {
+                                statusView?.text = "بعد إكمال التحقق، اضغط «تحقق والمتابعة» مرة واحدة."
                                 continueButton?.isEnabled = true
                             }
                         }
@@ -229,12 +403,22 @@ object CloudflareSolver {
                             super.onReceivedHttpError(view, request, errorResponse)
                             if (request?.isForMainFrame == true && !finished.get()) {
                                 val code = errorResponse?.statusCode
-                                statusView?.text = if (code == 403 || code == 429 || code == 503) {
-                                    "يبدو أن التحقق ما زال مطلوبًا. أكمله في الصفحة ثم أعد الفحص."
+                                mainFrameHttpStatus = code
+                                statusView?.text = if (isVerificationBlockedStatus(code)) {
+                                    if (verificationProgress.isConfirmationRequested) {
+                                        "أكمل تحقق Cloudflare؛ سيتم فحص الصفحة تلقائيًا بعد انتهائه."
+                                    } else {
+                                        "يبدو أن التحقق ما زال مطلوبًا. أكمله في الصفحة ثم اضغط مرة واحدة للمتابعة."
+                                    }
                                 } else {
                                     "تعذّر تحميل الصفحة بالكامل. يمكنك إعادة المحاولة داخل الصفحة أو الإلغاء."
                                 }
-                                continueButton?.isEnabled = true
+                                if (verificationProgress.isConfirmationRequested) {
+                                    continueButton?.isEnabled = false
+                                    scheduleVerificationPoll(VERIFICATION_POLL_INTERVAL_MS)
+                                } else {
+                                    continueButton?.isEnabled = true
+                                }
                             }
                         }
                     }
@@ -242,49 +426,16 @@ object CloudflareSolver {
                     checkButton.setOnClickListener {
                         val currentView = webView
                         if (currentView == null || finished.get()) return@setOnClickListener
+                        val challengeUrl = verificationProgress.requestConfirmation() ?: return@setOnClickListener
+
                         checkButton.isEnabled = false
-                        statusView?.text = "جارٍ فحص الصفحة الحالية…"
-
-                        val snapshotScript = """
-                            (function() {
-                              try {
-                                var d = document.documentElement;
-                                return {
-                                  url: location.href || "",
-                                  title: document.title || "",
-                                  html: d ? (d.outerHTML || "") : "",
-                                  readyState: document.readyState || ""
-                                };
-                              } catch (e) {
-                                return { url: location.href || "", title: "", html: "", readyState: "" };
-                              }
-                            })();
-                        """.trimIndent()
-
-                        currentView.evaluateJavascript(snapshotScript) { rawSnapshot ->
-                            if (finished.get()) return@evaluateJavascript
-                            val snapshot = parseSnapshot(rawSnapshot)
-                            if (snapshot == null) {
-                                statusView?.text = "لم أتمكن من قراءة الصفحة. انتظر قليلًا ثم أعد الفحص."
-                                checkButton.isEnabled = true
-                                return@evaluateJavascript
-                            }
-                            if (!isHttpPage(snapshot.url)) {
-                                statusView?.text = "انتظر حتى تُحمّل صفحة ويب باستخدام HTTP أو HTTPS، ثم أعد الفحص."
-                                checkButton.isEnabled = true
-                                return@evaluateJavascript
-                            }
-                            if (!isReadyForManualConfirmation(snapshot.readyState, snapshot.title, snapshot.html)) {
-                                statusView?.text = if (!snapshot.readyState.equals("complete", ignoreCase = true) || snapshot.html.isBlank()) {
-                                    "الصفحة ما زالت تُحمّل. انتظر اكتمالها ثم أعد الفحص."
-                                } else {
-                                    "ما زالت صفحة تحقق Cloudflare ظاهرة. أكملها يدويًا ثم اضغط «تحقق والمتابعة» مجددًا."
-                                }
-                                checkButton.isEnabled = true
-                                return@evaluateJavascript
-                            }
-                            runCatching { cookieManager.flush() }
-                            complete(Jsoup.parse(snapshot.html, snapshot.url))
+                        continueButton?.isEnabled = false
+                        waitingForTargetPageStart = true
+                        statusView?.text = "جارٍ الرجوع إلى الصفحة التي ظهر فيها التحدي؛ سيتم الفحص والإغلاق تلقائيًا بعد نجاح التحقق."
+                        runCatching { currentView.loadUrl(challengeUrl) }.onFailure {
+                            waitingForTargetPageStart = false
+                            statusView?.text = "تعذّر إعادة تحميل الصفحة؛ جارٍ فحص الصفحة الحالية تلقائيًا."
+                            scheduleVerificationPoll(0L)
                         }
                     }
 
@@ -356,6 +507,9 @@ object CloudflareSolver {
             )
         }.getOrNull()
     }
+
+    internal fun isVerificationBlockedStatus(statusCode: Int?): Boolean =
+        statusCode == 403 || statusCode == 429 || statusCode == 503
 
     /** Do not bind the confirmation to the request's starting URL or host. */
     private fun isHttpPage(url: String): Boolean = runCatching {
