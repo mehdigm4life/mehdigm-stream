@@ -2,7 +2,6 @@ package com.faselhd
 
 import android.annotation.SuppressLint
 import android.app.Activity
-import android.app.Application
 import android.app.Dialog
 import android.content.Context
 import android.graphics.Bitmap
@@ -71,16 +70,6 @@ import org.jsoup.nodes.Element
 import java.net.URLEncoder
 import kotlin.coroutines.resume
 
-internal fun firstUsablePosterUrl(candidates: Iterable<String>, resolve: (String) -> String?): String? =
-    candidates.asSequence()
-        .flatMap { raw ->
-            raw.split(',').asSequence().map { part ->
-                part.trim().split(Regex("\\s+")).firstOrNull().orEmpty()
-            }
-        }
-        .mapNotNull(resolve)
-        .firstOrNull()
-
 class FaselHD(private val context: Context) : MainAPI() {
 
     override var name = "فاصل إعلاني (FaselHD)"
@@ -91,69 +80,24 @@ class FaselHD(private val context: Context) : MainAPI() {
     override val hasMainPage = true
     override val supportedTypes = setOf(TvType.Movie, TvType.TvSeries, TvType.Anime, TvType.AnimeMovie)
 
-    override var sequentialMainPage = true
-    override var sequentialMainPageDelay = 400L
+    override var sequentialMainPage = false
+    override var sequentialMainPageDelay = 0L
 
     companion object {
         @Volatile
         var redirectUrl: String? = null
-
-        // Share the session gate across FaselHD instances and overlapping requests.
-        private val cfLock = Mutex()
-        private val cfSessionState = CloudflareSessionState()
     }
 
     // ------------------------------------------------------------------
-    // قاعدة الطلبات + تحقق Cloudflare يدوي عبر WebView ظاهر
+    // قاعدة الطلبات + حل Cloudflare (WebView مخفي)
     // ------------------------------------------------------------------
 
-    private data class ProtectedRequestAttempt(
-        val body: String?,
-        val cloudflareBlocked: Boolean,
-    )
+    private val cfLock = Mutex()
 
     private fun activeActivity(): Activity? {
         val supplied = (context as? Activity)?.takeIf { !it.isFinishing && !it.isDestroyed }
         if (supplied != null) return supplied
         return CommonActivity.activity?.takeIf { !it.isFinishing && !it.isDestroyed }
-    }
-
-    private data class SessionVerificationResult(
-        val allowed: Boolean,
-        val verifiedPage: Document? = null,
-    )
-
-    private fun registerSessionLifecycle() {
-        val app = context.applicationContext as? Application ?: return
-        CloudflareSessionLifecycle.register(app, activeActivity(), cfSessionState)
-    }
-
-    /** Prompts once at the start of each foreground session, regardless of persisted Cloudflare cookies. */
-    private suspend fun ensureSessionVerified(url: String): SessionVerificationResult {
-        registerSessionLifecycle()
-        return cfLock.withLock {
-            val sessionId = cfSessionState.currentSession()
-            if (cfSessionState.isVerified(sessionId)) {
-                return@withLock SessionVerificationResult(allowed = true)
-            }
-
-            val activity = activeActivity() ?: return@withLock SessionVerificationResult(allowed = false)
-            if (!cfSessionState.beginVerification(sessionId)) {
-                return@withLock SessionVerificationResult(allowed = false)
-            }
-
-            val page = CloudflareSolver.solve(
-                activity = activity,
-                url = url,
-                userAgent = userAgent,
-                requireManualConfirmation = true,
-            ) ?: return@withLock SessionVerificationResult(allowed = false)
-
-            if (!cfSessionState.markVerified(sessionId)) {
-                return@withLock SessionVerificationResult(allowed = false)
-            }
-            SessionVerificationResult(allowed = true, verifiedPage = page)
-        }
     }
 
     private val userAgent: String by lazy {
@@ -193,14 +137,6 @@ class FaselHD(private val context: Context) : MainAPI() {
 
     // الموقع قد يحوّل إلى المضيف القياسي؛ احتفظ بجذر المضيف بعد أول تحويل ناجح.
     private suspend fun baseUrl(): String {
-        val verification = ensureSessionVerified(mainUrl)
-        if (!verification.allowed) return mainUrl.trimEnd('/')
-
-        verification.verifiedPage?.location()?.toHttpUrlOrNull()?.let { pageUrl ->
-            val base = "${pageUrl.scheme}://${pageUrl.host}"
-            redirectUrl = base
-            return base
-        }
         redirectUrl?.let { return it }
         return try {
             val response = app.get(
@@ -255,36 +191,31 @@ class FaselHD(private val context: Context) : MainAPI() {
         listOf(403, 429, 503, 520, 521, 522, 523, 524, 525, 526, 530)
             .any { code -> message.contains(code.toString()) }
 
-    private fun isCloudflareChallenge(code: Int, html: String): Boolean =
-        isCloudflareStatusCode(code) || CloudflareSolver.isCloudflareChallengePage("", html)
-
-    private suspend fun requestWithCookies(
-        requestBlock: suspend (String) -> String,
-        cookies: String,
-    ): ProtectedRequestAttempt = try {
-        val body = requestBlock(cookies)
-        ProtectedRequestAttempt(
-            body = body,
-            cloudflareBlocked = body.isNotBlank() && isCloudflareChallenge(200, body),
+    private fun isCloudflareChallenge(code: Int, html: String): Boolean {
+        if (isCloudflareStatusCode(code)) return true
+        val lower = html.take(32_000).lowercase()
+        val explicitMarkers = listOf(
+            "<title>just a moment",
+            "cf-browser-verification",
+            "cf-chl-widget",
+            "__cf_chl_opt",
+            "challenge-running",
+            "checking your browser",
+            "checking if the site connection is secure",
+            "attention required",
+            "verify you are human",
+            "/cdn-cgi/challenge-platform/",
         )
-    } catch (cancelled: CancellationException) {
-        throw cancelled
-    } catch (error: Exception) {
-        ProtectedRequestAttempt(
-            body = null,
-            cloudflareBlocked = hasCloudflareStatusMessage(error.message.orEmpty()),
-        )
+        val turnstileChallenge = lower.contains("cf-turnstile") &&
+            (lower.contains("_cf_chl_") || lower.contains("verify you are human") || lower.contains("just a moment"))
+        return explicitMarkers.any { marker -> lower.contains(marker) } || turnstileChallenge
     }
 
-    // The session gate runs before HTTP, so a saved cookie never suppresses the one manual prompt.
-    // Once verified, later failures are retried quietly rather than reopening the WebView.
+    // Keep ordinary HTTP attempts short; Cloudflare and network-level failures get one WebView fallback.
     private suspend fun smartGet(url: String, referer: String? = null): Document {
         val cleanUrl = toAbsolute(url, mainUrl) ?: url.trim()
-        val verification = ensureSessionVerified(cleanUrl)
-        if (!verification.allowed) return Jsoup.parse("", cleanUrl)
-        verification.verifiedPage?.let { return it }
-
-        for (attempt in 1..3) {
+        var challengeDetected = false
+        for (attempt in 1..2) {
             try {
                 val response = app.get(
                     cleanUrl,
@@ -294,46 +225,103 @@ class FaselHD(private val context: Context) : MainAPI() {
                 )
                 val html = response.text
                 val document = Jsoup.parse(html, response.url)
-                if (response.code == 429 && attempt < 3) {
+                if (response.code == 429 && attempt < 2) {
                     delay(1_000L * attempt)
                     continue
                 }
-                val incompleteResponse = isCloudflareChallenge(response.code, html) ||
-                    (response.code in 200..299 && html.isBlank()) || response.code in 500..599
-                if (incompleteResponse) {
-                    if (attempt < 3) {
-                        delay(750L * attempt)
-                        continue
-                    }
-                    return Jsoup.parse("", cleanUrl)
+                if ((response.code in 200..299 || response.code in 300..308) && html.isNotBlank() &&
+                    !isCloudflareChallenge(response.code, html)
+                ) {
+                    return document
+                }
+                if (isCloudflareChallenge(response.code, html) ||
+                    (response.code in 200..299 && html.isBlank()) ||
+                    (response.code !in 200..299 && response.code !in 300..308)
+                ) {
+                    // Like the reference plugin, any unsuccessful HTTP status gets a Chromium attempt.
+                    challengeDetected = true
+                    break
                 }
                 return document
             } catch (cancelled: CancellationException) {
                 throw cancelled
-            } catch (_: Exception) {
-                if (attempt < 3) {
-                    delay(750L * attempt)
-                    continue
+            } catch (error: Exception) {
+                val message = error.message.orEmpty()
+                when {
+                    message.contains("429") && attempt < 2 -> delay(1_000L * attempt)
+                    hasCloudflareStatusMessage(message) -> {
+                        challengeDetected = true
+                        break
+                    }
+                    attempt == 2 -> {
+                        // A WebView uses Chromium's network stack and can succeed where OkHttp times out.
+                        challengeDetected = true
+                        break
+                    }
+                    else -> delay(250L * attempt)
                 }
-                return Jsoup.parse("", cleanUrl)
             }
         }
-        return Jsoup.parse("", cleanUrl)
+
+        if (!challengeDetected) return Jsoup.parse("", cleanUrl)
+        return cfLock.withLock {
+            val solved = CloudflareSolver.solve(activeActivity(), cleanUrl, userAgent)
+                ?: return@withLock Jsoup.parse("", cleanUrl)
+            val solvedHtml = solved.outerHtml()
+
+            val retried = try {
+                app.get(
+                    cleanUrl,
+                    headers = getModernHeaders(cleanUrl, referer),
+                    timeout = 15L,
+                    allowRedirects = true,
+                )
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                null
+            }
+            if (retried != null) {
+                val retriedHtml = retried.text
+                if (retried.code in 200..299 && retriedHtml.isNotBlank() &&
+                    !isCloudflareChallenge(retried.code, retriedHtml)
+                ) {
+                    return@withLock Jsoup.parse(retriedHtml, retried.url)
+                }
+            }
+
+            if (!isCloudflareChallenge(200, solvedHtml)) solved
+            else Jsoup.parse("", cleanUrl)
+        }
     }
 
     private suspend fun executeRequestWithCloudflareRetry(requestBlock: suspend (String) -> String): String? {
         val base = baseUrl()
-        val verification = ensureSessionVerified(base)
-        if (!verification.allowed) return null
-
-        repeat(3) { attempt ->
-            val cookies = runCatching { CookieManager.getInstance().getCookie(base) }.getOrNull().orEmpty()
-            val result = requestWithCookies(requestBlock, cookies)
-            if (!result.body.isNullOrBlank() && !result.cloudflareBlocked) return result.body
-            if (!result.cloudflareBlocked || attempt == 2) return null
-            delay(500L * (attempt + 1))
+        var currentCookies = runCatching { CookieManager.getInstance().getCookie(base) }.getOrNull().orEmpty()
+        var challengeDetected = false
+        try {
+            val result = requestBlock(currentCookies)
+            if (result.isNotBlank() && !isCloudflareChallenge(200, result)) return result
+            challengeDetected = result.isNotBlank() && isCloudflareChallenge(200, result)
+            if (!challengeDetected) return null
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            if (!hasCloudflareStatusMessage(error.message.orEmpty())) return null
+            challengeDetected = true
         }
-        return null
+
+        if (!challengeDetected) return null
+        cfLock.withLock { CloudflareSolver.solve(activeActivity(), base, userAgent) }
+        currentCookies = runCatching { CookieManager.getInstance().getCookie(base) }.getOrNull().orEmpty()
+
+        return try {
+            requestBlock(currentCookies).takeIf { it.isNotBlank() && !isCloudflareChallenge(200, it) }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            null
+        }
     }
 
     private suspend fun makeAjaxRequest(
@@ -395,28 +383,11 @@ class FaselHD(private val context: Context) : MainAPI() {
     }
 
     private fun Element.posterUrl(base: String = mainUrl): String? {
-        val candidates = mutableListOf<String>()
-        listOf(
-            "data-src",
-            "data-lazy-src",
-            "data-original",
-            "data-original-src",
-            "data-lazy",
-            "data-image",
-            "data-srcset",
-            "srcset",
-        ).forEach { attribute ->
-            attr(attribute).takeIf { it.isNotBlank() }?.let(candidates::add)
-        }
-        parent()?.takeIf { it.tagName().equals("picture", ignoreCase = true) }
-            ?.selectFirst("source[data-srcset], source[srcset]")
-            ?.let { source ->
-                source.attr("data-srcset").takeIf { it.isNotBlank() }?.let(candidates::add)
-                source.attr("srcset").takeIf { it.isNotBlank() }?.let(candidates::add)
-            }
-        attr("src").takeIf { it.isNotBlank() }?.let(candidates::add)
-
-        return firstUsablePosterUrl(candidates) { candidate -> toAbsolute(candidate, base) }
+        val raw = listOf("data-src", "data-lazy-src", "data-original", "data-original-src", "src")
+            .asSequence()
+            .map { attr(it).trim() }
+            .firstOrNull { it.isNotBlank() }
+        return toAbsolute(raw, base)
     }
 
     private fun Element.toSearchResult(base: String = mainUrl): SearchResponse? {

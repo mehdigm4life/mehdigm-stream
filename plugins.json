@@ -51,7 +51,7 @@
         "iconUrl": "https://static.faselhdcdn.com/wp-content/uploads/2022/06/logo-1.png",
         "apiVersion": 1,
         "repositoryUrl": "https://github.com/mehdigm4life/mehdigm-stream",
-        "fileSize": 85857,
+        "fileSize": 66838,
         "status": 1,
         "language": "ar",
         "authors": [
@@ -63,7 +63,7 @@
             "Anime",
             "AnimeMovie"
         ],
-        "version": 17,
+        "version": 11,
         "internalName": "FaselHD",
         "url": "https://github.com/mehdigm4life/mehdigm-stream/raw/refs/heads/main/build/FaselHD.cs3",
         "name": "فاصل إعلاني (FaselHD)",
