@@ -256,6 +256,62 @@ class CimaNowLiveE2ETest {
     }
 
     @Test
+    fun testV15BinaryBootstrapBlobAndCoreXhrBridge() {
+        val coreUrl =
+            "/wp-content/themes/Cima%20Now%20New/core.php?action=kx&token=fixture&f=13&n=271&t=nonce"
+        val stage2 = """
+            (function(){
+                var x = new XMLHttpRequest();
+                x.open('GET', '$coreUrl', true);
+                x.onreadystatechange = function() {
+                    if (x.readyState === 4 && x.status === 200) {
+                        var k = JSON.parse(x.responseText);
+                        if (k.sid === 'fixture-session' && k.sh === 'fixture-share') {
+                            document.write('<html><body><div id="watch"><iframe src="" data-v15="master.m3u8"></iframe></div></body></html>');
+                        }
+                    }
+                };
+                x.send(null);
+                window.__cnBootFrameV15 = function(f) {
+                    var path = f.getAttribute('data-v15');
+                    if (path) f.src = 'https://media.example/v15/' + path;
+                };
+            })();
+        """.trimIndent() + "\n//" + "x".repeat(700)
+
+        // V15's bootstrap atob() payload is arbitrary binary. XOR with a high byte so decoding
+        // it as UTF-8 (instead of atob's Latin-1 semantics) would corrupt the captured JS.
+        val xorKey = 0xAA
+        val stage2Bytes = stage2.toByteArray(Charsets.UTF_8)
+        val encrypted = ByteArray(stage2Bytes.size) { i ->
+            (stage2Bytes[i].toInt() xor xorKey).toByte()
+        }
+        val payload = CimaNowCrypto.b64EncodeNoWrap(encrypted)
+        val bootCode = """
+            (function(){
+                var s = document.getElementById('k_v15fixture');
+                var bin = atob(s.getAttribute('data-payload'));
+                var plain = '';
+                for (var i = 0; i < bin.length; i++) plain += String.fromCharCode(bin.charCodeAt(i) ^ $xorKey);
+                URL.createObjectURL(new Blob([plain], {type:'text/javascript'}));
+            })();
+        """.trimIndent() + "\n//" + "b".repeat(700)
+        val rawHtml = """
+            <html><head><script id="k_v15fixture" data-payload="$payload">$bootCode</script></head><body></body></html>
+        """.trimIndent()
+
+        var interceptedCoreUrl = ""
+        val handle = CimaNowCrypto.unlockWatchingVault(rawHtml) { url ->
+            interceptedCoreUrl = url
+            """{"sid":"fixture-session","sh":"fixture-share","t":"fixture-ticket","exp":4102444800}"""
+        }
+
+        assertNotNull("Expected V15 binary bootstrap + blob URL capture to unlock", handle)
+        assertEquals(coreUrl, interceptedCoreUrl)
+        assertEquals("https://media.example/v15/master.m3u8", handle!!.decoded.initialEmbedUrl)
+    }
+
+    @Test
     fun testCloudStreamRuntimeInvariants() {
         // 1. `visualViewport` -> physical WebView px mapping across Portrait, Landscape (`GeneratorPlayer` 800x360), and 980px wide viewport
         val portraitPt = CimaNowGatewaySolver.computeViewTapPoint(

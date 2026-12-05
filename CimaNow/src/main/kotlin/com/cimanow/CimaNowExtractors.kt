@@ -19,6 +19,7 @@ import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.FormBody
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -50,6 +51,7 @@ import javax.crypto.spec.SecretKeySpec
  *  - UpnShare / Vidstack AES-128-CBC (`cimanow.upns.online/#<code>`)
  *  - Byse / Filemoon ECDSA P-256 + PoW + AES-256-GCM (`bysetayico.com/e/<code>`)
  *  - SaveFiles / StreamHLS (`streamhls.to/e/<code>`, `savefiles.com`)
+ *  - Forafile (`player.forafile.com/?data=...` -> `/api/resolve` JSON -> MP4/HLS/DASH)
  *  - VK Video (`vkvideo.ru/video_ext.php`, `vk.com/video_ext.php`)
  *  - Ok.ru (`ok.ru/videoembed/<id>`)
  *  - Uqload (`uqload.is` / `.cx` / `.vc` / `.net`)
@@ -111,6 +113,17 @@ object CimaNowExtractors {
         val referer: String,
         val qualityHint: Int?,
         val labelHint: String,
+    )
+
+    internal data class ForafileRequestInfo(
+        val resolverUrl: String,
+        val playerPageUrl: String,
+        val origin: String,
+    )
+
+    internal data class ForafileSource(
+        val url: String,
+        val qualityLabel: String,
     )
 
     private data class UnlockedSources(
@@ -247,7 +260,50 @@ object CimaNowExtractors {
             rawHtmlHolder[0] = watchHtml
         }
 
-        val vault = CimaNowCrypto.unlockWatchingVault(watchHtml) ?: run {
+        var coreHandshakeRequested = false
+        val vault = CimaNowCrypto.unlockWatchingVault(watchHtml) { coreUrl ->
+            val watchUrl = CimaNowNetwork.encodeUrl(mintedUrl).toHttpUrlOrNull()
+                ?: return@unlockWatchingVault null
+            val resolvedCoreUrl = runCatching {
+                URI(watchUrl.toString()).resolve(coreUrl.trim()).toString()
+            }.getOrDefault(coreUrl)
+            val requestUrl = CimaNowNetwork.encodeUrl(resolvedCoreUrl).toHttpUrlOrNull()
+                ?: return@unlockWatchingVault null
+
+            // The V15 page's `_kxThenRender()` uses a relative `_coreU` and makes one same-origin
+            // GET to core.php?action=kx before its AES-GCM vault can be rendered. Resolve it
+            // against the minted watching URL, reuse that page's cookie/IP session, and allow
+            // only this narrow bootstrap request; tab switches are handled below after Rhino has
+            // extracted the decrypted tabs/token.
+            if (!requestUrl.isHttps || !watchUrl.isHttps ||
+                requestUrl.host != watchUrl.host || requestUrl.port != watchUrl.port ||
+                requestUrl.username.isNotEmpty() || requestUrl.password.isNotEmpty() ||
+                !requestUrl.encodedPath.equals(
+                    "/wp-content/themes/Cima%20Now%20New/core.php",
+                    ignoreCase = true,
+                ) ||
+                requestUrl.queryParameter("action") != "kx"
+            ) {
+                return@unlockWatchingVault null
+            }
+            for (name in listOf("token", "f", "n", "t")) {
+                if (requestUrl.queryParameter(name).isNullOrBlank()) return@unlockWatchingVault null
+            }
+            if (coreHandshakeRequested) return@unlockWatchingVault null
+            coreHandshakeRequested = true
+
+            val response = session.getNoRedirect(
+                url = requestUrl.toString(),
+                referer = mintedUrl,
+                extraHeaders = mapOf("Accept" to "*/*"),
+            ) ?: return@unlockWatchingVault null
+            if (response.code !in 200..299) return@unlockWatchingVault null
+            val handshake = CimaNowCrypto.safeJsonObject(response.body) ?: return@unlockWatchingVault null
+            if (handshake.optString("sh").isBlank() || handshake.optString("sid").isBlank()) {
+                return@unlockWatchingVault null
+            }
+            response.body.trimStart('\uFEFF')
+        } ?: run {
             debugLogger?.invoke("[$pTag] unlockWatchingVault null (watchLen=${watchHtml.length})")
             return null
         }
@@ -410,9 +466,126 @@ object CimaNowExtractors {
         if ((h.contains("forafile.") || h.contains("frdl.") || h.contains("fr.cimanow")) &&
             !path.contains("embed-")
         ) {
-            return true
+            // Forafile's interactive landing/download pages may require a user-solved reCAPTCHA,
+            // but its dedicated player endpoint is a JSON resolver used for playable video links.
+            // Do not discard that resolver page before the Forafile extractor can query /api/resolve.
+            val isForafilePlayer = h == "player.forafile.com" || h.endsWith(".player.forafile.com")
+            if (!isForafilePlayer) return true
         }
         return false
+    }
+
+    internal fun forafileRequestInfo(url: String): ForafileRequestInfo? {
+        val parsed = CimaNowNetwork.encodeUrl(url).toHttpUrlOrNull() ?: return null
+        val host = parsed.host.lowercase()
+        if (host != "player.forafile.com" && !host.endsWith(".player.forafile.com")) return null
+
+        val path = parsed.encodedPath.trimEnd('/').ifBlank { "/" }
+        val isResolver = path.equals("/api/resolve", ignoreCase = true)
+        val data = parsed.queryParameter("data")
+        if (!isResolver && data.isNullOrBlank()) return null
+
+        val resolverUrl = if (isResolver) {
+            parsed.toString()
+        } else {
+            parsed.newBuilder()
+                .encodedPath("/api/resolve")
+                .query(null)
+                .addQueryParameter("data", requireNotNull(data))
+                .build()
+                .toString()
+        }
+        val playerPageUrl = if (isResolver) {
+            parsed.newBuilder()
+                .encodedPath("/")
+                .query(null)
+                .apply { data?.let { addQueryParameter("data", it) } }
+                .build()
+                .toString()
+        } else {
+            parsed.toString()
+        }
+
+        return ForafileRequestInfo(resolverUrl, playerPageUrl, originOf(parsed.toString()))
+    }
+
+    internal fun parseForafileSources(response: JSONObject): List<ForafileSource> {
+        val payload = response.optJSONObject("data") ?: response
+        val defaultLabel = listOf(payload.optString("name"), payload.optString("filename"))
+            .map { it.trim() }
+            .filter { it.isNotEmpty() && !it.equals("null", ignoreCase = true) }
+            .joinToString(" ")
+        val sources = LinkedHashMap<String, ForafileSource>()
+        val mediaFields = setOf("url", "file", "src", "source", "link")
+        val metadataFields = setOf("name", "filename", "quality", "label", "height", "resolution")
+
+        fun addSource(rawValue: String, qualityLabel: String) {
+            val raw = rawValue.trim()
+            if (raw.isEmpty() || raw.equals("null", ignoreCase = true)) return
+            val resolved = resolveRelativeUrl(raw, "https://player.forafile.com")
+                ?: runCatching { URI("https://player.forafile.com/").resolve(raw).toString() }.getOrNull()
+                ?: return
+            if (!resolved.startsWith("http://", ignoreCase = true) &&
+                !resolved.startsWith("https://", ignoreCase = true)
+            ) return
+
+            val label = qualityLabel.ifBlank { defaultLabel }
+            val existing = sources[resolved]
+            if (existing == null || existing.qualityLabel.isBlank()) {
+                sources[resolved] = ForafileSource(resolved, label)
+            }
+        }
+
+        fun labelFromObject(obj: JSONObject, inherited: String): String {
+            val own = listOf("quality", "label", "height", "resolution", "name")
+                .asSequence()
+                .map { obj.optString(it).trim() }
+                .firstOrNull { it.isNotEmpty() && !it.equals("null", ignoreCase = true) }
+                .orEmpty()
+            return listOf(inherited, own).filter { it.isNotBlank() }.joinToString(" ")
+        }
+
+        fun looksLikeQualityLabel(value: String): Boolean =
+            Regex("""(?i)(?:\d{3,4}\s*p?|4k|fhd|uhd|hd|sd)""").containsMatchIn(value)
+
+        fun walk(value: Any?, inheritedLabel: String, depth: Int) {
+            if (depth > 8 || value == null || value === JSONObject.NULL) return
+            when (value) {
+                is String -> {
+                    val raw = value.trim()
+                    if (raw.startsWith("http://", true) || raw.startsWith("https://", true) ||
+                        raw.startsWith("//") || raw.startsWith("/")
+                    ) addSource(raw, inheritedLabel)
+                }
+                is JSONObject -> {
+                    val label = labelFromObject(value, inheritedLabel)
+                    for (field in mediaFields) {
+                        if (value.has(field)) walk(value.opt(field), label, depth + 1)
+                    }
+                    val keys = value.keys()
+                    while (keys.hasNext()) {
+                        val key = keys.next()
+                        val normalizedKey = key.lowercase()
+                        if (normalizedKey in mediaFields || normalizedKey in metadataFields) continue
+                        val childLabel = if (looksLikeQualityLabel(key)) {
+                            listOf(label, key).filter { it.isNotBlank() }.joinToString(" ")
+                        } else {
+                            label
+                        }
+                        walk(value.opt(key), childLabel, depth + 1)
+                    }
+                }
+                is JSONArray -> {
+                    for (index in 0 until value.length()) {
+                        walk(value.opt(index), inheritedLabel, depth + 1)
+                    }
+                }
+            }
+        }
+
+        payload.opt("qualities")?.let { walk(it, "", 0) }
+        payload.opt("url")?.let { walk(it, defaultLabel, 0) }
+        return sources.values.toList()
     }
 
     private fun canonicalTaskKey(url: String): String {
@@ -494,12 +667,22 @@ object CimaNowExtractors {
                     extractSaveFiles(url, task.referer, task.qualityHint, countingCallback)
                 }
 
-                // 8. VidGuard (`vid-guard.com`, `vgfplay.com`, `listeamed.net`, `bembed.net`, `embedv.net`)
+                // 8. Forafile player pages resolve to direct media through `/api/resolve?data=...`.
+                host == "player.forafile.com" || host.endsWith(".player.forafile.com") -> {
+                    extractForafile(
+                        url,
+                        task.qualityHint,
+                        task.labelHint,
+                        countingCallback,
+                    )
+                }
+
+                // 9. VidGuard (`vid-guard.com`, `vgfplay.com`, `listeamed.net`, `bembed.net`, `embedv.net`)
                 isVidGuardHost(host) -> {
                     extractVidGuard(url, task.referer, countingCallback)
                 }
 
-                // 9. Uqload & Packer / JWPlayer / VideoJS HTML Embeds
+                // 10. Uqload & Packer / JWPlayer / VideoJS HTML Embeds
                 else -> {
                     extractPackerAndHtmlEmbed(url, prettyProviderName(host), task.referer, subtitleCallback, countingCallback)
                 }
@@ -1427,7 +1610,76 @@ object CimaNowExtractors {
         }
     }
 
-    // ── Host 9: VidGuard (`vid-guard.com`, `vgfplay.com`, `listeamed.net`, `embedv.net`) ───
+    // ── Host 9: Forafile player resolver (`player.forafile.com/api/resolve`) ────────
+
+    private suspend fun extractForafile(
+        url: String,
+        qualityHint: Int?,
+        labelHint: String,
+        callback: (ExtractorLink) -> Unit,
+    ) = withContext(Dispatchers.IO) {
+        val requestInfo = forafileRequestInfo(url) ?: return@withContext
+        val response = runCatching {
+            val request = Request.Builder()
+                .url(CimaNowNetwork.encodeUrl(requestInfo.resolverUrl))
+                .header("User-Agent", DESKTOP_UA)
+                .header("Accept", "application/json")
+                .header("Referer", CimaNowNetwork.encodeUrl(requestInfo.playerPageUrl))
+                .build()
+            CimaNowNetwork.directNoProxyClient.newCall(request).execute().use { result ->
+                if (result.isSuccessful) CimaNowCrypto.safeJsonObject(result.body?.string()) else null
+            }
+        }.getOrNull() ?: return@withContext
+
+        val sources = parseForafileSources(response)
+        if (sources.isEmpty()) return@withContext
+
+        val headers = playerHeaders(
+            mapOf(
+                "User-Agent" to DESKTOP_UA,
+                "Referer" to requestInfo.playerPageUrl,
+                "Origin" to requestInfo.origin,
+            ),
+        )
+        for (source in sources) {
+            val detectedQuality = detectQualityInt("${source.qualityLabel} ${source.url}")
+            val quality = detectedQuality.takeIf { it != Qualities.Unknown.value }
+                ?: qualityHint
+                ?: detectQualityInt(labelHint)
+            when {
+                source.url.contains(".m3u8", ignoreCase = true) -> {
+                    emitHlsVariantsOrMaster(
+                        "Forafile",
+                        source.url,
+                        requestInfo.playerPageUrl,
+                        headers,
+                        quality,
+                        callback,
+                    )
+                }
+                source.url.substringBefore('?').substringBefore('#').endsWith(".mpd", ignoreCase = true) -> {
+                    callback(
+                        newExtractorLink("Forafile", "Forafile [DASH]", source.url, ExtractorLinkType.DASH) {
+                            this.referer = requestInfo.playerPageUrl
+                            this.quality = quality
+                            this.headers = headers
+                        },
+                    )
+                }
+                else -> {
+                    callback(
+                        newExtractorLink("Forafile", "Forafile [MP4]", source.url, ExtractorLinkType.VIDEO) {
+                            this.referer = requestInfo.playerPageUrl
+                            this.quality = quality
+                            this.headers = headers
+                        },
+                    )
+                }
+            }
+        }
+    }
+
+    // ── Host 10: VidGuard (`vid-guard.com`, `vgfplay.com`, `listeamed.net`, `embedv.net`) ───
 
     private suspend fun extractVidGuard(
         url: String,
@@ -1521,7 +1773,7 @@ object CimaNowExtractors {
         }.getOrDefault(rawUrl)
     }
 
-    // ── Host 10: Uqload + Generic P.A.C.K.E.R. & HTML Video Extractor ────────
+    // ── Host 11: Uqload + Generic P.A.C.K.E.R. & HTML Video Extractor ────────
 
     private suspend fun extractPackerAndHtmlEmbed(
         url: String,
