@@ -63,6 +63,43 @@ class AnimeBlkomParserTest {
     }
 
     @Test
+    fun doesNotTreatAnIsolatedCloudflare503AsProofThatClearanceWasRejected() {
+        val statusPage = "Service unavailable"
+
+        assertTrue(
+            AnimeBlkomParser.isCloudflareChallenge(
+                code = 503,
+                body = statusPage,
+                serverHeader = "cloudflare",
+                cfRayHeader = "test-ray-id",
+            ),
+        )
+        assertFalse(
+            AnimeBlkomParser.isDefinitiveCloudflareChallenge(
+                code = 503,
+                body = statusPage,
+                serverHeader = "cloudflare",
+                cfRayHeader = "test-ray-id",
+            ),
+        )
+        assertTrue(
+            AnimeBlkomParser.isDefinitiveCloudflareChallenge(
+                code = 503,
+                body = "<html><title>Just a moment...</title><div id='challenge-platform'></div></html>",
+                serverHeader = "cloudflare",
+                cfRayHeader = "test-ray-id",
+            ),
+        )
+        assertTrue(
+            AnimeBlkomParser.isDefinitiveCloudflareChallenge(
+                code = 503,
+                body = "Service unavailable",
+                cfMitigatedHeader = "challenge",
+            ),
+        )
+    }
+
+    @Test
     fun acceptsARealSitePageEvenIfItsHtmlContainsCloudflareScriptMarkers() {
         val html = """
             <html>
