@@ -1291,7 +1291,7 @@ class AnimeBlkom(private val context: Context) : MainAPI() {
                         diagnostics,
                         source?.host ?: "unknown",
                     )
-                } else if (initialClearance != null) {
+                } else if (AnimeBlkomCookieSession.clearanceValue(response.requestCookieHeader) != null) {
                     diagnostics?.info(
                         "challenge.session.rejection_unconfirmed",
                         "clearance_sent" to true,
