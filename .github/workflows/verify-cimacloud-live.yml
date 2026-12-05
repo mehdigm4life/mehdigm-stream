@@ -18,6 +18,11 @@ on:
         required: false
         default: "27295"
         type: string
+  push:
+    paths:
+      - ".github/workflows/verify-cimacloud-live.yml"
+      - "scripts/cimacloud-live-smoke.mjs"
+
 permissions:
   contents: read
 

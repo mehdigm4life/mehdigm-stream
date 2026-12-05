@@ -2,6 +2,12 @@ name: Build TopCinema Plugin
 
 on:
   workflow_dispatch:
+  push:
+    paths:
+      - 'TopCinema/**'
+      - 'plugins.json'
+      - '.github/workflows/build-topcinema.yml'
+
 permissions:
   contents: write
 

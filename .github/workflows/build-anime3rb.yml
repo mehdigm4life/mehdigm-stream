@@ -2,6 +2,16 @@ name: Build Anime3rb Plugin
 
 on:
   workflow_dispatch:
+  push:
+    paths:
+      - 'Anime3rb/**'
+      - 'plugins.json'
+      - 'build.gradle.kts'
+      - 'settings.gradle.kts'
+      - 'gradle/**'
+      - 'gradlew'
+      - '.github/workflows/build-anime3rb.yml'
+
 permissions:
   contents: write
   checks: write
