@@ -283,6 +283,44 @@ class CloudflareChallengeDetectionTest {
     }
 
     @Test
+    fun waitsForWebViewProgressAndQuietDomBeforeClosing() {
+        var nowMs = 0L
+        val progress = ManualVerificationProgress(
+            challengeUrl = "https://faselhd.example/",
+            minimumSettleMs = 3_000L,
+            stablePageMs = 1_000L,
+            networkIdleMs = 1_000L,
+            domQuietMsRequired = 1_000L,
+            clockMs = { nowMs },
+        )
+        progress.requestConfirmation()
+
+        assertFalse(
+            progress.observePage(
+                pageUrl = "https://faselhd.example/",
+                isReady = true,
+                challengeActive = false,
+                webViewProgress = 75,
+                nowMs = nowMs,
+            ),
+        )
+        nowMs = 1_000L
+        assertFalse(
+            progress.observePage(
+                pageUrl = "https://faselhd.example/",
+                isReady = true,
+                challengeActive = false,
+                domQuietForMs = 500L,
+                nowMs = nowMs,
+            ),
+        )
+        nowMs = 2_000L
+        assertFalse(progress.observePage("https://faselhd.example/", isReady = true, challengeActive = false, nowMs = nowMs))
+        nowMs = 3_000L
+        assertTrue(progress.observePage("https://faselhd.example/", isReady = true, challengeActive = false, nowMs = nowMs))
+    }
+
+    @Test
     fun keepsMonitoringUntilCloudflareChallengeDisappears() {
         var nowMs = 0L
         val challengeUrl = "https://faselhd.example/"
