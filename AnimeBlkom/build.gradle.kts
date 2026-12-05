@@ -3,7 +3,7 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
-version = 10
+version = 11
 
 cloudstream {
     description = "أنمي بالكوم (AnimeBlkom) — تصفح الأنمي ومتابعة الحلقات ومصادر المشاهدة والتنزيل الظاهرة في الموقع."

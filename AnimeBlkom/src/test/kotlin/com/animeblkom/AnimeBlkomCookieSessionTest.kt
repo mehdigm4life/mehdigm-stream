@@ -24,6 +24,32 @@ class AnimeBlkomCookieSessionTest {
         assertEquals("https://blkom.com", session?.siteOrigin)
         assertEquals("clearance==", AnimeBlkomCookieSession.clearanceValue(session?.cookieHeader))
         assertEquals("value=with=equals", AnimeBlkomCookieSession.parseCookieHeader("token=value=with=equals").single().value)
+        assertEquals(
+            "cf_clearance=clearance; Domain=.blkom.com; Path=/; Secure; HttpOnly",
+            AnimeBlkomCookiePair("cf_clearance", "clearance").asSetCookieHeader("blkom.com"),
+        )
+    }
+
+    @Test
+    fun extractsSetCookiePairsWithoutAttributesAndRemovesRejectedCloudflareCookies() {
+        val setCookies = listOf(
+            "cf_clearance=fresh=token; Path=/; Secure; HttpOnly; SameSite=None",
+            "__cf_bm=bot-cookie; Expires=Wed, 21 Oct 2030 07:28:00 GMT; Path=/",
+            "site_pref=dark; Path=/; SameSite=Lax",
+        )
+
+        assertEquals(
+            "cf_clearance=fresh=token; __cf_bm=bot-cookie; site_pref=dark",
+            AnimeBlkomCookieSession.cookieHeaderFromSetCookieHeaders(setCookies),
+        )
+        assertEquals(
+            listOf("cf_clearance", "__cf_bm"),
+            AnimeBlkomCookieSession.cloudflareCookieNames("cf_clearance=old; __cf_bm=bot-cookie; session=site"),
+        )
+        assertEquals(
+            "session=site",
+            AnimeBlkomCookieSession.removeCloudflareCookies("cf_clearance=old; __cf_bm=bot-cookie; session=site"),
+        )
     }
 
     @Test
