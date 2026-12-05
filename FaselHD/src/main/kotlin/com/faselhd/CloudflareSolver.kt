@@ -30,7 +30,8 @@ import kotlin.coroutines.resume
 
 /**
  * Shows a normal, interactive WebView when FaselHD requires a Cloudflare check.
- * The user completes any challenge themselves and explicitly confirms the resulting site page.
+ * The user completes any challenge themselves and explicitly confirms the resulting site page;
+ * no challenge interaction is simulated by the extension.
  */
 object CloudflareSolver {
     private const val MAX_WAIT_MS = 180_000L
