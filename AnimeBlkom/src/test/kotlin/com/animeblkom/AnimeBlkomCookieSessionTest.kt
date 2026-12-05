@@ -50,6 +50,60 @@ class AnimeBlkomCookieSessionTest {
             "session=site",
             AnimeBlkomCookieSession.removeCloudflareCookies("cf_clearance=old; __cf_bm=bot-cookie; session=site"),
         )
+        assertEquals(
+            "cf_clearance=newer; __cf_bm=rotated; session=site",
+            AnimeBlkomCookieSession.removeMatchingCloudflareCookies(
+                "cf_clearance=newer; __cf_bm=rotated; session=site",
+                "cf_clearance=old; __cf_bm=bot-cookie; session=site",
+            ),
+        )
+        assertEquals(
+            "session=site",
+            AnimeBlkomCookieSession.removeMatchingCloudflareCookies(
+                "cf_clearance=old; __cf_bm=bot-cookie; session=site",
+                "cf_clearance=old; __cf_bm=bot-cookie",
+            ),
+        )
+    }
+
+    @Test
+    fun requiresTwoExplicitRejectionsOfTheSameClearanceBeforeInvalidatingIt() {
+        val first = "cf_clearance=token-a; __cf_bm=bot-a"
+        val sameClearance = "cf_clearance=token-a; __cf_bm=bot-b"
+        val rotatedClearance = "cf_clearance=token-b; __cf_bm=bot-b"
+
+        assertFalse(
+            AnimeBlkomCookieSession.isConfirmedClearanceRejection(
+                first,
+                sameClearance,
+                firstWasDefinitiveChallenge = true,
+                confirmationWasDefinitiveChallenge = false,
+            ),
+        )
+        assertTrue(
+            AnimeBlkomCookieSession.isConfirmedClearanceRejection(
+                first,
+                sameClearance,
+                firstWasDefinitiveChallenge = true,
+                confirmationWasDefinitiveChallenge = true,
+            ),
+        )
+        assertFalse(
+            AnimeBlkomCookieSession.isConfirmedClearanceRejection(
+                first,
+                rotatedClearance,
+                firstWasDefinitiveChallenge = true,
+                confirmationWasDefinitiveChallenge = true,
+            ),
+        )
+        assertFalse(
+            AnimeBlkomCookieSession.isConfirmedClearanceRejection(
+                null,
+                sameClearance,
+                firstWasDefinitiveChallenge = true,
+                confirmationWasDefinitiveChallenge = true,
+            ),
+        )
     }
 
     @Test

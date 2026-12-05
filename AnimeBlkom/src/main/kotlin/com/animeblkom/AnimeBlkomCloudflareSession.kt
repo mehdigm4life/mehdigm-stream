@@ -72,10 +72,26 @@ internal object AnimeBlkomCookieSession {
         .filter { isCloudflareCookie(it.name) }
         .map { it.name }
 
+    fun isCloudflareCookieName(name: String): Boolean = isCloudflareCookie(name)
+
     fun removeCloudflareCookies(header: String?): String? = parseCookieHeader(header)
         .filterNot { isCloudflareCookie(it.name) }
         .joinToString("; ") { "${it.name}=${it.value}" }
         .takeIf(String::isNotBlank)
+
+    /** Removes only the exact Cloudflare cookie values observed in a confirmed rejected request. */
+    fun removeMatchingCloudflareCookies(header: String?, rejectedHeader: String?): String? {
+        val rejectedByName = parseCookieHeader(rejectedHeader)
+            .filter { isCloudflareCookie(it.name) }
+            .associateBy { it.name.lowercase() }
+        return parseCookieHeader(header)
+            .filterNot { current ->
+                isCloudflareCookie(current.name) &&
+                    rejectedByName[current.name.lowercase()]?.value == current.value
+            }
+            .joinToString("; ") { "${it.name}=${it.value}" }
+            .takeIf(String::isNotBlank)
+    }
 
     fun cloudflareCookieHeader(header: String?): String? {
         val cloudflareCookies = parseCookieHeader(header).filter { isCloudflareCookie(it.name) }
@@ -97,6 +113,17 @@ internal object AnimeBlkomCookieSession {
     fun clearanceValue(header: String?): String? = parseCookieHeader(header)
         .firstOrNull { it.name.equals("cf_clearance", ignoreCase = true) }
         ?.value
+
+    fun isConfirmedClearanceRejection(
+        firstRequestCookies: String?,
+        confirmedRequestCookies: String?,
+        firstWasDefinitiveChallenge: Boolean,
+        confirmationWasDefinitiveChallenge: Boolean,
+    ): Boolean {
+        if (!firstWasDefinitiveChallenge || !confirmationWasDefinitiveChallenge) return false
+        val firstClearance = clearanceValue(firstRequestCookies) ?: return false
+        return firstClearance == clearanceValue(confirmedRequestCookies)
+    }
 
     fun normalizeOrigin(rawUrl: String?): String? {
         val value = rawUrl?.trim()?.takeIf { it.isNotBlank() } ?: return null
