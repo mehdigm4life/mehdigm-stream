@@ -249,6 +249,8 @@ class CimaNowLiveE2ETest {
         assertFalse(probeDuringCd.contains("removeAttribute('hidden')"))
         val probeAfterCountdown = CimaNowGatewaySolver.buildReadOnlyGatewayProbeJs(countdownElapsed = true)
         assertTrue(probeAfterCountdown.contains("var timedReady = true && countdownDone"))
+        assertTrue(probeAfterCountdown.contains("bodyLower.indexOf('sorry, you have been blocked')"))
+        assertTrue(probeAfterCountdown.contains("bodyLower.indexOf('unable to access freex2line')"))
         assertFalse(probeAfterCountdown.contains("hAttr !== 'javascript:void(0);'"))
         assertFalse(probeAfterCountdown.contains("return 'TS:'"))
         val wafDetectionIndex = probeAfterCountdown.indexOf("return 'ERR:WAF';")
