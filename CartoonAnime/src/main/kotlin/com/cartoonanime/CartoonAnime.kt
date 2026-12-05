@@ -2,6 +2,7 @@ package com.cartoonanime
 
 import android.content.Context
 import android.os.Build
+import android.os.SystemClock
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
@@ -10,8 +11,10 @@ import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.Qualities
 import com.lagradost.cloudstream3.utils.newExtractorLink
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.sync.Mutex
 import okhttp3.FormBody
+import okhttp3.Response as OkHttpResponse
 import okio.Buffer
 import org.json.JSONArray
 import org.json.JSONObject
@@ -83,6 +86,22 @@ class CartoonAnime(private val appContext: Context) : MainAPI() {
     @Volatile private var sessionPrivateKey: PrivateKey? = null
     @Volatile private var sessionIid: String? = null
 
+    init {
+        CartoonAnimeDiagnosticSession("provider_init").info(
+            "provider_initialized",
+            "api_route" to CartoonAnimeDiagnosticSession.safeRoute(apiBase),
+            "app_protocol_version" to appVersion,
+            "plugin_version" to "5",
+            "android_sdk" to Build.VERSION.SDK_INT,
+            "android_release" to Build.VERSION.RELEASE,
+            "security_patch" to if (Build.VERSION.SDK_INT >= 23) Build.VERSION.SECURITY_PATCH else "unsupported",
+            "manufacturer" to Build.MANUFACTURER,
+            "model" to Build.MODEL,
+            "abi" to Build.SUPPORTED_ABIS.firstOrNull().orEmpty(),
+            "application_package" to appContext.packageName,
+        )
+    }
+
     // ---------------------------------------------------------------
     // HMAC / session
     // ---------------------------------------------------------------
@@ -126,23 +145,73 @@ class CartoonAnime(private val appContext: Context) : MainAPI() {
         )
     }
 
-    private suspend fun postJsonRaw(path: String, body: Any): String {
+    private fun payloadKeys(body: Any): String = when (body) {
+        is Map<*, *> -> body.keys.mapNotNull { it?.toString() }.sorted().joinToString(",")
+        else -> body.javaClass.simpleName.ifBlank { "unknown" }
+    }
+
+    private fun safeResponseHeaders(response: OkHttpResponse): Map<String, String> = buildMap {
+        response.header("Server")?.takeIf { it.isNotBlank() }?.let { put("server", it) }
+        response.header("Retry-After")?.takeIf { it.isNotBlank() }?.let { put("retry_after", it) }
+        response.header("Content-Type")?.takeIf { it.isNotBlank() }?.let { put("content_type", it) }
+        response.headers.names().takeIf { it.isNotEmpty() }
+            ?.let { put("header_names", it.sorted().joinToString(",")) }
+    }
+
+    private suspend fun postJsonRaw(
+        path: String,
+        body: Any,
+        diagnostics: CartoonAnimeDiagnosticSession,
+    ): String {
+        val url = apiBase + path
         var last: Exception? = null
-        repeat(3) {
+        for (attempt in 1..3) {
+            val startedAt = SystemClock.elapsedRealtime()
+            diagnostics.info(
+                "http_request_started",
+                "method" to "POST",
+                "route" to url,
+                "query_keys" to CartoonAnimeDiagnosticSession.queryKeys(url),
+                "attempt" to attempt,
+                "timeout_seconds" to 45,
+                "payload_keys" to payloadKeys(body),
+            )
             try {
                 val resp = app.post(
-                    apiBase + path,
+                    url,
                     json = body,
                     headers = bootstrapHeaders(),
                     timeout = 45
                 )
-                if (resp.code in 200..299) return resp.text
-                last = IllegalStateException("HTTP ${resp.code}: ${resp.text.take(240)}")
-            } catch (e: Exception) {
-                last = e
+                val responseBody = resp.text
+                diagnostics.response(
+                    method = "POST",
+                    route = url,
+                    status = resp.code,
+                    elapsedMs = SystemClock.elapsedRealtime() - startedAt,
+                    body = responseBody,
+                    contentType = resp.okhttpResponse.header("Content-Type"),
+                    headers = safeResponseHeaders(resp.okhttpResponse),
+                )
+                if (resp.code in 200..299) return responseBody
+                last = IllegalStateException(
+                    "HTTP ${resp.code} from ${CartoonAnimeDiagnosticSession.safeRoute(url)}"
+                )
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                diagnostics.exception(
+                    "http_request_exception",
+                    error,
+                    "method" to "POST",
+                    "route" to url,
+                    "attempt" to attempt,
+                    "elapsed_ms" to (SystemClock.elapsedRealtime() - startedAt),
+                )
+                last = error
             }
         }
-        throw last ?: IllegalStateException("request failed: $path")
+        throw last ?: IllegalStateException("request failed: ${CartoonAnimeDiagnosticSession.safeRoute(url)}")
     }
 
     private data class AttestationMaterial(
@@ -152,25 +221,29 @@ class CartoonAnime(private val appContext: Context) : MainAPI() {
         val strongBoxCertificate: String? = null
     )
 
-    private fun deleteSessionSigningKey() {
+    private fun deleteSessionSigningKey(diagnostics: CartoonAnimeDiagnosticSession) {
         sessionPrivateKey = null
         try {
-            KeyStore.getInstance("AndroidKeyStore").apply {
-                load(null)
-                if (containsAlias(sessionKeyAlias)) deleteEntry(sessionKeyAlias)
-            }
-        } catch (_: Exception) {
-            // KeyStore may be unavailable on older or non-standard Android runtimes.
+            val keyStore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+            val existed = keyStore.containsAlias(sessionKeyAlias)
+            if (existed) keyStore.deleteEntry(sessionKeyAlias)
+            diagnostics.info("session_key_cleared", "alias_existed" to existed)
+        } catch (error: Exception) {
+            diagnostics.exception("session_key_clear_failed", error, "sdk" to Build.VERSION.SDK_INT)
         }
     }
 
     /** Create the same challenge-bound EC key and X.509 chain used by V27. */
-    private fun generateAttestationChain(challenge: ByteArray, includeDeviceProperties: Boolean): List<String> {
+    private fun generateAttestationChain(
+        challenge: ByteArray,
+        includeDeviceProperties: Boolean,
+        diagnostics: CartoonAnimeDiagnosticSession,
+    ): List<String> {
         if (Build.VERSION.SDK_INT < 24) {
             throw UnsupportedOperationException("Android Key Attestation requires API 24+")
         }
 
-        deleteSessionSigningKey()
+        deleteSessionSigningKey(diagnostics)
         val spec = KeyGenParameterSpec.Builder(sessionKeyAlias, KeyProperties.PURPOSE_SIGN)
             .setAlgorithmParameterSpec(ECGenParameterSpec("secp256r1"))
             .setDigests(KeyProperties.DIGEST_SHA256)
@@ -189,22 +262,42 @@ class CartoonAnime(private val appContext: Context) : MainAPI() {
             ?: throw IllegalStateException("AndroidKeyStore returned an empty attestation chain")
         sessionPrivateKey = keyStore.getKey(sessionKeyAlias, null) as? PrivateKey
             ?: throw IllegalStateException("AndroidKeyStore did not return the session private key")
-        return certificates.map { Base64.encodeToString(it.encoded, Base64.NO_WRAP) }
+        val chain = certificates.map { Base64.encodeToString(it.encoded, Base64.NO_WRAP) }
+        diagnostics.info(
+            "attestation_key_created",
+            "device_properties_included" to includeDeviceProperties,
+            "certificate_count" to chain.size,
+            "certificate_bytes" to certificates.sumOf { it.encoded.size },
+            "private_key_available" to (sessionPrivateKey != null),
+            "sdk" to Build.VERSION.SDK_INT,
+        )
+        return chain
     }
 
     /** V27 optionally includes the second certificate from a StrongBox-backed probe key. */
-    private fun makeStrongBoxCertificate(challenge: ByteArray): String? {
-        if (Build.VERSION.SDK_INT < 28) return null
+    private fun makeStrongBoxCertificate(
+        challenge: ByteArray,
+        diagnostics: CartoonAnimeDiagnosticSession,
+    ): String? {
+        if (Build.VERSION.SDK_INT < 28) {
+            diagnostics.info("strongbox_probe_skipped", "reason" to "sdk_below_28")
+            return null
+        }
         val supported = try {
             appContext.packageManager.hasSystemFeature("android.hardware.strongbox_keystore")
-        } catch (_: Exception) {
+        } catch (error: Exception) {
+            diagnostics.exception("strongbox_feature_check_failed", error)
             false
         }
-        if (!supported) return null
+        if (!supported) {
+            diagnostics.info("strongbox_probe_skipped", "reason" to "feature_not_available")
+            return null
+        }
 
         val keyStore = try {
             KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-        } catch (_: Exception) {
+        } catch (error: Exception) {
+            diagnostics.exception("strongbox_keystore_unavailable", error)
             return null
         }
         return try {
@@ -218,61 +311,95 @@ class CartoonAnime(private val appContext: Context) : MainAPI() {
             KeyPairGenerator.getInstance(KeyProperties.KEY_ALGORITHM_EC, "AndroidKeyStore").apply {
                 initialize(spec)
             }.generateKeyPair()
-            keyStore.getCertificateChain(strongBoxProbeAlias)
+            val certificate = keyStore.getCertificateChain(strongBoxProbeAlias)
                 ?.getOrNull(1)
                 ?.encoded
                 ?.let { Base64.encodeToString(it, Base64.NO_WRAP) }
-        } catch (_: Exception) {
+            diagnostics.info(
+                "strongbox_probe_completed",
+                "certificate_present" to !certificate.isNullOrBlank(),
+            )
+            certificate
+        } catch (error: Exception) {
+            diagnostics.exception("strongbox_probe_failed", error, "sdk" to Build.VERSION.SDK_INT)
             null
         } finally {
             try {
                 if (keyStore.containsAlias(strongBoxProbeAlias)) keyStore.deleteEntry(strongBoxProbeAlias)
-            } catch (_: Exception) {
+            } catch (error: Exception) {
+                diagnostics.exception("strongbox_probe_cleanup_failed", error)
             }
         }
     }
 
-    private fun makeAttestationMaterial(challenge: String): AttestationMaterial {
+    private fun makeAttestationMaterial(
+        challenge: String,
+        diagnostics: CartoonAnimeDiagnosticSession,
+    ): AttestationMaterial {
         if (Build.VERSION.SDK_INT < 24) {
-            deleteSessionSigningKey()
+            diagnostics.warn("attestation_unsupported", "sdk" to Build.VERSION.SDK_INT)
+            deleteSessionSigningKey(diagnostics)
             return AttestationMaterial(emptyList(), 0, "UnsupportedOperationException")
         }
 
-        val challengeBytes = Base64.decode(challenge, Base64.DEFAULT)
+        val challengeBytes = try {
+            Base64.decode(challenge, Base64.DEFAULT)
+        } catch (error: Exception) {
+            diagnostics.exception("attestation_challenge_decode_failed", error, "challenge_length" to challenge.length)
+            throw error
+        }
         if (Build.VERSION.SDK_INT >= 31) {
             try {
+                val chain = generateAttestationChain(
+                    challengeBytes,
+                    includeDeviceProperties = true,
+                    diagnostics = diagnostics,
+                )
                 return AttestationMaterial(
-                    generateAttestationChain(challengeBytes, includeDeviceProperties = true),
+                    chain,
                     ids = 1,
                     unsupported = null,
-                    strongBoxCertificate = makeStrongBoxCertificate(challengeBytes)
+                    strongBoxCertificate = makeStrongBoxCertificate(challengeBytes, diagnostics)
                 )
-            } catch (_: Exception) {
+            } catch (error: Exception) {
+                diagnostics.exception("attestation_retry_without_device_properties", error)
                 // V27 retries without device-properties attestation when the device rejects it.
             }
             try {
+                val chain = generateAttestationChain(
+                    challengeBytes,
+                    includeDeviceProperties = false,
+                    diagnostics = diagnostics,
+                )
                 return AttestationMaterial(
-                    generateAttestationChain(challengeBytes, includeDeviceProperties = false),
+                    chain,
                     ids = 2,
                     unsupported = null,
-                    strongBoxCertificate = makeStrongBoxCertificate(challengeBytes)
+                    strongBoxCertificate = makeStrongBoxCertificate(challengeBytes, diagnostics)
                 )
-            } catch (e: Exception) {
-                deleteSessionSigningKey()
-                return AttestationMaterial(emptyList(), 2, e.javaClass.simpleName.ifBlank { "Exception" })
+            } catch (error: Exception) {
+                diagnostics.exception("attestation_key_generation_failed", error, "attempt" to "without_device_properties")
+                deleteSessionSigningKey(diagnostics)
+                return AttestationMaterial(emptyList(), 2, error.javaClass.simpleName.ifBlank { "Exception" })
             }
         }
 
         return try {
+            val chain = generateAttestationChain(
+                challengeBytes,
+                includeDeviceProperties = false,
+                diagnostics = diagnostics,
+            )
             AttestationMaterial(
-                generateAttestationChain(challengeBytes, includeDeviceProperties = false),
+                chain,
                 ids = 0,
                 unsupported = null,
-                strongBoxCertificate = makeStrongBoxCertificate(challengeBytes)
+                strongBoxCertificate = makeStrongBoxCertificate(challengeBytes, diagnostics)
             )
-        } catch (e: Exception) {
-            deleteSessionSigningKey()
-            AttestationMaterial(emptyList(), 0, e.javaClass.simpleName.ifBlank { "Exception" })
+        } catch (error: Exception) {
+            diagnostics.exception("attestation_key_generation_failed", error, "attempt" to "baseline")
+            deleteSessionSigningKey(diagnostics)
+            AttestationMaterial(emptyList(), 0, error.javaClass.simpleName.ifBlank { "Exception" })
         }
     }
 
@@ -345,8 +472,17 @@ class CartoonAnime(private val appContext: Context) : MainAPI() {
     }
 
     /** Renew a still-valid V27 session with the challenge-bound private key. */
-    private suspend fun renewSession(token: String, now: Long): String? {
-        val key = sessionPrivateKey ?: return null
+    private suspend fun renewSession(
+        token: String,
+        now: Long,
+        diagnostics: CartoonAnimeDiagnosticSession,
+    ): String? {
+        val key = sessionPrivateKey
+        if (key == null) {
+            diagnostics.warn("session_renew_skipped", "reason" to "session_private_key_missing")
+            return null
+        }
+        diagnostics.info("session_renew_started", "session_token_length" to token.length)
         val timestamp = now.toString()
         val message = "renew|$timestamp|$token"
         val signature = try {
@@ -355,7 +491,8 @@ class CartoonAnime(private val appContext: Context) : MainAPI() {
                 update(message.toByteArray(StandardCharsets.UTF_8))
                 sign()
             }
-        } catch (_: Exception) {
+        } catch (error: Exception) {
+            diagnostics.exception("session_renew_signature_failed", error)
             return null
         }
         val body = mapOf(
@@ -364,22 +501,40 @@ class CartoonAnime(private val appContext: Context) : MainAPI() {
             "sig" to Base64.encodeToString(signature, Base64.NO_WRAP)
         )
         val response = try {
-            JSONObject(postJsonRaw("session/renew", body))
-        } catch (_: Exception) {
+            JSONObject(postJsonRaw("session/renew", body, diagnostics))
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            diagnostics.exception("session_renew_response_failed", error)
             return null
         }
         val renewed = response.optString("session")
-        if (renewed.isBlank()) return null
+        if (renewed.isBlank()) {
+            diagnostics.warn(
+                "session_renew_missing_token",
+                "response_keys" to response.keys().asSequence().toList().sorted().joinToString(","),
+                "response_preview" to CartoonAnimeDiagnosticSession.safePreview(response.toString()),
+            )
+            return null
+        }
         sessionToken = renewed
         sessionExpiresAt = response.optLong("exp", now + 3600L)
         updateSessionClockSkew(renewed, now)
+        diagnostics.info(
+            "session_renewed",
+            "token_length" to renewed.length,
+            "expires_in_seconds" to (sessionExpiresAt - now),
+            "private_key_available" to (sessionPrivateKey != null),
+        )
         return renewed
     }
 
     private suspend fun ensureSession(
+        diagnostics: CartoonAnimeDiagnosticSession,
         force: Boolean = false,
         rejectedToken: String? = null
     ): String {
+        diagnostics.info("session_lock_waiting", "force_refresh" to force, "rejected_token_present" to !rejectedToken.isNullOrBlank())
         sessionMutex.lock()
         try {
             val now = System.currentTimeMillis() / 1000L
@@ -388,24 +543,53 @@ class CartoonAnime(private val appContext: Context) : MainAPI() {
                 !rejectedToken.isNullOrBlank() && !cached.isNullOrBlank() && cached != rejectedToken &&
                 sessionExpiresAt > now + 120L
             ) {
+                diagnostics.info("session_cached_after_concurrent_refresh", "expires_in_seconds" to (sessionExpiresAt - now))
                 return cached
             }
             if (!force && !cached.isNullOrBlank()) {
-                if (sessionExpiresAt > now + 3600L) return cached
-                val renewed = renewSession(cached, now)
+                if (sessionExpiresAt > now + 3600L) {
+                    diagnostics.info("session_cache_reused", "expires_in_seconds" to (sessionExpiresAt - now))
+                    return cached
+                }
+                val renewed = renewSession(cached, now, diagnostics)
                 if (!renewed.isNullOrBlank() && sessionExpiresAt > now + 120L) return renewed
+                diagnostics.warn("session_renew_unavailable_starting_new_session")
             }
 
+            diagnostics.info(
+                "session_initialization_started",
+                "force_refresh" to force,
+                "sdk" to Build.VERSION.SDK_INT,
+                "application_package" to appContext.packageName,
+            )
             sessionToken = null
             sessionExpiresAt = 0L
             val iid = sessionIid ?: randomHex(16).also { sessionIid = it }
-            val challengeJson = postJsonRaw("session/challenge", mapOf("iid" to iid))
-            val challenge = JSONObject(challengeJson).optString("challenge")
+            diagnostics.info("session_challenge_started", "iid_length" to iid.length)
+            val challengeJson = postJsonRaw("session/challenge", mapOf("iid" to iid), diagnostics)
+            val challengeObject = JSONObject(challengeJson)
+            val challenge = challengeObject.optString("challenge")
+            diagnostics.info(
+                "session_challenge_received",
+                "response_keys" to challengeObject.keys().asSequence().toList().sorted().joinToString(","),
+                "challenge_present" to challenge.isNotBlank(),
+                "challenge_length" to challenge.length,
+                "response_preview" to CartoonAnimeDiagnosticSession.safePreview(challengeJson),
+            )
             if (challenge.isBlank()) {
                 throw IllegalStateException("session/challenge returned no challenge")
             }
 
-            val material = makeAttestationMaterial(challenge)
+            val material = makeAttestationMaterial(challenge, diagnostics)
+            diagnostics.info(
+                "attestation_material_ready",
+                "ids_mode" to material.ids,
+                "chain_count" to material.chain.size,
+                "chain_bytes" to material.chain.sumOf { it.length },
+                "unsupported_reason" to (material.unsupported ?: "none"),
+                "strongbox_certificate_present" to !material.strongBoxCertificate.isNullOrBlank(),
+                "private_key_available" to (sessionPrivateKey != null),
+            )
             val attestBody = linkedMapOf<String, Any>(
                 "iid" to iid,
                 "challenge" to challenge,
@@ -417,19 +601,42 @@ class CartoonAnime(private val appContext: Context) : MainAPI() {
             material.unsupported?.let { attestBody["unsupported"] = it }
             material.strongBoxCertificate?.let { attestBody["sb1"] = it }
 
-            val attestJson = postJsonRaw("session/attest", attestBody)
+            diagnostics.info("session_attestation_started", "payload_keys" to payloadKeys(attestBody))
+            val attestJson = postJsonRaw("session/attest", attestBody, diagnostics)
             val obj = JSONObject(attestJson)
-            if (obj.optBoolean("pi_wait", false)) {
+            val integrityWait = obj.optBoolean("pi_wait", false)
+            diagnostics.info(
+                "session_attestation_received",
+                "response_keys" to obj.keys().asSequence().toList().sorted().joinToString(","),
+                "play_integrity_required" to integrityWait,
+                "session_present" to obj.optString("session").isNotBlank(),
+                "session_length" to obj.optString("session").length,
+                "response_preview" to CartoonAnimeDiagnosticSession.safePreview(attestJson),
+            )
+            if (integrityWait) {
+                diagnostics.error("play_integrity_required_but_unsupported")
                 throw IllegalStateException("session/attest requires a Play Integrity step")
             }
             val token = obj.optString("session")
             if (token.isBlank()) {
-                throw IllegalStateException("session/attest returned no session: ${attestJson.take(240)}")
+                throw IllegalStateException("session/attest returned no session")
             }
             sessionToken = token
             sessionExpiresAt = obj.optLong("exp", now + 3600L)
             updateSessionClockSkew(token, now)
+            diagnostics.info(
+                "session_initialized",
+                "token_length" to token.length,
+                "expires_in_seconds" to (sessionExpiresAt - now),
+                "clock_skew_seconds" to sessionClockSkewSeconds,
+                "private_key_available" to (sessionPrivateKey != null),
+            )
             return token
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            diagnostics.exception("session_initialization_failed", error)
+            throw error
         } finally {
             sessionMutex.unlock()
         }
@@ -513,91 +720,256 @@ class CartoonAnime(private val appContext: Context) : MainAPI() {
     // Network helpers
     // ---------------------------------------------------------------
 
-    private suspend fun getOnce(url: String, token: String): Pair<Int, String> {
+    private suspend fun getOnce(
+        url: String,
+        token: String,
+        diagnostics: CartoonAnimeDiagnosticSession,
+    ): Pair<Int, String> {
         var last: Exception? = null
-        repeat(3) {
+        for (attempt in 1..3) {
+            val startedAt = SystemClock.elapsedRealtime()
+            diagnostics.info(
+                "http_request_started",
+                "method" to "GET",
+                "route" to url,
+                "query_keys" to CartoonAnimeDiagnosticSession.queryKeys(url),
+                "attempt" to attempt,
+                "timeout_seconds" to 45,
+            )
             try {
                 val headers = signedRequestHeaders("GET", url, byteArrayOf(), token)
+                diagnostics.info(
+                    "request_auth_state",
+                    "route" to url,
+                    "authorization_present" to headers.containsKey("Authorization"),
+                    "ecdsa_signature_present" to headers.containsKey("X-S-Sig"),
+                    "app_version_header_present" to headers.containsKey("X-App-Version"),
+                )
                 val resp = app.get(url, headers = headers, timeout = 45)
-                return resp.code to resp.text
-            } catch (e: Exception) {
-                last = e
+                val responseBody = resp.text
+                diagnostics.response(
+                    method = "GET",
+                    route = url,
+                    status = resp.code,
+                    elapsedMs = SystemClock.elapsedRealtime() - startedAt,
+                    body = responseBody,
+                    contentType = resp.okhttpResponse.header("Content-Type"),
+                    headers = safeResponseHeaders(resp.okhttpResponse),
+                )
+                return resp.code to responseBody
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                diagnostics.exception(
+                    "http_request_exception",
+                    error,
+                    "method" to "GET",
+                    "route" to url,
+                    "attempt" to attempt,
+                    "elapsed_ms" to (SystemClock.elapsedRealtime() - startedAt),
+                )
+                last = error
             }
         }
-        throw last ?: IllegalStateException("GET failed: $url")
+        throw last ?: IllegalStateException("GET failed: ${CartoonAnimeDiagnosticSession.safeRoute(url)}")
     }
 
     private suspend fun postFormOnce(
         path: String,
         data: Map<String, String>,
-        token: String
+        token: String,
+        diagnostics: CartoonAnimeDiagnosticSession,
     ): Pair<Int, String> {
         val url = apiBase + path
         val body = formBodyBytes(data)
         var last: Exception? = null
-        repeat(3) {
+        for (attempt in 1..3) {
+            val startedAt = SystemClock.elapsedRealtime()
+            diagnostics.info(
+                "http_request_started",
+                "method" to "POST",
+                "route" to url,
+                "query_keys" to CartoonAnimeDiagnosticSession.queryKeys(url),
+                "attempt" to attempt,
+                "timeout_seconds" to 45,
+                "request_bytes" to body.size,
+                "form_field_names" to data.keys.sorted().joinToString(","),
+            )
             try {
                 val headers = signedRequestHeaders("POST", url, body, token)
+                diagnostics.info(
+                    "request_auth_state",
+                    "route" to url,
+                    "authorization_present" to headers.containsKey("Authorization"),
+                    "ecdsa_signature_present" to headers.containsKey("X-S-Sig"),
+                    "app_version_header_present" to headers.containsKey("X-App-Version"),
+                )
                 val resp = app.post(
                     url,
                     data = data,
                     headers = headers,
                     timeout = 45
                 )
-                return resp.code to resp.text
-            } catch (e: Exception) {
-                last = e
+                val responseBody = resp.text
+                diagnostics.response(
+                    method = "POST",
+                    route = url,
+                    status = resp.code,
+                    elapsedMs = SystemClock.elapsedRealtime() - startedAt,
+                    body = responseBody,
+                    contentType = resp.okhttpResponse.header("Content-Type"),
+                    headers = safeResponseHeaders(resp.okhttpResponse),
+                )
+                return resp.code to responseBody
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                diagnostics.exception(
+                    "http_request_exception",
+                    error,
+                    "method" to "POST",
+                    "route" to url,
+                    "attempt" to attempt,
+                    "elapsed_ms" to (SystemClock.elapsedRealtime() - startedAt),
+                )
+                last = error
             }
         }
-        throw last ?: IllegalStateException("POST failed: $path")
+        throw last ?: IllegalStateException("POST failed: ${CartoonAnimeDiagnosticSession.safeRoute(url)}")
     }
 
-    private suspend fun getText(path: String): String {
-        var token = ensureSession()
-        var (code, text) = getOnce(apiBase + path, token)
+    private suspend fun getText(path: String, diagnostics: CartoonAnimeDiagnosticSession): String {
+        val url = apiBase + path
+        var token = ensureSession(diagnostics)
+        var (code, text) = getOnce(url, token, diagnostics)
         if (code == 401) {
-            token = ensureSession(force = true, rejectedToken = token)
-            val retry = getOnce(apiBase + path, token)
+            diagnostics.warn("api_auth_rejected_refreshing_session", "method" to "GET", "route" to url)
+            token = ensureSession(diagnostics, force = true, rejectedToken = token)
+            val retry = getOnce(url, token, diagnostics)
             code = retry.first
             text = retry.second
         }
-        if (code !in 200..299) throw IllegalStateException("HTTP $code: ${text.take(240)}")
+        if (code !in 200..299) {
+            diagnostics.error(
+                "api_request_failed",
+                "method" to "GET",
+                "route" to url,
+                "status" to code,
+                "classification" to CartoonAnimeDiagnosticSession.classifyResponse(code, text),
+                "body_preview" to CartoonAnimeDiagnosticSession.safePreview(text, 1200),
+            )
+            throw IllegalStateException("HTTP $code from ${CartoonAnimeDiagnosticSession.safeRoute(url)}")
+        }
         return text
     }
 
-    private suspend fun postForm(path: String, data: Map<String, String>): String {
-        var token = ensureSession()
-        var (code, text) = postFormOnce(path, data, token)
+    private suspend fun postForm(
+        path: String,
+        data: Map<String, String>,
+        diagnostics: CartoonAnimeDiagnosticSession,
+    ): String {
+        val url = apiBase + path
+        var token = ensureSession(diagnostics)
+        var (code, text) = postFormOnce(path, data, token, diagnostics)
         if (code == 401) {
-            token = ensureSession(force = true, rejectedToken = token)
-            val retry = postFormOnce(path, data, token)
+            diagnostics.warn("api_auth_rejected_refreshing_session", "method" to "POST", "route" to url)
+            token = ensureSession(diagnostics, force = true, rejectedToken = token)
+            val retry = postFormOnce(path, data, token, diagnostics)
             code = retry.first
             text = retry.second
         }
-        if (code !in 200..299) throw IllegalStateException("HTTP $code: ${text.take(240)}")
+        if (code !in 200..299) {
+            diagnostics.error(
+                "api_request_failed",
+                "method" to "POST",
+                "route" to url,
+                "status" to code,
+                "classification" to CartoonAnimeDiagnosticSession.classifyResponse(code, text),
+                "body_preview" to CartoonAnimeDiagnosticSession.safePreview(text, 1200),
+            )
+            throw IllegalStateException("HTTP $code from ${CartoonAnimeDiagnosticSession.safeRoute(url)}")
+        }
         return text
     }
 
-    private suspend fun getArray(path: String): JSONArray =
-        try {
-            parseArray(getText(path))
-        } catch (_: Exception) {
+    private suspend fun getArray(path: String, diagnostics: CartoonAnimeDiagnosticSession): JSONArray {
+        val url = apiBase + path
+        return try {
+            val text = getText(path, diagnostics)
+            val result = parseArray(text)
+            if (result.length() == 0) {
+                diagnostics.warn(
+                    "api_array_empty_or_unrecognized",
+                    "route" to url,
+                    "body_chars" to text.length,
+                    "body_preview" to CartoonAnimeDiagnosticSession.safePreview(text, 1200),
+                )
+            } else {
+                diagnostics.info("api_array_parsed", "route" to url, "item_count" to result.length())
+            }
+            result
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            diagnostics.exception("api_array_request_failed_returning_empty", error, "route" to url)
             JSONArray()
         }
+    }
 
-    private suspend fun postArray(path: String, data: Map<String, String>): JSONArray =
-        try {
-            parseArray(postForm(path, data))
-        } catch (_: Exception) {
+    private suspend fun postArray(
+        path: String,
+        data: Map<String, String>,
+        diagnostics: CartoonAnimeDiagnosticSession,
+    ): JSONArray {
+        val url = apiBase + path
+        return try {
+            val text = postForm(path, data, diagnostics)
+            val result = parseArray(text)
+            if (result.length() == 0) {
+                diagnostics.warn(
+                    "api_array_empty_or_unrecognized",
+                    "route" to url,
+                    "body_chars" to text.length,
+                    "body_preview" to CartoonAnimeDiagnosticSession.safePreview(text, 1200),
+                )
+            } else {
+                diagnostics.info("api_array_parsed", "route" to url, "item_count" to result.length())
+            }
+            result
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            diagnostics.exception("api_array_request_failed_returning_empty", error, "route" to url)
             JSONArray()
         }
+    }
 
-    private suspend fun postObject(path: String, data: Map<String, String>): JSONObject? =
-        try {
-            JSONObject(postForm(path, data))
-        } catch (_: Exception) {
+    private suspend fun postObject(
+        path: String,
+        data: Map<String, String>,
+        diagnostics: CartoonAnimeDiagnosticSession,
+    ): JSONObject? {
+        val url = apiBase + path
+        return try {
+            val text = postForm(path, data, diagnostics)
+            val result = JSONObject(text)
+            diagnostics.info(
+                "api_object_parsed",
+                "route" to url,
+                "response_keys" to result.keys().asSequence().toList().sorted().joinToString(","),
+            )
+            result
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            diagnostics.exception(
+                "api_object_request_or_parse_failed_returning_null",
+                error,
+                "route" to url,
+            )
             null
         }
+    }
 
     private fun parseArray(text: String): JSONArray {
         val t = text.trim()
@@ -656,12 +1028,43 @@ class CartoonAnime(private val appContext: Context) : MainAPI() {
         rows.map { MainPageData(it.title, it.path, false) }
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
+        val diagnostics = CartoonAnimeDiagnosticSession("main_page")
         val row = rows.firstOrNull { it.title == request.name }
         val paged = row?.paged ?: false
         val path = row?.path ?: request.data
         val url = if (paged) "$path?page=$page" else path
-        val arr = getArray(url)
-        val list = (0 until arr.length()).mapNotNull { toSearch(arr.optJSONObject(it)) }
+        diagnostics.info(
+            "main_page_request_started",
+            "row" to request.name,
+            "page" to page,
+            "paged" to paged,
+            "route" to (apiBase + url),
+        )
+        val arr = getArray(url, diagnostics)
+        var skipped = 0
+        val list = (0 until arr.length()).mapNotNull { index ->
+            val item = toSearch(arr.optJSONObject(index))
+            if (item == null) skipped++
+            item
+        }
+        diagnostics.info(
+            "main_page_request_completed",
+            "row" to request.name,
+            "page" to page,
+            "response_items" to arr.length(),
+            "parsed_items" to list.size,
+            "skipped_items" to skipped,
+            "has_next" to (paged && list.isNotEmpty()),
+        )
+        if (list.isEmpty()) {
+            diagnostics.warn(
+                "main_page_empty",
+                "row" to request.name,
+                "page" to page,
+                "response_items" to arr.length(),
+                "possible_causes" to "empty_api_response_or_auth_or_block_or_schema_change",
+            )
+        }
         return newHomePageResponse(request.name, list, hasNext = paged && list.isNotEmpty())
     }
 
@@ -708,37 +1111,64 @@ class CartoonAnime(private val appContext: Context) : MainAPI() {
         "$mainUrl/anime/$id?t=${enc(title)}&p=${enc(thumb)}&ty=$type&cls=$cls"
 
     override suspend fun search(query: String): List<SearchResponse> {
+        val diagnostics = CartoonAnimeDiagnosticSession("search")
         val out = LinkedHashMap<String, SearchResponse>()
         val q = enc(query)
+        diagnostics.info("search_started", "query_length" to query.length)
 
         val unified = try {
-            JSONObject(getText("cartoon_with_info/searchCartoonUnified.php?search=$q"))
-        } catch (_: Exception) {
+            val response = getText("cartoon_with_info/searchCartoonUnified.php?search=$q", diagnostics)
+            JSONObject(response).also { obj ->
+                diagnostics.info(
+                    "search_unified_response_parsed",
+                    "response_keys" to obj.keys().asSequence().toList().sorted().joinToString(","),
+                    "response_chars" to response.length,
+                )
+            }
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            diagnostics.exception("search_unified_endpoint_failed", error)
             null
         }
 
         if (unified != null) {
             for (key in listOf("dubbed_series", "dubbed_films", "translated_series", "translated_films")) {
                 val arr = unified.optJSONArray(key) ?: continue
+                var skipped = 0
                 for (i in 0 until arr.length()) {
-                    val r = toSearch(arr.optJSONObject(i)) ?: continue
-                    out[r.url] = r
+                    val result = toSearch(arr.optJSONObject(i))
+                    if (result == null) {
+                        skipped++
+                        continue
+                    }
+                    out[result.url] = result
                 }
+                diagnostics.info(
+                    "search_category_parsed",
+                    "category" to key,
+                    "response_items" to arr.length(),
+                    "skipped_items" to skipped,
+                )
             }
         }
 
-        // احتياطي في حال تغيّر الـ endpoint الموحّد مستقبلاً
+        // Keep the legacy endpoint fallback, but log which route failed and how many results it returned.
         if (out.isEmpty()) {
-            for (t in listOf(1, 2)) {
-                for (c in listOf(1, 2)) {
-                    val arr = getArray("cartoon_with_info/searchCartoon.php?search=$q&type=$t&classification=$c")
+            diagnostics.warn("search_using_legacy_fallback")
+            for (type in listOf(1, 2)) {
+                for (classification in listOf(1, 2)) {
+                    val path = "cartoon_with_info/searchCartoon.php?search=$q&type=$type&classification=$classification"
+                    val arr = getArray(path, diagnostics)
                     for (i in 0 until arr.length()) {
-                        val r = toSearch(arr.optJSONObject(i)) ?: continue
-                        out[r.url] = r
+                        val result = toSearch(arr.optJSONObject(i)) ?: continue
+                        out[result.url] = result
                     }
                 }
             }
         }
+        diagnostics.info("search_completed", "result_count" to out.size)
+        if (out.isEmpty()) diagnostics.warn("search_returning_empty_results")
         return out.values.toList()
     }
 
@@ -749,74 +1179,132 @@ class CartoonAnime(private val appContext: Context) : MainAPI() {
     // ---------------------------------------------------------------
 
     override suspend fun load(url: String): LoadResponse {
+        val diagnostics = CartoonAnimeDiagnosticSession("load")
         val id = url.substringAfter("/anime/").substringBefore("?").substringBefore("/").trim()
         val query = url.substringAfter("?", "")
         val title = param(query, "t")?.let { dec(it) }?.takeIf { it.isNotBlank() } ?: "بدون عنوان"
         val poster = param(query, "p")?.let { dec(it) }?.takeIf { it.isNotBlank() }
         val type = param(query, "ty")?.toIntOrNull() ?: 1
         val cls = param(query, "cls")?.toIntOrNull() ?: 0
+        diagnostics.info(
+            "load_started",
+            "route" to CartoonAnimeDiagnosticSession.safeRoute(url),
+            "resource_id_length" to id.length,
+            "type" to type,
+            "classification" to cls,
+            "poster_present" to !poster.isNullOrBlank(),
+        )
 
-        val info = postObject("information/readOne.php", mapOf("cartoon_id" to id))
-        val plot = info?.str("story")?.ifBlank { null }
-        val year = info?.str("view_date")?.let { Regex("\\d{4}").find(it)?.value?.toIntOrNull() }
-        val tags = (info?.str("category") ?: "")
-            .split(",").map { it.trim() }.filter { it.isNotEmpty() }
-            .toMutableList()
-        when (cls) {
-            1 -> tags.add("مدبلج")
-            2 -> tags.add("مترجم")
-        }
+        try {
+            val info = postObject("information/readOne.php", mapOf("cartoon_id" to id), diagnostics)
+            diagnostics.info("load_information_result", "object_present" to (info != null))
+            val plot = info?.str("story")?.ifBlank { null }
+            val year = info?.str("view_date")?.let { Regex("\\d{4}").find(it)?.value?.toIntOrNull() }
+            val tags = (info?.str("category") ?: "")
+                .split(",").map { it.trim() }.filter { it.isNotEmpty() }
+                .toMutableList()
+            when (cls) {
+                1 -> tags.add("مدبلج")
+                2 -> tags.add("مترجم")
+            }
 
-        val playlists = postArray("playlist/read.php", mapOf("cartoon_id" to id))
+            val playlists = postArray("playlist/read.php", mapOf("cartoon_id" to id), diagnostics)
+            diagnostics.info("load_playlists_received", "playlist_count" to playlists.length())
 
-        val episodes = ArrayList<Episode>()
-        val seenEpisodes = HashSet<String>()
-        for (p in 0 until playlists.length()) {
-            val pl = playlists.optJSONObject(p) ?: continue
-            val plId = pl.str("id")
-            if (plId.isBlank()) continue
-            val season = p + 1
-            var page = 1
-            while (page <= 200) {
-                val arr = postArray(
-                    "episode/readPaging.php?page=$page",
-                    mapOf("playlist_id" to plId)
-                )
-                if (arr.length() == 0) break
-
-                var added = 0
-                for (e in 0 until arr.length()) {
-                    val ep = arr.optJSONObject(e) ?: continue
-                    val built = makeEpisode(ep, season, poster)
-                    if (built.data.isNotBlank() && seenEpisodes.add(built.data)) {
-                        episodes.add(built)
-                        added++
-                    }
+            val episodes = ArrayList<Episode>()
+            val seenEpisodes = HashSet<String>()
+            var pageRequests = 0
+            var emptySourceEpisodes = 0
+            for (p in 0 until playlists.length()) {
+                val pl = playlists.optJSONObject(p)
+                if (pl == null) {
+                    diagnostics.warn("load_playlist_entry_invalid", "playlist_index" to p)
+                    continue
                 }
-                // بعض الـ endpoints تعيد آخر حلقة فقط في كل صفحة بعد النهاية
-                if (added == 0) break
-                page++
-            }
-        }
+                val plId = pl.str("id")
+                if (plId.isBlank()) {
+                    diagnostics.warn("load_playlist_id_missing", "playlist_index" to p)
+                    continue
+                }
+                val season = p + 1
+                var page = 1
+                while (page <= 200) {
+                    pageRequests++
+                    val route = "episode/readPaging.php?page=$page"
+                    val arr = postArray(route, mapOf("playlist_id" to plId), diagnostics)
+                    if (arr.length() == 0) {
+                        diagnostics.info(
+                            "load_episode_page_empty",
+                            "season" to season,
+                            "page" to page,
+                        )
+                        break
+                    }
 
-        val uniq = episodes.distinctBy { it.data }
-        val tvType = if (type == 2) TvType.Movie else TvType.Anime
+                    var added = 0
+                    for (e in 0 until arr.length()) {
+                        val ep = arr.optJSONObject(e)
+                        if (ep == null) {
+                            emptySourceEpisodes++
+                            continue
+                        }
+                        val built = makeEpisode(ep, season, poster)
+                        if (built.data.isBlank()) emptySourceEpisodes++
+                        if (built.data.isNotBlank() && seenEpisodes.add(built.data)) {
+                            episodes.add(built)
+                            added++
+                        }
+                    }
+                    diagnostics.info(
+                        "load_episode_page_parsed",
+                        "season" to season,
+                        "page" to page,
+                        "response_items" to arr.length(),
+                        "new_episodes" to added,
+                    )
+                    // Some endpoints repeat the last episode after the end of paging.
+                    if (added == 0) {
+                        diagnostics.warn("load_episode_paging_stopped_no_new_items", "season" to season, "page" to page)
+                        break
+                    }
+                    page++
+                }
+                if (page > 200) diagnostics.warn("load_episode_page_limit_reached", "season" to season)
+            }
 
-        return if (type == 2) {
-            val first = uniq.firstOrNull()
-            newMovieLoadResponse(title, url, TvType.Movie, first?.data ?: "") {
-                this.posterUrl = poster
-                this.plot = plot
-                this.year = year
-                this.tags = tags
+            val uniq = episodes.distinctBy { it.data }
+            val tvType = if (type == 2) TvType.Movie else TvType.Anime
+            diagnostics.info(
+                "load_completed",
+                "playlist_count" to playlists.length(),
+                "page_requests" to pageRequests,
+                "episode_count" to uniq.size,
+                "episodes_without_sources" to emptySourceEpisodes,
+                "type" to type,
+            )
+            if (uniq.isEmpty()) diagnostics.warn("load_returning_no_episodes_or_movie_source")
+
+            return if (type == 2) {
+                val first = uniq.firstOrNull()
+                newMovieLoadResponse(title, url, TvType.Movie, first?.data ?: "") {
+                    this.posterUrl = poster
+                    this.plot = plot
+                    this.year = year
+                    this.tags = tags
+                }
+            } else {
+                newTvSeriesLoadResponse(title, url, tvType, uniq) {
+                    this.posterUrl = poster
+                    this.plot = plot
+                    this.year = year
+                    this.tags = tags
+                }
             }
-        } else {
-            newTvSeriesLoadResponse(title, url, tvType, uniq) {
-                this.posterUrl = poster
-                this.plot = plot
-                this.year = year
-                this.tags = tags
-            }
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            diagnostics.exception("load_failed", error, "route" to url)
+            throw error
         }
     }
 
@@ -860,10 +1348,17 @@ class CartoonAnime(private val appContext: Context) : MainAPI() {
      *  - [{"url":"...","quality":"..."}]
      *  - نص يحتوي رابطاً مباشراً
      */
-    private fun parseWorkerPayload(text: String): List<Pair<String, String?>> {
+    private fun parseWorkerPayload(
+        text: String,
+        diagnostics: CartoonAnimeDiagnosticSession,
+        route: String,
+    ): List<Pair<String, String?>> {
         val result = ArrayList<Pair<String, String?>>()
         val t = text.trim()
-        if (t.isEmpty()) return result
+        if (t.isEmpty()) {
+            diagnostics.warn("worker_payload_empty", "route" to route)
+            return result
+        }
 
         if (t.startsWith("{")) {
             try {
@@ -873,42 +1368,73 @@ class CartoonAnime(private val appContext: Context) : MainAPI() {
                     ?: obj.optJSONArray("data")
                 if (arr != null) {
                     for (i in 0 until arr.length()) {
-                        val o = arr.optJSONObject(i) ?: continue
-                        val v = o.str("url").ifBlank { o.str("file") }.ifBlank { o.str("link") }
-                        if (v.isBlank() || !v.startsWith("http")) continue
-                        val q = o.str("quality").ifBlank { o.str("name") }.ifBlank { null }
-                        result.add(v to q)
+                        val item = arr.optJSONObject(i) ?: continue
+                        val url = item.str("url").ifBlank { item.str("file") }.ifBlank { item.str("link") }
+                        if (url.isBlank() || !url.startsWith("http")) continue
+                        val quality = item.str("quality").ifBlank { item.str("name") }.ifBlank { null }
+                        result.add(url to quality)
                     }
                 } else {
-                    val v = obj.str("url").ifBlank { obj.str("file") }.ifBlank { obj.str("link") }
-                    if (v.startsWith("http")) {
-                        val q = obj.str("quality").ifBlank { obj.str("name") }.ifBlank { null }
-                        result.add(v to q)
+                    val url = obj.str("url").ifBlank { obj.str("file") }.ifBlank { obj.str("link") }
+                    if (url.startsWith("http")) {
+                        val quality = obj.str("quality").ifBlank { obj.str("name") }.ifBlank { null }
+                        result.add(url to quality)
+                    } else {
+                        diagnostics.warn(
+                            "worker_json_missing_link_fields",
+                            "route" to route,
+                            "response_keys" to obj.keys().asSequence().toList().sorted().joinToString(","),
+                            "body_preview" to CartoonAnimeDiagnosticSession.safePreview(t),
+                        )
                     }
                 }
-            } catch (_: Exception) {
-                // تجاهل
+            } catch (error: Exception) {
+                diagnostics.exception(
+                    "worker_json_parse_failed",
+                    error,
+                    "route" to route,
+                    "body_chars" to t.length,
+                    "body_preview" to CartoonAnimeDiagnosticSession.safePreview(t),
+                )
             }
-            return result
-        }
-
-        if (t.startsWith("[")) {
+        } else if (t.startsWith("[")) {
             try {
                 val arr = JSONArray(t)
                 for (i in 0 until arr.length()) {
-                    val o = arr.optJSONObject(i) ?: continue
-                    val v = o.str("url").ifBlank { o.str("file") }.ifBlank { o.str("link") }
-                    if (v.isBlank() || !v.startsWith("http")) continue
-                    val q = o.str("quality").ifBlank { o.str("name") }.ifBlank { null }
-                    result.add(v to q)
+                    val item = arr.optJSONObject(i) ?: continue
+                    val url = item.str("url").ifBlank { item.str("file") }.ifBlank { item.str("link") }
+                    if (url.isBlank() || !url.startsWith("http")) continue
+                    val quality = item.str("quality").ifBlank { item.str("name") }.ifBlank { null }
+                    result.add(url to quality)
                 }
-            } catch (_: Exception) {
-                // تجاهل
+            } catch (error: Exception) {
+                diagnostics.exception(
+                    "worker_array_parse_failed",
+                    error,
+                    "route" to route,
+                    "body_chars" to t.length,
+                    "body_preview" to CartoonAnimeDiagnosticSession.safePreview(t),
+                )
             }
-            return result
+        } else if (t.startsWith("http")) {
+            result.add(t to null)
         }
 
-        if (t.startsWith("http")) result.add(t to null)
+        if (result.isEmpty()) {
+            diagnostics.warn(
+                "worker_payload_no_links_parsed",
+                "route" to route,
+                "body_chars" to t.length,
+                "body_preview" to CartoonAnimeDiagnosticSession.safePreview(t),
+            )
+        } else {
+            diagnostics.info(
+                "worker_payload_parsed",
+                "route" to route,
+                "link_count" to result.size,
+                "qualities" to result.mapNotNull { it.second }.distinct().joinToString(","),
+            )
+        }
         return result
     }
 
@@ -961,69 +1487,206 @@ class CartoonAnime(private val appContext: Context) : MainAPI() {
         }
     }
 
-    /** V27's gateway routes require the same Basic session and per-request ECDSA signature as its app. */
-    private suspend fun getGatewayResponse(url: String, allowRedirects: Boolean = false) = run {
-        var token = ensureSession()
-        var response = app.get(
-            url,
-            headers = signedRequestHeaders("GET", url, byteArrayOf(), token, includeAppVersion = false),
-            allowRedirects = allowRedirects,
-            timeout = 45
+    private data class TrackedResponse<T>(val response: T, val bodyText: String?)
+
+    private suspend fun getTrackedResponse(
+        url: String,
+        headers: Map<String, String>,
+        diagnostics: CartoonAnimeDiagnosticSession,
+        allowRedirects: Boolean = false,
+        readBody: Boolean = false,
+    ) = run {
+        val startedAt = SystemClock.elapsedRealtime()
+        diagnostics.info(
+            "http_request_started",
+            "method" to "GET",
+            "route" to url,
+            "query_keys" to CartoonAnimeDiagnosticSession.queryKeys(url),
+            "timeout_seconds" to 45,
+            "allow_redirects" to allowRedirects,
+            "authorization_present" to headers.containsKey("Authorization"),
+            "ecdsa_signature_present" to headers.containsKey("X-S-Sig"),
+            "app_version_header_present" to headers.containsKey("X-App-Version"),
         )
-        if (response.code == 401) {
-            try {
-                response.okhttpResponse.close()
-            } catch (_: Exception) {
+        try {
+            val response = app.get(url, headers = headers, allowRedirects = allowRedirects, timeout = 45)
+            val contentType = response.okhttpResponse.header("Content-Type")
+            val contentLength = response.okhttpResponse.body?.contentLength() ?: -1L
+            val binary = contentType.orEmpty().contains("video/", ignoreCase = true) ||
+                contentType.orEmpty().contains("audio/", ignoreCase = true) ||
+                contentType.orEmpty().contains("application/octet-stream", ignoreCase = true)
+            val tooLargeToPreview = contentLength > 1_000_000L
+            val shouldReadBody = !binary && !tooLargeToPreview && (readBody || response.code >= 400)
+            val bodyText = if (shouldReadBody) {
+                try {
+                    response.text
+                } catch (error: Exception) {
+                    diagnostics.exception("response_body_read_failed", error, "route" to url)
+                    "<body read failed: ${error.javaClass.simpleName}>"
+                }
+            } else {
+                null
             }
-            token = ensureSession(force = true, rejectedToken = token)
-            response = app.get(
-                url,
-                headers = signedRequestHeaders("GET", url, byteArrayOf(), token, includeAppVersion = false),
-                allowRedirects = allowRedirects,
-                timeout = 45
+            if (!shouldReadBody) {
+                diagnostics.info(
+                    "response_body_omitted",
+                    "route" to url,
+                    "reason" to when {
+                        binary -> "binary_content"
+                        tooLargeToPreview -> "body_over_1mb"
+                        else -> "caller_does_not_need_body"
+                    },
+                    "content_type" to (contentType ?: "unknown"),
+                    "content_length" to contentLength,
+                )
+            }
+            diagnostics.response(
+                method = "GET",
+                route = url,
+                status = response.code,
+                elapsedMs = SystemClock.elapsedRealtime() - startedAt,
+                body = bodyText ?: "<body omitted>",
+                contentType = contentType,
+                headers = safeResponseHeaders(response.okhttpResponse),
             )
+            TrackedResponse(response, bodyText)
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            diagnostics.exception(
+                "http_request_exception",
+                error,
+                "method" to "GET",
+                "route" to url,
+                "elapsed_ms" to (SystemClock.elapsedRealtime() - startedAt),
+            )
+            throw error
         }
-        response
     }
 
-    private suspend fun getGatewayText(url: String): String {
-        val response = getGatewayResponse(url)
-        if (response.code !in 200..299) {
-            throw IllegalStateException("Gateway HTTP ${response.code}: ${response.text.take(240)}")
+    /** V27's gateway routes require the same Basic session and per-request ECDSA signature as its app. */
+    private suspend fun getGatewayResponse(
+        url: String,
+        diagnostics: CartoonAnimeDiagnosticSession,
+        allowRedirects: Boolean = false,
+        readBody: Boolean = false,
+    ) = run {
+        var token = ensureSession(diagnostics)
+        var tracked = getTrackedResponse(
+            url,
+            signedRequestHeaders("GET", url, byteArrayOf(), token, includeAppVersion = false),
+            diagnostics,
+            allowRedirects,
+            readBody,
+        )
+        if (tracked.response.code == 401) {
+            diagnostics.warn("gateway_auth_rejected_refreshing_session", "route" to url)
+            try {
+                tracked.response.okhttpResponse.close()
+            } catch (error: Exception) {
+                diagnostics.exception("gateway_response_close_failed", error, "route" to url)
+            }
+            token = ensureSession(diagnostics, force = true, rejectedToken = token)
+            tracked = getTrackedResponse(
+                url,
+                signedRequestHeaders("GET", url, byteArrayOf(), token, includeAppVersion = false),
+                diagnostics,
+                allowRedirects,
+                readBody,
+            )
         }
-        return response.text
+        tracked
+    }
+
+    private suspend fun getGatewayText(url: String, diagnostics: CartoonAnimeDiagnosticSession): String {
+        val tracked = getGatewayResponse(url, diagnostics, readBody = true)
+        val response = tracked.response
+        val body = tracked.bodyText.orEmpty()
+        if (response.code !in 200..299) {
+            diagnostics.error(
+                "gateway_text_request_failed",
+                "route" to url,
+                "status" to response.code,
+                "classification" to CartoonAnimeDiagnosticSession.classifyResponse(response.code, body),
+                "body_preview" to CartoonAnimeDiagnosticSession.safePreview(body, 1200),
+            )
+            throw IllegalStateException(
+                "Gateway HTTP ${response.code} from ${CartoonAnimeDiagnosticSession.safeRoute(url)}"
+            )
+        }
+        return body
     }
 
     /** Resolve the APK's cdn/link host rewrite without buffering the returned media body. */
-    private suspend fun resolveGatewayRedirect(sourceUrl: String, route: String): String? {
+    private suspend fun resolveGatewayRedirect(
+        sourceUrl: String,
+        route: String,
+        diagnostics: CartoonAnimeDiagnosticSession,
+    ): String? {
         val proxyUrl = gatewayProxyUrl(sourceUrl, route)
-        val response = getGatewayResponse(proxyUrl)
+        val tracked = getGatewayResponse(proxyUrl, diagnostics)
+        val response = tracked.response
         try {
-            if (response.code !in 200..299 && response.code !in 300..399) return null
+            if (response.code !in 200..299 && response.code !in 300..399) {
+                diagnostics.warn("gateway_redirect_unexpected_status", "route" to proxyUrl, "status" to response.code)
+                return null
+            }
             val location = response.okhttpResponse.header("Location")
             val target = when {
                 !location.isNullOrBlank() -> try {
                     URI(sourceUrl).resolve(location).toString()
-                } catch (_: Exception) {
+                } catch (error: Exception) {
+                    diagnostics.exception("gateway_location_parse_failed", error, "route" to proxyUrl)
                     null
                 }
                 response.url.isNotBlank() && response.url != proxyUrl -> response.url
                 else -> null
             }
-            return target?.takeIf { it != sourceUrl && isHttpUrl(it) }
+            val accepted = target?.takeIf { it != sourceUrl && isHttpUrl(it) }
+            diagnostics.info(
+                "gateway_redirect_resolved",
+                "proxy_route" to proxyUrl,
+                "status" to response.code,
+                "target_route" to (accepted?.let { CartoonAnimeDiagnosticSession.safeRoute(it) } ?: "none"),
+                "location_present" to !location.isNullOrBlank(),
+            )
+            if (target != null && accepted == null) diagnostics.warn("gateway_redirect_target_rejected")
+            return accepted
         } finally {
             try {
                 response.okhttpResponse.close()
-            } catch (_: Exception) {
+            } catch (error: Exception) {
+                diagnostics.exception("gateway_response_close_failed", error, "route" to proxyUrl)
             }
         }
     }
 
-    private suspend fun resolveGatewayToken(token: String, action: String): List<Pair<String, String?>> {
+    private suspend fun resolveGatewayToken(
+        token: String,
+        action: String,
+        diagnostics: CartoonAnimeDiagnosticSession,
+    ): List<Pair<String, String?>> {
         val url = gatewayResolveUrl(token, action)
-        return parseWorkerPayload(getGatewayText(url)).map { (resolvedUrl, quality) ->
+        diagnostics.info("gateway_token_resolve_started", "action" to action, "token_length" to token.length)
+        val payload = getGatewayText(url, diagnostics)
+        val parsed = parseWorkerPayload(payload, diagnostics, url).map { (resolvedUrl, quality) ->
             resolvedUrl to (quality ?: "Original")
         }
+        diagnostics.info("gateway_token_resolve_completed", "action" to action, "resolved_count" to parsed.size)
+        return parsed
+    }
+
+    private fun sourceKind(link: String, resolverRoute: String? = resolverType(link)): String = when {
+        link.startsWith("gp:", ignoreCase = true) -> "gateway_token"
+        isGatewayUrl(link) -> "gateway_url"
+        resolverRoute != null -> "resolver_$resolverRoute"
+        link.contains("photos.google.com") && !link.contains(".workers.dev") -> "google_photos_page"
+        link.contains(".workers.dev/video?url=") || link.contains("multiplecdnqualities") ||
+            link.contains(".workers.dev/?string=") -> "legacy_json_worker"
+        link.contains(".workers.dev/") -> "legacy_redirect_worker"
+        isVideoUrl(link) -> "direct_video"
+        isHttpUrl(link) -> "external_page"
+        else -> "unknown"
     }
 
     override suspend fun loadLinks(
@@ -1032,6 +1695,7 @@ class CartoonAnime(private val appContext: Context) : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
+        val diagnostics = CartoonAnimeDiagnosticSession("load_links")
         var found = false
         val emitted = HashSet<String>()
         val lines = data.split("\n").map { it.trim() }.filter { it.isNotEmpty() }
@@ -1040,21 +1704,49 @@ class CartoonAnime(private val appContext: Context) : MainAPI() {
             ?.takeIf { it.isNotBlank() }
         val sources = lines.filterNot { it.startsWith("episode-id:") }.distinct()
         var originalDownloadAttempted = false
+        val sourceKinds = sources.groupingBy { sourceKind(it) }.eachCount()
+        diagnostics.info(
+            "load_links_started",
+            "input_chars" to data.length,
+            "input_lines" to lines.size,
+            "source_count" to sources.size,
+            "source_kinds" to sourceKinds.entries.sortedBy { it.key }.joinToString(",") { "${it.key}:${it.value}" },
+            "episode_id_present" to !episodeId.isNullOrBlank(),
+            "casting" to isCasting,
+            "subtitle_callback_present" to true,
+        )
+        if (sources.isEmpty()) diagnostics.warn("load_links_received_no_sources")
 
-        for (link in sources) {
+        for ((sourceIndex, link) in sources.withIndex()) {
+            val route = resolverType(link)
+            val kind = sourceKind(link, route)
+            val safeRoute = if (kind == "gateway_token") "$gatewayHost/gp/resolve" else
+                CartoonAnimeDiagnosticSession.safeRoute(link)
+            diagnostics.info(
+                "source_resolution_started",
+                "source_index" to sourceIndex,
+                "source_kind" to kind,
+                "route" to safeRoute,
+                "source_chars" to link.length,
+            )
             try {
-                val route = resolverType(link)
                 if (!originalDownloadAttempted && episodeId != null && route == "ts") {
                     originalDownloadAttempted = true
                     val originalUrl = gatewayOriginalUrl(episodeId)
+                    diagnostics.info("original_download_resolution_started", "source_index" to sourceIndex)
                     val original = try {
-                        parseWorkerPayload(getGatewayText(originalUrl)).firstOrNull()
-                    } catch (_: Exception) {
+                        parseWorkerPayload(getGatewayText(originalUrl, diagnostics), diagnostics, originalUrl).firstOrNull()
+                    } catch (error: CancellationException) {
+                        throw error
+                    } catch (error: Exception) {
+                        diagnostics.exception("original_download_resolution_failed", error, "source_index" to sourceIndex)
                         null
                     }
                     if (original != null && emitted.add(original.first)) {
-                        emit("", original.first, original.second ?: "Original", callback, "تحميل")
+                        emit("", original.first, original.second ?: "Original", callback, diagnostics, "تحميل")
                         found = true
+                    } else {
+                        diagnostics.warn("original_download_link_not_found", "source_index" to sourceIndex)
                     }
                 }
 
@@ -1062,58 +1754,87 @@ class CartoonAnime(private val appContext: Context) : MainAPI() {
                     // V27 added gp:<opaque-token>; the gateway exposes separate watch/download actions.
                     link.startsWith("gp:", ignoreCase = true) -> {
                         val token = link.substring(3).trim()
-                        if (token.isBlank()) continue
+                        if (token.isBlank()) {
+                            diagnostics.warn("gateway_token_source_empty", "source_index" to sourceIndex)
+                            continue
+                        }
                         for (action in listOf("w", "d")) {
                             val resolved = try {
-                                resolveGatewayToken(token, action)
-                            } catch (_: Exception) {
+                                resolveGatewayToken(token, action, diagnostics)
+                            } catch (error: CancellationException) {
+                                throw error
+                            } catch (error: Exception) {
+                                diagnostics.exception(
+                                    "gateway_token_action_failed",
+                                    error,
+                                    "source_index" to sourceIndex,
+                                    "action" to action,
+                                    "token_length" to token.length,
+                                )
                                 emptyList()
                             }
-                            for ((vurl, quality) in resolved) {
-                                if (!emitted.add(vurl)) continue
+                            for ((videoUrl, quality) in resolved) {
+                                if (!emitted.add(videoUrl)) continue
                                 val label = if (action == "d") "تحميل" else null
-                                emit("", vurl, quality, callback, label)
+                                emit("", videoUrl, quality, callback, diagnostics, label)
                                 found = true
                             }
+                            diagnostics.info(
+                                "gateway_action_completed",
+                                "source_index" to sourceIndex,
+                                "action" to action,
+                                "resolved_count" to resolved.size,
+                            )
                         }
                     }
 
                     // Direct URLs on the V27 gateway also need a session-bound signature.
                     isGatewayUrl(link) -> {
-                        val response = getGatewayResponse(link)
+                        val tracked = getGatewayResponse(link, diagnostics, readBody = !isVideoUrl(link))
+                        val response = tracked.response
                         try {
                             val location = response.okhttpResponse.header("Location")
                             val finalUrl = when {
                                 !location.isNullOrBlank() -> try {
                                     URI(link).resolve(location).toString()
-                                } catch (_: Exception) {
+                                } catch (error: Exception) {
+                                    diagnostics.exception("gateway_location_parse_failed", error, "source_index" to sourceIndex)
                                     null
                                 }
                                 response.url.isNotBlank() && response.url != link -> response.url
                                 else -> null
                             }
                             val contentType = response.okhttpResponse.header("Content-Type").orEmpty()
+                            diagnostics.info(
+                                "gateway_direct_response",
+                                "source_index" to sourceIndex,
+                                "status" to response.code,
+                                "content_type" to contentType,
+                                "redirect_present" to !location.isNullOrBlank(),
+                                "final_route" to (finalUrl?.let { CartoonAnimeDiagnosticSession.safeRoute(it) } ?: "none"),
+                            )
                             if (finalUrl != null && isHttpUrl(finalUrl)) {
-                                if (emitted.add(finalUrl)) emit("", finalUrl, null, callback)
+                                if (emitted.add(finalUrl)) emit("", finalUrl, null, callback, diagnostics)
                                 found = true
                             } else if (
                                 isVideoUrl(link) || contentType.contains("video/", ignoreCase = true) ||
                                 contentType.contains("mpegurl", ignoreCase = true) ||
                                 contentType.contains("application/octet-stream", ignoreCase = true)
                             ) {
-                                if (emitted.add(link)) emit("", link, null, callback)
+                                if (emitted.add(link)) emit("", link, null, callback, diagnostics)
                                 found = true
-                            } else {
-                                for ((vurl, quality) in parseWorkerPayload(response.text)) {
-                                    if (!emitted.add(vurl)) continue
-                                    emit("", vurl, quality, callback)
+                            } else if (response.code in 200..299) {
+                                for ((videoUrl, quality) in parseWorkerPayload(tracked.bodyText.orEmpty(), diagnostics, link)) {
+                                    if (!emitted.add(videoUrl)) continue
+                                    emit("", videoUrl, quality, callback, diagnostics)
                                     found = true
                                 }
                             }
                         } finally {
                             try {
                                 response.okhttpResponse.close()
-                            } catch (_: Exception) {
+                            } catch (error: Exception) {
+                                diagnostics.exception("gateway_response_close_failed", error, "route" to link)
                             }
                         }
                     }
@@ -1122,47 +1843,58 @@ class CartoonAnime(private val appContext: Context) : MainAPI() {
                     route == "cdn" || route == "link" -> {
                         val proxyRoute = route ?: continue
                         val resolvedUrl = try {
-                            resolveGatewayRedirect(link, proxyRoute)
-                        } catch (_: Exception) {
+                            resolveGatewayRedirect(link, proxyRoute, diagnostics)
+                        } catch (error: CancellationException) {
+                            throw error
+                        } catch (error: Exception) {
+                            diagnostics.exception("gateway_redirect_resolution_failed", error, "source_index" to sourceIndex)
                             null
                         }
                         if (resolvedUrl != null && emitted.add(resolvedUrl)) {
-                            emit("", resolvedUrl, null, callback)
+                            emit("", resolvedUrl, null, callback, diagnostics)
                             found = true
                         } else if (isVideoUrl(link) && emitted.add(link)) {
-                            // Keep a direct fallback if the proxy does not have a route for this URL.
-                            emit("", link, null, callback)
+                            diagnostics.warn("gateway_proxy_unavailable_using_direct_video_fallback", "source_index" to sourceIndex)
+                            emit("", link, null, callback, diagnostics)
                             found = true
+                        } else if (resolvedUrl == null) {
+                            diagnostics.warn("gateway_source_not_resolved", "source_index" to sourceIndex, "resolver_route" to proxyRoute)
                         }
                     }
 
                     // ts links are streamed through V27's route proxy; gp/original above is the download path.
                     route == "ts" -> {
+                        val tsRoute = route ?: continue
                         val proxyUrl = try {
-                            gatewayProxyUrl(link, route)
-                        } catch (_: Exception) {
+                            gatewayProxyUrl(link, tsRoute)
+                        } catch (error: Exception) {
+                            diagnostics.exception("gateway_proxy_url_creation_failed", error, "source_index" to sourceIndex)
                             null
                         }
                         if (proxyUrl != null && emitted.add(proxyUrl)) {
                             try {
-                                emit("", proxyUrl, null, callback, "بوابة V27")
+                                emit("", proxyUrl, null, callback, diagnostics, "بوابة V27")
                                 found = true
-                            } catch (_: Exception) {
+                            } catch (error: CancellationException) {
+                                throw error
+                            } catch (error: Exception) {
+                                diagnostics.exception("gateway_proxy_link_emit_failed", error, "source_index" to sourceIndex)
                                 emitted.remove(proxyUrl)
                             }
                         }
                         if (isHttpUrl(link) && emitted.add(link)) {
-                            emit("", link, null, callback)
+                            emit("", link, null, callback, diagnostics)
                             found = true
                         }
                     }
 
                     // Google Photos pages alone are not playable; app-provided worker links are handled above.
-                    link.contains("photos.google.com") && !link.contains(".workers.dev") -> continue
+                    link.contains("photos.google.com") && !link.contains(".workers.dev") ->
+                        diagnostics.warn("google_photos_page_skipped_as_non_playable", "source_index" to sourceIndex)
 
                     // Direct media: do not fetch it here (which would download the whole file).
                     isVideoUrl(link) && !link.contains(".workers.dev") -> {
-                        if (emitted.add(link)) emit(link, link, null, callback)
+                        if (emitted.add(link)) emit(link, link, null, callback, diagnostics)
                         found = true
                     }
 
@@ -1170,38 +1902,41 @@ class CartoonAnime(private val appContext: Context) : MainAPI() {
                     link.contains(".workers.dev/video?url=") ||
                         link.contains("multiplecdnqualities") ||
                         link.contains(".workers.dev/?string=") -> {
-                        val resp = app.get(link, headers = workerHeaders(), timeout = 45)
-                        val parsed = parseWorkerPayload(resp.text)
+                        val tracked = getTrackedResponse(link, workerHeaders(), diagnostics, readBody = true)
+                        val response = tracked.response
+                        val parsed = parseWorkerPayload(tracked.bodyText.orEmpty(), diagnostics, link)
                         if (parsed.isNotEmpty()) {
-                            for ((vurl, quality) in parsed) {
-                                if (!emitted.add(vurl)) continue
-                                emit(link, vurl, quality, callback)
+                            for ((videoUrl, quality) in parsed) {
+                                if (!emitted.add(videoUrl)) continue
+                                emit(link, videoUrl, quality, callback, diagnostics)
                                 found = true
                             }
-                        } else if (resp.url != link && isVideoUrl(resp.url)) {
-                            if (emitted.add(resp.url)) emit(link, resp.url, null, callback)
+                        } else if (response.url != link && isVideoUrl(response.url)) {
+                            if (emitted.add(response.url)) emit(link, response.url, null, callback, diagnostics)
                             found = true
                         }
                     }
 
                     // Legacy workers that redirect to a direct media URL.
                     link.contains(".workers.dev/") -> {
-                        val resp = app.get(link, headers = workerHeaders(), timeout = 45)
-                        val finalUrl = resp.url
+                        val tracked = getTrackedResponse(link, workerHeaders(), diagnostics, readBody = true)
+                        val response = tracked.response
+                        val finalUrl = response.url
                         if (finalUrl.isNotBlank() && finalUrl != link) {
                             try {
-                                if (emitted.add(finalUrl)) emit(link, finalUrl, null, callback)
+                                if (emitted.add(finalUrl)) emit(link, finalUrl, null, callback, diagnostics)
                                 found = true
                             } finally {
                                 try {
-                                    resp.okhttpResponse.close()
-                                } catch (_: Exception) {
+                                    response.okhttpResponse.close()
+                                } catch (error: Exception) {
+                                    diagnostics.exception("worker_response_close_failed", error, "source_index" to sourceIndex)
                                 }
                             }
                         } else {
-                            for ((vurl, quality) in parseWorkerPayload(resp.text)) {
-                                if (!emitted.add(vurl)) continue
-                                emit(link, vurl, quality, callback)
+                            for ((videoUrl, quality) in parseWorkerPayload(tracked.bodyText.orEmpty(), diagnostics, link)) {
+                                if (!emitted.add(videoUrl)) continue
+                                emit(link, videoUrl, quality, callback, diagnostics)
                                 found = true
                             }
                         }
@@ -1209,14 +1944,33 @@ class CartoonAnime(private val appContext: Context) : MainAPI() {
 
                     // Any remaining direct video URL.
                     isVideoUrl(link) -> {
-                        if (emitted.add(link)) emit(link, link, null, callback)
+                        if (emitted.add(link)) emit(link, link, null, callback, diagnostics)
                         found = true
                     }
+
+                    else -> diagnostics.warn("source_kind_unhandled", "source_index" to sourceIndex, "route" to safeRoute)
                 }
-            } catch (_: Exception) {
-                // Continue with other servers if one endpoint has expired or is unavailable.
+                diagnostics.info(
+                    "source_resolution_completed",
+                    "source_index" to sourceIndex,
+                    "source_kind" to kind,
+                    "found_any_link" to found,
+                    "unique_links_so_far" to emitted.size,
+                )
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                diagnostics.exception(
+                    "source_resolution_failed_continuing",
+                    error,
+                    "source_index" to sourceIndex,
+                    "source_kind" to kind,
+                    "route" to safeRoute,
+                )
             }
         }
+        diagnostics.info("load_links_completed", "found" to found, "unique_links" to emitted.size)
+        if (!found) diagnostics.warn("load_links_returned_no_links", "source_count" to sources.size)
         return found
     }
 
@@ -1225,6 +1979,7 @@ class CartoonAnime(private val appContext: Context) : MainAPI() {
         url: String,
         quality: String?,
         callback: (ExtractorLink) -> Unit,
+        diagnostics: CartoonAnimeDiagnosticSession,
         label: String? = null
     ) {
         val q = quality?.trim()?.takeIf { it.isNotBlank() }
@@ -1239,27 +1994,45 @@ class CartoonAnime(private val appContext: Context) : MainAPI() {
             "Accept" to "*/*"
         )
         if (isGatewayUrl(url)) {
-            val token = ensureSession()
+            val token = ensureSession(diagnostics)
             headers.putAll(
                 signedRequestHeaders("GET", url, byteArrayOf(), token, includeAppVersion = false)
             )
             headers["Accept"] = "*/*"
+            diagnostics.info(
+                "stream_link_auth_configured",
+                "route" to url,
+                "session_token_length" to token.length,
+                "ecdsa_signature_present" to headers.containsKey("X-S-Sig"),
+            )
         }
         val parts = listOfNotNull(label?.takeIf { it.isNotBlank() }, q)
         val suffix = if (parts.isEmpty()) "" else " - ${parts.joinToString(" - ")}"
 
-        callback(
-            newExtractorLink(
-                source = this.name,
-                name = this.name + suffix,
-                url = url,
-                type = ExtractorLinkType.VIDEO
-            ) {
-                this.quality = parseQuality(q)
-                this.referer = ref
-                this.headers = headers
-            }
-        )
+        try {
+            callback(
+                newExtractorLink(
+                    source = this.name,
+                    name = this.name + suffix,
+                    url = url,
+                    type = ExtractorLinkType.VIDEO
+                ) {
+                    this.quality = parseQuality(q)
+                    this.referer = ref
+                    this.headers = headers
+                }
+            )
+            diagnostics.info(
+                "stream_link_emitted",
+                "route" to url,
+                "quality" to (q ?: "unknown"),
+                "label_present" to !label.isNullOrBlank(),
+                "referer_route" to (referer.takeIf { it.isNotBlank() }?.let { CartoonAnimeDiagnosticSession.safeRoute(it) } ?: "none"),
+            )
+        } catch (error: Exception) {
+            diagnostics.exception("stream_link_emit_failed", error, "route" to url)
+            throw error
+        }
     }
 
     private fun parseQuality(q: String?): Int {
