@@ -71,6 +71,16 @@ import org.jsoup.nodes.Element
 import java.net.URLEncoder
 import kotlin.coroutines.resume
 
+internal fun firstUsablePosterUrl(candidates: Iterable<String>, resolve: (String) -> String?): String? =
+    candidates.asSequence()
+        .flatMap { raw ->
+            raw.split(',').asSequence().map { part ->
+                part.trim().split(Regex("\\s+")).firstOrNull().orEmpty()
+            }
+        }
+        .mapNotNull(resolve)
+        .firstOrNull()
+
 class FaselHD(private val context: Context) : MainAPI() {
 
     override var name = "فاصل إعلاني (FaselHD)"
@@ -81,8 +91,8 @@ class FaselHD(private val context: Context) : MainAPI() {
     override val hasMainPage = true
     override val supportedTypes = setOf(TvType.Movie, TvType.TvSeries, TvType.Anime, TvType.AnimeMovie)
 
-    override var sequentialMainPage = false
-    override var sequentialMainPageDelay = 0L
+    override var sequentialMainPage = true
+    override var sequentialMainPageDelay = 400L
 
     companion object {
         @Volatile
@@ -274,7 +284,7 @@ class FaselHD(private val context: Context) : MainAPI() {
         if (!verification.allowed) return Jsoup.parse("", cleanUrl)
         verification.verifiedPage?.let { return it }
 
-        for (attempt in 1..2) {
+        for (attempt in 1..3) {
             try {
                 val response = app.get(
                     cleanUrl,
@@ -284,15 +294,15 @@ class FaselHD(private val context: Context) : MainAPI() {
                 )
                 val html = response.text
                 val document = Jsoup.parse(html, response.url)
-                if (response.code == 429 && attempt < 2) {
+                if (response.code == 429 && attempt < 3) {
                     delay(1_000L * attempt)
                     continue
                 }
-                if (isCloudflareChallenge(response.code, html) ||
-                    (response.code in 200..299 && html.isBlank())
-                ) {
-                    if (attempt < 2) {
-                        delay(500L * attempt)
+                val incompleteResponse = isCloudflareChallenge(response.code, html) ||
+                    (response.code in 200..299 && html.isBlank()) || response.code in 500..599
+                if (incompleteResponse) {
+                    if (attempt < 3) {
+                        delay(750L * attempt)
                         continue
                     }
                     return Jsoup.parse("", cleanUrl)
@@ -300,12 +310,9 @@ class FaselHD(private val context: Context) : MainAPI() {
                 return document
             } catch (cancelled: CancellationException) {
                 throw cancelled
-            } catch (error: Exception) {
-                if (attempt < 2 && (hasCloudflareStatusMessage(error.message.orEmpty()) ||
-                        error.message.orEmpty().contains("429")
-                    )
-                ) {
-                    delay(500L * attempt)
+            } catch (_: Exception) {
+                if (attempt < 3) {
+                    delay(750L * attempt)
                     continue
                 }
                 return Jsoup.parse("", cleanUrl)
@@ -388,11 +395,28 @@ class FaselHD(private val context: Context) : MainAPI() {
     }
 
     private fun Element.posterUrl(base: String = mainUrl): String? {
-        val raw = listOf("data-src", "data-lazy-src", "data-original", "data-original-src", "src")
-            .asSequence()
-            .map { attr(it).trim() }
-            .firstOrNull { it.isNotBlank() }
-        return toAbsolute(raw, base)
+        val candidates = mutableListOf<String>()
+        listOf(
+            "data-src",
+            "data-lazy-src",
+            "data-original",
+            "data-original-src",
+            "data-lazy",
+            "data-image",
+            "data-srcset",
+            "srcset",
+        ).forEach { attribute ->
+            attr(attribute).takeIf { it.isNotBlank() }?.let(candidates::add)
+        }
+        parent()?.takeIf { it.tagName().equals("picture", ignoreCase = true) }
+            ?.selectFirst("source[data-srcset], source[srcset]")
+            ?.let { source ->
+                source.attr("data-srcset").takeIf { it.isNotBlank() }?.let(candidates::add)
+                source.attr("srcset").takeIf { it.isNotBlank() }?.let(candidates::add)
+            }
+        attr("src").takeIf { it.isNotBlank() }?.let(candidates::add)
+
+        return firstUsablePosterUrl(candidates) { candidate -> toAbsolute(candidate, base) }
     }
 
     private fun Element.toSearchResult(base: String = mainUrl): SearchResponse? {
