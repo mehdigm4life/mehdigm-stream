@@ -2,10 +2,6 @@ name: Diagnose CartoonAnime Cloudflare Access
 
 on:
   workflow_dispatch:
-  push:
-    paths:
-      - '.github/workflows/diagnose-cartoonanime-cloudflare.yml'
-      - '.github/scripts/cartoonanime_cloudflare_probe.py'
 
 permissions:
   contents: read
