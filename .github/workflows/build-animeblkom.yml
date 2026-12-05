@@ -2,17 +2,6 @@ name: Build AnimeBlkom Plugin
 
 on:
   workflow_dispatch:
-  push:
-    paths:
-      - 'AnimeBlkom/**'
-      - 'plugins.json'
-      - 'build.gradle.kts'
-      - 'settings.gradle.kts'
-      - 'gradle.properties'
-      - 'gradle/**'
-      - 'gradlew'
-      - '.github/workflows/build-animeblkom.yml'
-
 permissions:
   contents: write
 

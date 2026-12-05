@@ -2,12 +2,6 @@ name: Build CimaNow Plugin
 
 on:
   workflow_dispatch:
-  push:
-    paths:
-      - 'CimaNow/**'
-      - 'build/CimaNow.png'
-      - '.github/workflows/build-cimanow.yml'
-
 permissions:
   contents: write
   checks: write

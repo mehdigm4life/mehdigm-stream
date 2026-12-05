@@ -2,9 +2,6 @@ name: Auto-Refresh TimeMovies Session Pool
 
 on:
   workflow_dispatch:
-  schedule:
-    - cron: '17 3 */3 * *'
-
 permissions:
   contents: write
 

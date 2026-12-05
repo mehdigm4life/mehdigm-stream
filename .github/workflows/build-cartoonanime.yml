@@ -2,11 +2,6 @@ name: Build CartoonAnime Plugin
 
 on:
   workflow_dispatch:
-  push:
-    paths:
-      - 'CartoonAnime/**'
-      - '.github/workflows/build-cartoonanime.yml'
-
 permissions:
   contents: write
 

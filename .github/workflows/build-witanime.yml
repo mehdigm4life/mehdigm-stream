@@ -12,12 +12,6 @@ on:
         description: "Optional expected anime title, used to reject a wrongly mapped HGCloud video"
         required: false
         type: string
-  push:
-    paths:
-      - 'WitAnime/**'
-      - 'scripts/hgcloud-live-smoke/**'
-      - '.github/workflows/build-witanime.yml'
-
 permissions:
   contents: write
 

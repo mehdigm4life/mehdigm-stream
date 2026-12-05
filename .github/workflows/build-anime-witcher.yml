@@ -2,16 +2,6 @@ name: Build Anime Witcher Plugin
 
 on:
   workflow_dispatch:
-  push:
-    paths:
-      - 'AnimeWitcher/**'
-      - 'plugins.json'
-      - 'build.gradle.kts'
-      - 'settings.gradle.kts'
-      - 'gradle/**'
-      - 'gradlew'
-      - '.github/workflows/build-anime-witcher.yml'
-
 permissions:
   contents: write
   checks: write

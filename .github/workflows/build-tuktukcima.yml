@@ -2,11 +2,6 @@ name: Build TukTukcima Plugin
 
 on:
   workflow_dispatch:
-  push:
-    paths:
-      - 'TukTukcima/**'
-      - '.github/workflows/build-tuktukcima.yml'
-
 permissions:
   contents: write
 
