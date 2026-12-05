@@ -26,37 +26,13 @@ import org.json.JSONObject
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.resume
 
 /**
- * Shows a normal, interactive WebView when FaselHD requires a Cloudflare check.
- * The user completes any challenge themselves; an already-cleared initial page continues automatically,
- * while one explicit confirmation returns a navigated WebView to the original URL. No challenge is simulated.
+ * Shows an interactive WebView for a manually completed Cloudflare check.
+ * A fresh CloudStream session can require an explicit confirmation even when the server reuses a clear page;
+ * no challenge interaction is automated or simulated.
  */
-internal class CloudflareVerificationState(
-    private val recheckGracePeriodMs: Long = 10_000L,
-    private val clockMs: () -> Long = { System.nanoTime() / 1_000_000L },
-) {
-    private val generation = AtomicLong(0L)
-    private val lastVerifiedAtMs = AtomicLong(Long.MIN_VALUE)
-
-    fun snapshot(): Long = generation.get()
-
-    fun recordVerifiedSession() {
-        lastVerifiedAtMs.set(clockMs())
-        generation.incrementAndGet()
-    }
-
-    fun needsRecheckAfterWaiting(snapshot: Long): Boolean {
-        if (generation.get() != snapshot) return true
-        val verifiedAt = lastVerifiedAtMs.get()
-        if (verifiedAt == Long.MIN_VALUE) return false
-        val ageMs = clockMs() - verifiedAt
-        return ageMs >= 0L && ageMs <= recheckGracePeriodMs
-    }
-}
-
 internal class ManualVerificationProgress(private val challengeUrl: String) {
     private var confirmationRequested = false
     private var stableReadyPageCount = 0
@@ -106,7 +82,12 @@ object CloudflareSolver {
     )
 
     @SuppressLint("SetJavaScriptEnabled")
-    suspend fun solve(activity: Activity?, url: String, userAgent: String): Document? =
+    suspend fun solve(
+        activity: Activity?,
+        url: String,
+        userAgent: String,
+        requireManualConfirmation: Boolean = false,
+    ): Document? =
         suspendCancellableCoroutine { continuation ->
             if (activity == null || activity.isFinishing || activity.isDestroyed) {
                 continuation.resume(null)
@@ -188,7 +169,11 @@ object CloudflareSolver {
                         setPadding(dp(activity, 8), dp(activity, 4), dp(activity, 8), dp(activity, 4))
                     }
                     val messageView = TextView(activity).apply {
-                        text = "أكمل تحقق Cloudflare يدويًا عند ظهوره. إذا كانت الصفحة الأصلية مفتوحة بالفعل فسيُتابع الطلب تلقائيًا؛ وإلا اضغط «تحقق والمتابعة» مرة واحدة."
+                        text = if (requireManualConfirmation) {
+                            "أكمل تحدي Cloudflare يدويًا ثم اضغط «تحقق والمتابعة» مرة واحدة لإنهاء التحقق لهذه الجلسة."
+                        } else {
+                            "أكمل تحقق Cloudflare يدويًا عند ظهوره. إذا كانت الصفحة الأصلية مفتوحة بالفعل فسيُتابع الطلب تلقائيًا؛ وإلا اضغط «تحقق والمتابعة» مرة واحدة."
+                        }
                         textSize = 14f
                         setTextColor(Color.rgb(220, 222, 228))
                         gravity = Gravity.CENTER_VERTICAL or Gravity.RIGHT
@@ -415,7 +400,11 @@ object CloudflareSolver {
                                 continueButton?.isEnabled = false
                                 scheduleVerificationPoll(0L)
                             } else {
-                                statusView?.text = "إذا كان التحقق منتهيًا فسيُتابع الطلب تلقائيًا؛ وإلا أكمله يدويًا واضغط «تحقق والمتابعة» مرة واحدة."
+                                statusView?.text = if (requireManualConfirmation) {
+                                    "حتى إذا لم يظهر التحدي بسبب ملفات الارتباط، اضغط «تحقق والمتابعة» مرة واحدة لإكمال هذه الجلسة."
+                                } else {
+                                    "إذا كان التحقق منتهيًا فسيُتابع الطلب تلقائيًا؛ وإلا أكمله يدويًا واضغط «تحقق والمتابعة» مرة واحدة."
+                                }
                                 continueButton?.isEnabled = true
                                 if (!initialPageFinished) {
                                     initialPageFinished = true
@@ -439,6 +428,7 @@ object CloudflareSolver {
                                                 finishedUrl = finishedUrl,
                                                 isReady = ready,
                                                 challengeActive = challengeActive,
+                                                requireManualConfirmation = requireManualConfirmation,
                                             )
                                             if (isAlreadyVerifiedInitialPage && verificationProgress.requestConfirmation() != null) {
                                                 continueButton?.isEnabled = false
@@ -620,7 +610,9 @@ object CloudflareSolver {
         finishedUrl: String,
         isReady: Boolean,
         challengeActive: Boolean,
-    ): Boolean = isReady &&
+        requireManualConfirmation: Boolean = false,
+    ): Boolean = !requireManualConfirmation &&
+        isReady &&
         !challengeActive &&
         isSameOriginUrl(pageUrl, targetUrl) &&
         (finishedUrl.isBlank() || isSamePageUrl(pageUrl, finishedUrl))

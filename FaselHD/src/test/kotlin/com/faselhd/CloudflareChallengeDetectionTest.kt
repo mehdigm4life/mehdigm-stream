@@ -85,20 +85,35 @@ class CloudflareChallengeDetectionTest {
     }
 
     @Test
-    fun requestsRecheckAfterAnotherOrRecentVerificationBeforeOpeningAnotherWebView() {
-        var nowMs = 1_000L
-        val state = CloudflareVerificationState(clockMs = { nowMs })
-        val firstRequestVersion = state.snapshot()
-        val queuedRequestVersion = state.snapshot()
+    fun allowsOnlyOneVerificationPerCloudStreamSessionAndResetsOnReentry() {
+        val state = CloudflareSessionState()
+        val firstSession = state.currentSession()
 
-        assertFalse(state.needsRecheckAfterWaiting(firstRequestVersion))
-        state.recordVerifiedSession()
-        assertTrue(state.needsRecheckAfterWaiting(firstRequestVersion))
-        assertTrue(state.needsRecheckAfterWaiting(queuedRequestVersion))
-        assertTrue(state.needsRecheckAfterWaiting(state.snapshot()))
+        assertFalse(state.isVerified(firstSession))
+        assertTrue(state.beginVerification(firstSession))
+        assertFalse(state.beginVerification(firstSession))
+        assertTrue(state.markVerified(firstSession))
+        assertTrue(state.isVerified(firstSession))
+        assertFalse(state.beginVerification(firstSession))
 
-        nowMs += 10_001L
-        assertFalse(state.needsRecheckAfterWaiting(state.snapshot()))
+        val nextSession = state.startNewSession()
+        assertTrue(nextSession > firstSession)
+        assertFalse(state.isVerified(nextSession))
+        assertTrue(state.beginVerification(nextSession))
+    }
+
+    @Test
+    fun cancelledPromptCannotReopenUntilACompletelyNewSession() {
+        val state = CloudflareSessionState()
+        val session = state.currentSession()
+
+        assertTrue(state.beginVerification(session))
+        // Cancellation leaves the session attempted but unverified.
+        assertFalse(state.isVerified(session))
+        assertFalse(state.beginVerification(session))
+
+        val nextSession = state.startNewSession()
+        assertTrue(state.beginVerification(nextSession))
     }
 
     @Test
@@ -140,6 +155,16 @@ class CloudflareChallengeDetectionTest {
                 finishedUrl = "https://faselhd.example/",
                 isReady = true,
                 challengeActive = false,
+            ),
+        )
+        assertFalse(
+            CloudflareSolver.shouldAutoContinueInitialPage(
+                pageUrl = "https://faselhd.example/",
+                targetUrl = "https://faselhd.example/watch/123",
+                finishedUrl = "https://faselhd.example/",
+                isReady = true,
+                challengeActive = false,
+                requireManualConfirmation = true,
             ),
         )
         assertFalse(

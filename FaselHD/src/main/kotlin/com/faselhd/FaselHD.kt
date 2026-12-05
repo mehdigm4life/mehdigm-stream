@@ -2,6 +2,7 @@ package com.faselhd
 
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.app.Application
 import android.app.Dialog
 import android.content.Context
 import android.graphics.Bitmap
@@ -87,9 +88,9 @@ class FaselHD(private val context: Context) : MainAPI() {
         @Volatile
         var redirectUrl: String? = null
 
-        // Share one verification flow across all FaselHD instances and queued HTTP requests.
+        // Share the session gate across FaselHD instances and overlapping requests.
         private val cfLock = Mutex()
-        private val cfVerificationState = CloudflareVerificationState()
+        private val cfSessionState = CloudflareSessionState()
     }
 
     // ------------------------------------------------------------------
@@ -105,6 +106,44 @@ class FaselHD(private val context: Context) : MainAPI() {
         val supplied = (context as? Activity)?.takeIf { !it.isFinishing && !it.isDestroyed }
         if (supplied != null) return supplied
         return CommonActivity.activity?.takeIf { !it.isFinishing && !it.isDestroyed }
+    }
+
+    private data class SessionVerificationResult(
+        val allowed: Boolean,
+        val verifiedPage: Document? = null,
+    )
+
+    private fun registerSessionLifecycle() {
+        val app = context.applicationContext as? Application ?: return
+        CloudflareSessionLifecycle.register(app, activeActivity(), cfSessionState)
+    }
+
+    /** Prompts once at the start of each foreground session, regardless of persisted Cloudflare cookies. */
+    private suspend fun ensureSessionVerified(url: String): SessionVerificationResult {
+        registerSessionLifecycle()
+        return cfLock.withLock {
+            val sessionId = cfSessionState.currentSession()
+            if (cfSessionState.isVerified(sessionId)) {
+                return@withLock SessionVerificationResult(allowed = true)
+            }
+
+            val activity = activeActivity() ?: return@withLock SessionVerificationResult(allowed = false)
+            if (!cfSessionState.beginVerification(sessionId)) {
+                return@withLock SessionVerificationResult(allowed = false)
+            }
+
+            val page = CloudflareSolver.solve(
+                activity = activity,
+                url = url,
+                userAgent = userAgent,
+                requireManualConfirmation = true,
+            ) ?: return@withLock SessionVerificationResult(allowed = false)
+
+            if (!cfSessionState.markVerified(sessionId)) {
+                return@withLock SessionVerificationResult(allowed = false)
+            }
+            SessionVerificationResult(allowed = true, verifiedPage = page)
+        }
     }
 
     private val userAgent: String by lazy {
@@ -144,6 +183,14 @@ class FaselHD(private val context: Context) : MainAPI() {
 
     // الموقع قد يحوّل إلى المضيف القياسي؛ احتفظ بجذر المضيف بعد أول تحويل ناجح.
     private suspend fun baseUrl(): String {
+        val verification = ensureSessionVerified(mainUrl)
+        if (!verification.allowed) return mainUrl.trimEnd('/')
+
+        verification.verifiedPage?.location()?.toHttpUrlOrNull()?.let { pageUrl ->
+            val base = "${pageUrl.scheme}://${pageUrl.host}"
+            redirectUrl = base
+            return base
+        }
         redirectUrl?.let { return it }
         return try {
             val response = app.get(
@@ -219,11 +266,14 @@ class FaselHD(private val context: Context) : MainAPI() {
         )
     }
 
-    // Keep ordinary HTTP attempts short; suspected Cloudflare/network failures get one visible WebView fallback.
+    // The session gate runs before HTTP, so a saved cookie never suppresses the one manual prompt.
+    // Once verified, later failures are retried quietly rather than reopening the WebView.
     private suspend fun smartGet(url: String, referer: String? = null): Document {
         val cleanUrl = toAbsolute(url, mainUrl) ?: url.trim()
-        val verificationVersion = cfVerificationState.snapshot()
-        var challengeDetected = false
+        val verification = ensureSessionVerified(cleanUrl)
+        if (!verification.allowed) return Jsoup.parse("", cleanUrl)
+        verification.verifiedPage?.let { return it }
+
         for (attempt in 1..2) {
             try {
                 val response = app.get(
@@ -238,139 +288,45 @@ class FaselHD(private val context: Context) : MainAPI() {
                     delay(1_000L * attempt)
                     continue
                 }
-                if ((response.code in 200..299 || response.code in 300..308) && html.isNotBlank() &&
-                    !isCloudflareChallenge(response.code, html)
-                ) {
-                    return document
-                }
                 if (isCloudflareChallenge(response.code, html) ||
                     (response.code in 200..299 && html.isBlank())
                 ) {
-                    challengeDetected = true
-                    break
+                    if (attempt < 2) {
+                        delay(500L * attempt)
+                        continue
+                    }
+                    return Jsoup.parse("", cleanUrl)
                 }
-                // Do not open a manual verification window for ordinary 4xx/5xx site errors.
                 return document
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
-                val message = error.message.orEmpty()
-                when {
-                    message.contains("429") && attempt < 2 -> delay(1_000L * attempt)
-                    hasCloudflareStatusMessage(message) -> {
-                        challengeDetected = true
-                        break
-                    }
-                    attempt == 2 -> {
-                        // A WebView uses Chromium's network stack and can succeed where OkHttp times out.
-                        challengeDetected = true
-                        break
-                    }
-                    else -> delay(250L * attempt)
-                }
-            }
-        }
-
-        if (!challengeDetected) return Jsoup.parse("", cleanUrl)
-        return cfLock.withLock {
-            // Requests that were blocked before another caller solved Cloudflare must not open a second WebView.
-            if (cfVerificationState.needsRecheckAfterWaiting(verificationVersion)) {
-                for (recheckAttempt in 0..2) {
-                    if (recheckAttempt > 0) delay(500L * recheckAttempt)
-                    val rechecked = try {
-                        app.get(
-                            cleanUrl,
-                            headers = getModernHeaders(cleanUrl, referer),
-                            timeout = 15L,
-                            allowRedirects = true,
-                        )
-                    } catch (cancelled: CancellationException) {
-                        throw cancelled
-                    } catch (_: Exception) {
-                        null
-                    } ?: return@withLock Jsoup.parse("", cleanUrl)
-
-                    val html = rechecked.text
-                    val page = Jsoup.parse(html, rechecked.url)
-                    val stillBlocked = isCloudflareChallenge(rechecked.code, html) ||
-                        (rechecked.code in 200..299 && html.isBlank())
-                    if (!stillBlocked) return@withLock page
-                }
-            }
-
-            val solved = CloudflareSolver.solve(activeActivity(), cleanUrl, userAgent)
-                ?: return@withLock Jsoup.parse("", cleanUrl)
-            cfVerificationState.recordVerifiedSession()
-            val solvedHtml = solved.outerHtml()
-
-            for (retryAttempt in 0..2) {
-                if (retryAttempt > 0) delay(500L * retryAttempt)
-                val retried = try {
-                    app.get(
-                        cleanUrl,
-                        headers = getModernHeaders(cleanUrl, referer),
-                        timeout = 15L,
-                        allowRedirects = true,
+                if (attempt < 2 && (hasCloudflareStatusMessage(error.message.orEmpty()) ||
+                        error.message.orEmpty().contains("429")
                     )
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (_: Exception) {
-                    null
+                ) {
+                    delay(500L * attempt)
+                    continue
                 }
-                if (retried != null) {
-                    val html = retried.text
-                    val page = Jsoup.parse(html, retried.url)
-                    val stillBlocked = isCloudflareChallenge(retried.code, html) ||
-                        (retried.code in 200..299 && html.isBlank())
-                    if (!stillBlocked) return@withLock page
-                }
+                return Jsoup.parse("", cleanUrl)
             }
-
-            if (!isCloudflareChallenge(200, solvedHtml)) solved
-            else Jsoup.parse("", cleanUrl)
         }
+        return Jsoup.parse("", cleanUrl)
     }
 
     private suspend fun executeRequestWithCloudflareRetry(requestBlock: suspend (String) -> String): String? {
-        val verificationVersion = cfVerificationState.snapshot()
         val base = baseUrl()
-        var currentCookies = runCatching { CookieManager.getInstance().getCookie(base) }.getOrNull().orEmpty()
-        val initialAttempt = requestWithCookies(requestBlock, currentCookies)
-        if (!initialAttempt.body.isNullOrBlank() && !initialAttempt.cloudflareBlocked) return initialAttempt.body
-        if (!initialAttempt.cloudflareBlocked) return null
+        val verification = ensureSessionVerified(base)
+        if (!verification.allowed) return null
 
-        return cfLock.withLock {
-            // A queued request can inherit the previous caller's fresh clearance cookie; retry before showing UI.
-            if (cfVerificationState.needsRecheckAfterWaiting(verificationVersion)) {
-                var stillBlocked = false
-                for (recheckAttempt in 0..2) {
-                    if (recheckAttempt > 0) delay(500L * recheckAttempt)
-                    currentCookies = runCatching { CookieManager.getInstance().getCookie(base) }.getOrNull().orEmpty()
-                    val rechecked = requestWithCookies(requestBlock, currentCookies)
-                    if (!rechecked.body.isNullOrBlank() && !rechecked.cloudflareBlocked) {
-                        return@withLock rechecked.body
-                    }
-                    if (!rechecked.cloudflareBlocked) return@withLock null
-                    stillBlocked = true
-                }
-                if (!stillBlocked) return@withLock null
-            }
-
-            val solved = CloudflareSolver.solve(activeActivity(), base, userAgent)
-                ?: return@withLock null
-            cfVerificationState.recordVerifiedSession()
-
-            for (retryAttempt in 0..2) {
-                if (retryAttempt > 0) delay(500L * retryAttempt)
-                currentCookies = runCatching { CookieManager.getInstance().getCookie(base) }.getOrNull().orEmpty()
-                val retried = requestWithCookies(requestBlock, currentCookies)
-                if (!retried.body.isNullOrBlank() && !retried.cloudflareBlocked) {
-                    return@withLock retried.body
-                }
-                if (!retried.cloudflareBlocked) return@withLock null
-            }
-            null
+        repeat(3) { attempt ->
+            val cookies = runCatching { CookieManager.getInstance().getCookie(base) }.getOrNull().orEmpty()
+            val result = requestWithCookies(requestBlock, cookies)
+            if (!result.body.isNullOrBlank() && !result.cloudflareBlocked) return result.body
+            if (!result.cloudflareBlocked || attempt == 2) return null
+            delay(500L * (attempt + 1))
         }
+        return null
     }
 
     private suspend fun makeAjaxRequest(
