@@ -30,7 +30,23 @@ jobs:
         run: chmod +x gradlew
 
       - name: Test FaselHD plugin
-        run: ./gradlew :FaselHD:testDebugUnitTest --no-daemon --stacktrace --console=plain
+        shell: bash
+        run: |
+          set +e
+          ./gradlew :FaselHD:testDebugUnitTest --no-daemon --stacktrace --console=plain > "$RUNNER_TEMP/faselhd-test.log" 2>&1
+          status=$?
+          cat "$RUNNER_TEMP/faselhd-test.log"
+          if [ "$status" -ne 0 ]; then
+            summary=$(grep -Ei '(^e: |error:|exception|assertionerror|expected:|actual:|but was:|failed|failures|what went wrong|could not|execution failed|build failed|task .*failed|unresolved reference|type mismatch|overload resolution ambiguity)' "$RUNNER_TEMP/faselhd-test.log" | tail -n 20 | tr '\n' ' ')
+            if [ -z "$summary" ]; then
+              summary=$(tail -n 20 "$RUNNER_TEMP/faselhd-test.log" | tr '\n' ' ')
+            fi
+            summary=${summary//'%'/'%25'}
+            summary=${summary//$'\r'/'%0D'}
+            summary=${summary//$'\n'/'%0A'}
+            echo "::error title=FaselHD test failure::$summary"
+          fi
+          exit "$status"
 
       - name: Build FaselHD plugin
         run: ./gradlew :FaselHD:make --no-daemon --stacktrace --console=plain
