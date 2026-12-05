@@ -126,6 +126,7 @@ class AnimeBlkom(private val context: Context) : MainAPI() {
 
     private val cloudflareMutex = Mutex()
     private val cloudflareRequestTracker = AnimeBlkomCloudflareRequestTracker()
+    private val requestGate = globalRequestGate
     private val cloudflareSessionPreferences by lazy {
         context.applicationContext.getSharedPreferences(CF_SESSION_PREFS, Context.MODE_PRIVATE)
     }
@@ -528,6 +529,7 @@ class AnimeBlkom(private val context: Context) : MainAPI() {
                 "handoff.boundary",
                 "stage" to "load_links_returned",
                 "player_result_observed" to false,
+                "player_http_status_observed" to false,
                 "cloudstream_download_result_observed" to false,
             )
             result
@@ -1147,9 +1149,28 @@ class AnimeBlkom(private val context: Context) : MainAPI() {
             "host" to source.host,
             "source_kind" to source.kind,
         )
+        val extractorStartedAt = SystemClock.elapsedRealtime()
         try {
-            loadExtractor(candidate.url, refererUrl, subtitleCallback, callback)
-            diagnostics.info("extractor.finish", "server" to serverId, "status" to "returned")
+            requestGate.withHost(
+                host = source.host,
+                onWait = { waitMillis, reason ->
+                    diagnostics.info(
+                        "extractor.request.gate_wait",
+                        "server" to serverId,
+                        "host" to source.host,
+                        "wait_ms" to waitMillis,
+                        "reason" to reason,
+                    )
+                },
+            ) {
+                loadExtractor(candidate.url, refererUrl, subtitleCallback, callback)
+            }
+            diagnostics.info(
+                "extractor.finish",
+                "server" to serverId,
+                "status" to "returned",
+                "duration_ms" to (SystemClock.elapsedRealtime() - extractorStartedAt),
+            )
         } catch (cancelled: CancellationException) {
             diagnostics.warn("extractor.cancelled", "server" to serverId)
             throw cancelled
@@ -1158,6 +1179,7 @@ class AnimeBlkom(private val context: Context) : MainAPI() {
                 "extractor.exception",
                 "server" to serverId,
                 "exception" to exception.javaClass.simpleName,
+                "duration_ms" to (SystemClock.elapsedRealtime() - extractorStartedAt),
             )
             // Keep resolving the remaining providers when a single host is offline or unsupported.
         }
@@ -1427,7 +1449,38 @@ class AnimeBlkom(private val context: Context) : MainAPI() {
                     "clearance_sent" to clearanceSent,
                 )
             }
-            val response = app.get(url, headers = headers)
+            val requestHost = source?.host ?: AnimeBlkomDiagnosticSession.describeSource(url).host
+            val response = requestGate.withHost(
+                host = requestHost,
+                onWait = { waitMillis, reason ->
+                    diagnostics?.info(
+                        "http.request.gate_wait",
+                        "role" to requestRole,
+                        "attempt" to attempt,
+                        "host" to requestHost,
+                        "wait_ms" to waitMillis,
+                        "reason" to reason,
+                    )
+                },
+            ) {
+                app.get(url, headers = headers).also { httpResponse ->
+                    requestGate.recordResponse(
+                        host = requestHost,
+                        statusCode = httpResponse.code,
+                        retryAfter = httpResponse.headers["retry-after"],
+                    )?.let { cooldown ->
+                        diagnostics?.warn(
+                            "http.host.cooldown",
+                            "role" to requestRole,
+                            "host" to requestHost,
+                            "http_code" to httpResponse.code,
+                            "reason" to cooldown.reason,
+                            "cooldown_ms" to cooldown.cooldownMillis,
+                            "retry_after_ms" to (cooldown.retryAfterMillis ?: -1L),
+                        )
+                    }
+                }
+            }
             val htmlResponse = SiteHtmlResponse(
                 code = response.code,
                 body = response.text,
@@ -1964,6 +2017,7 @@ class AnimeBlkom(private val context: Context) : MainAPI() {
         const val CLOUDFLARE_TIMEOUT_MS = 180_000L
         const val WEBVIEW_AUTO_CAPTURE_DELAY_MS = 750L
         const val MAX_CONCURRENT_RESOLVERS = 2
+        private val globalRequestGate = AnimeBlkomRequestGate()
         private const val CF_SESSION_PREFS = "animeblkom_cf_session_v1"
         private const val KEY_CF_COOKIES = "cf_cookies"
         private const val KEY_CF_ORIGIN = "cf_origin"
