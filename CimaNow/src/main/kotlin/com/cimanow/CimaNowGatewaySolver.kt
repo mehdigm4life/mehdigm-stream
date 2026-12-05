@@ -42,6 +42,7 @@ import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.resume
 
 /**
@@ -60,8 +61,9 @@ import kotlin.coroutines.resume
  * likewise not an Android WebView or CloudStream runtime test.
  *
  * The solver also manages the gateway session and `X-Requested-With` suppression, follows allowed
- * popup destinations, waits for the site's countdown, and reveals the page for manual CAPTCHA/overlay
- * interaction. A V8 `/watching/` fallback handles pages OkHttp+Rhino cannot decode.
+ * popup destinations, waits for the site's countdown, and reveals the gateway for a real user tap
+ * when its continue button, a CAPTCHA, or a WAF response requires interaction. A V8 `/watching/`
+ * fallback handles pages OkHttp+Rhino cannot decode.
  */
 object CimaNowGatewaySolver {
 
@@ -75,6 +77,31 @@ object CimaNowGatewaySolver {
         val watchEmbeds: List<Pair<String, String>>,
         val downloads: List<CimaNowCrypto.DownloadEntry>,
     )
+
+    internal enum class ManualInteractionReason {
+        HTTP_403,
+        WAF,
+        BROWSER,
+        ADBLOCK,
+        CAPTCHA,
+        OVERLAY,
+        WATCH_BUTTON,
+        WAITING_BUTTON,
+    }
+
+    internal fun manualInteractionReason(
+        probeResult: String,
+        mainFrameHttp403: Boolean = false,
+    ): ManualInteractionReason? = when {
+        mainFrameHttp403 -> ManualInteractionReason.HTTP_403
+        probeResult == "ERR:WAF" -> ManualInteractionReason.WAF
+        probeResult == "ERR:BROWSER" -> ManualInteractionReason.BROWSER
+        probeResult == "ERR:ADBLOCK" -> ManualInteractionReason.ADBLOCK
+        probeResult == "ERR:CAPTCHA" -> ManualInteractionReason.CAPTCHA
+        probeResult.startsWith("OVL:") -> ManualInteractionReason.OVERLAY
+        probeResult.startsWith("BTN:") -> ManualInteractionReason.WATCH_BUTTON
+        else -> null
+    }
 
     private data class CachedToken(val mintedWatchingUrl: String, val expiresAtMs: Long)
 
@@ -504,6 +531,7 @@ object CimaNowGatewaySolver {
         var webViewRef: WebView? = null
         var documentStartShim: Any? = null
         val popupWebViews = ArrayList<WebView>(2)
+        val mainFrame403Seen = AtomicBoolean(false)
         val mainHandler = Handler(Looper.getMainLooper())
 
         return try {
@@ -764,6 +792,7 @@ object CimaNowGatewaySolver {
                         errorResponse: WebResourceResponse?,
                     ) {
                         if (request?.isForMainFrame == true) {
+                            if (errorResponse?.statusCode == 403) mainFrame403Seen.set(true)
                             logWarn("Attempt #$attempt HTTP ${errorResponse?.statusCode} on ${request.url.toString().take(90)}")
                         }
                     }
@@ -795,11 +824,10 @@ object CimaNowGatewaySolver {
             withTimeoutOrNull(timeoutMs) {
                 val startedMs = SystemClock.uptimeMillis()
                 var firstBtnSeenMs = 0L
-                var btnTapCount = 0
                 var manualInteractionVisible = false
                 var activePageKey = ""
 
-                suspend fun revealGatewayForManualInteraction(reason: String) {
+                suspend fun revealGatewayForManualInteraction(reason: ManualInteractionReason) {
                     if (manualInteractionVisible) return
                     manualInteractionVisible = true
                     onManualVerificationRequired()
@@ -818,11 +846,23 @@ object CimaNowGatewaySolver {
                             webView.requestFocus()
                             webView.bringToFront()
                         }
-                        Toast.makeText(
-                            activity,
-                            "CimaNow: أكمل اختبار التحقق ثم اضغط «مشاهدة» للمتابعة.",
-                            Toast.LENGTH_LONG,
-                        ).show()
+                        val instruction = when (reason) {
+                            ManualInteractionReason.HTTP_403,
+                            ManualInteractionReason.WAF ->
+                                "CimaNow: أكمل أي تحقق ظاهر في صفحة البوابة؛ ستتابع الإضافة بعد التحويل."
+                            ManualInteractionReason.WATCH_BUTTON ->
+                                "CimaNow: انتهى العدّاد. اضغط زر المتابعة الظاهر لإكمال المشاهدة."
+                            ManualInteractionReason.WAITING_BUTTON ->
+                                "CimaNow: انتظر ظهور زر المتابعة واضغطه؛ ستتابع الإضافة تلقائيًا."
+                            ManualInteractionReason.CAPTCHA ->
+                                "CimaNow: أكمل اختبار التحقق يدويًا؛ ستتابع الإضافة بعد نجاحه."
+                            ManualInteractionReason.OVERLAY ->
+                                "CimaNow: أغلق الإعلان الذي يغطي الصفحة ثم اضغط زر المتابعة."
+                            ManualInteractionReason.BROWSER,
+                            ManualInteractionReason.ADBLOCK ->
+                                "CimaNow: اتبع تعليمات صفحة البوابة ثم اضغط زر المتابعة إن ظهر."
+                        }
+                        Toast.makeText(activity, instruction, Toast.LENGTH_LONG).show()
                     }
                 }
 
@@ -842,7 +882,6 @@ object CimaNowGatewaySolver {
                         if (pageKey != activePageKey) {
                             activePageKey = pageKey
                             firstBtnSeenMs = 0L
-                            btnTapCount = 0
                             val route = runCatching {
                                 val uri = URI(CimaNowNetwork.encodeUrl(currentUrl))
                                 "${uri.host}${uri.path}"
@@ -860,46 +899,42 @@ object CimaNowGatewaySolver {
 
                     if (deferred.isCompleted || probeResult == "DONE") break
 
-                    if (probeResult == "ERR:CAPTCHA" || probeResult.startsWith("OVL:")) {
-                        revealGatewayForManualInteraction(probeResult.substringBefore(':'))
-                        continue
-                    }
-
-                    if (probeResult == "ERR:WAF" || probeResult == "ERR:BROWSER" || probeResult == "ERR:ADBLOCK") {
-                        logWarn("Attempt #$attempt gateway rejected page ($probeResult) at ${elapsedMs}ms")
-                        deferred.complete(null)
-                        break
-                    }
-
                     if (firstBtnSeenMs == 0L && probeResult.contains("HASBTN")) {
                         firstBtnSeenMs = SystemClock.uptimeMillis()
                         logInfo("Attempt #$attempt Stage B #downloadbtn detected at ${elapsedMs}ms (wv=${webViewRef?.width}x${webViewRef?.height})")
+                    } else if (firstBtnSeenMs == 0L && probeResult.startsWith("BTN:")) {
+                        firstBtnSeenMs = nowMs
                     }
-                    if (firstBtnSeenMs > 0L && nowMs - firstBtnSeenMs >= 12_000L && probeResult.startsWith("WAIT:HASBTN")) {
-                        revealGatewayForManualInteraction("watch button remained unavailable after countdown")
+
+                    manualInteractionReason(
+                        probeResult = probeResult,
+                        mainFrameHttp403 = mainFrame403Seen.getAndSet(false),
+                    )?.let { reason ->
+                        revealGatewayForManualInteraction(reason)
+                    }
+
+                    if (probeResult == "ERR:WAF" || probeResult == "ERR:BROWSER" || probeResult == "ERR:ADBLOCK") {
+                        logWarn("Attempt #$attempt gateway blocked automated access ($probeResult) at ${elapsedMs}ms; keeping the page open for manual interaction")
+                        continue
+                    }
+                    if (probeResult == "ERR:CAPTCHA" || probeResult.startsWith("OVL:") || probeResult.startsWith("BTN:")) {
+                        // Do not synthesize a click for the redirect page's final button. The HAR
+                        // shows this click starts the site's get-link handshake; keep the real page
+                        // visible and let the user tap it in the same WebView session.
                         continue
                     }
 
-                    when {
-                        probeResult.startsWith("URL:") -> {
-                            normalizeMintedWatchingUrl(probeResult.removePrefix("URL:"))?.let { minted ->
-                                logInfo("Attempt #$attempt probe extracted watching URL at ${elapsedMs}ms")
-                                deferred.complete(minted)
-                            }
-                            if (deferred.isCompleted) break
+                    if (firstBtnSeenMs > 0L && nowMs - firstBtnSeenMs >= 12_000L && probeResult.startsWith("WAIT:HASBTN")) {
+                        revealGatewayForManualInteraction(ManualInteractionReason.WAITING_BUTTON)
+                        continue
+                    }
+
+                    if (probeResult.startsWith("URL:")) {
+                        normalizeMintedWatchingUrl(probeResult.removePrefix("URL:"))?.let { minted ->
+                            logInfo("Attempt #$attempt probe extracted watching URL at ${elapsedMs}ms")
+                            deferred.complete(minted)
                         }
-                        probeResult.startsWith("BTN:") -> {
-                            if (firstBtnSeenMs == 0L) firstBtnSeenMs = nowMs
-                            val countdownPassed = nowMs - firstBtnSeenMs >= 10_000L
-                            if (!manualInteractionVisible && btnTapCount == 0 && countdownPassed) {
-                                val target = parseCssTapTarget(probeResult.removePrefix("BTN:"))
-                                if (target != null) {
-                                    btnTapCount++
-                                    logInfo("Attempt #$attempt tapping the visible watch button once css=(${target.cssX.toInt()},${target.cssY.toInt()}) vp=${target.viewportW.toInt()}x${target.viewportH.toInt()}")
-                                    dispatchTrustedTap(containerRef, webViewRef, target)
-                                }
-                            }
-                        }
+                        if (deferred.isCompleted) break
                     }
                 }
                 deferred.await()
