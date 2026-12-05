@@ -256,6 +256,30 @@ class CimaNowLiveE2ETest {
     }
 
     @Test
+    fun testInteractiveRedirectButtonAndWafRequireVisibleManualWebView() {
+        assertEquals(
+            CimaNowGatewaySolver.ManualInteractionReason.WATCH_BUTTON,
+            CimaNowGatewaySolver.manualInteractionReason("BTN:180,420,393,873"),
+        )
+        assertEquals(
+            CimaNowGatewaySolver.ManualInteractionReason.WAF,
+            CimaNowGatewaySolver.manualInteractionReason("ERR:WAF"),
+        )
+        assertEquals(
+            CimaNowGatewaySolver.ManualInteractionReason.HTTP_403,
+            CimaNowGatewaySolver.manualInteractionReason("WAIT", mainFrameHttp403 = true),
+        )
+        assertEquals(
+            CimaNowGatewaySolver.ManualInteractionReason.CAPTCHA,
+            CimaNowGatewaySolver.manualInteractionReason("ERR:CAPTCHA"),
+        )
+        assertNull(CimaNowGatewaySolver.manualInteractionReason("WAIT:HASBTN:CD=8:DONE=false"))
+
+        val probe = CimaNowGatewaySolver.buildReadOnlyGatewayProbeJs(countdownElapsed = true)
+        assertTrue("The ready countdown button must be surfaced for a physical tap", probe.contains("return 'BTN:'"))
+    }
+
+    @Test
     fun testV15BinaryBootstrapBlobAndCoreXhrBridge() {
         val coreUrl =
             "/wp-content/themes/Cima%20Now%20New/core.php?action=kx&token=fixture&f=13&n=271&t=nonce"
