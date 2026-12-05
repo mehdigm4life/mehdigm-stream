@@ -7,6 +7,6 @@ import com.lagradost.cloudstream3.plugins.Plugin
 @CloudstreamPlugin
 class CartoonAnimePlugin : Plugin() {
     override fun load(context: Context) {
-        registerMainAPI(CartoonAnime())
+        registerMainAPI(CartoonAnime(context.applicationContext))
     }
 }
