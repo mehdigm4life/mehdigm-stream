@@ -5,7 +5,10 @@ import java.net.URI
 internal data class AnimeBlkomCookiePair(
     val name: String,
     val value: String,
-)
+) {
+    fun asSetCookieHeader(domain: String): String =
+        "$name=$value; Domain=.$domain; Path=/; Secure; HttpOnly"
+}
 
 internal data class AnimeBlkomCloudflareSession(
     val cookieHeader: String,
@@ -46,6 +49,33 @@ internal object AnimeBlkomCookieSession {
         }
         return cookies.values.toList()
     }
+
+    /** Extracts only name/value pairs; Set-Cookie attributes are never sent as request cookies. */
+    fun cookieHeaderFromSetCookieHeaders(headers: Iterable<String>): String? {
+        val cookies = LinkedHashMap<String, AnimeBlkomCookiePair>()
+        headers.forEach { rawHeader ->
+            val pair = rawHeader.substringBefore(';').trim()
+            val separator = pair.indexOf('=')
+            if (separator <= 0) return@forEach
+            val name = pair.substring(0, separator).trim()
+            val value = pair.substring(separator + 1).trim()
+            if (name.isBlank() || value.isBlank() || name.any { it.isWhitespace() || it == ';' }) {
+                return@forEach
+            }
+            cookies[name.lowercase()] = AnimeBlkomCookiePair(name, value)
+        }
+        return cookies.values.joinToString("; ") { "${it.name}=${it.value}" }
+            .takeIf(String::isNotBlank)
+    }
+
+    fun cloudflareCookieNames(header: String?): List<String> = parseCookieHeader(header)
+        .filter { isCloudflareCookie(it.name) }
+        .map { it.name }
+
+    fun removeCloudflareCookies(header: String?): String? = parseCookieHeader(header)
+        .filterNot { isCloudflareCookie(it.name) }
+        .joinToString("; ") { "${it.name}=${it.value}" }
+        .takeIf(String::isNotBlank)
 
     fun cloudflareCookieHeader(header: String?): String? {
         val cloudflareCookies = parseCookieHeader(header).filter { isCloudflareCookie(it.name) }
