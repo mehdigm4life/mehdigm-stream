@@ -35,7 +35,26 @@ jobs:
         run: chmod +x gradlew
 
       - name: Test and build CartoonAnime plugin
-        run: ./gradlew :CartoonAnime:testDebugUnitTest :CartoonAnime:make
+        shell: bash
+        run: |
+          set +e
+          ./gradlew :CartoonAnime:testDebugUnitTest :CartoonAnime:make --console=plain --stacktrace 2>&1 | tee "$RUNNER_TEMP/cartoonanime-gradle.log"
+          gradle_status=${PIPESTATUS[0]}
+          if [ "$gradle_status" -ne 0 ]; then
+            GRADLE_LOG="$RUNNER_TEMP/cartoonanime-gradle.log" python3 - <<'PY'
+          import os, re
+          from pathlib import Path
+          lines = Path(os.environ["GRADLE_LOG"]).read_text(errors="replace").splitlines()
+          pattern = re.compile(r"(^e: |error:|FAILURE:|What went wrong:|Execution failed|failed with an exception|Unresolved reference|Type mismatch|Could not resolve|Could not find|Could not get|No matching variant|Expected:|Actual:|AssertionError|FAILED$|BUILD FAILED)", re.I)
+          details = [line.strip() for line in lines if pattern.search(line)]
+          if not details:
+              details = [line.strip() for line in lines[-40:]]
+          for line in details[-25:]:
+              safe = line.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A").replace("::", "%3A%3A")
+              print(f"::error title=CartoonAnime test/build failure detail::{safe[:1000]}")
+          PY
+          fi
+          exit "$gradle_status"
 
       - name: Upload CartoonAnime.cs3 artifact
         uses: actions/upload-artifact@v4
