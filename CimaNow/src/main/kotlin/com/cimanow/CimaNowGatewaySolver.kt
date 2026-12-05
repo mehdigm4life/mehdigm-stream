@@ -26,7 +26,6 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -43,34 +42,32 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
-import kotlin.coroutines.resume
 
 /**
  * CimaNow's `/loadon/` countdown/Turnstile bridge and `/watching/` extraction fallback.
  *
- * On Android, gateway minting tries the stock WebView identity first. If that attempt does not mint
- * a URL, a second attempt uses the installed Chromium version in a desktop Linux UA, applies matching
- * UA Client Hints metadata where the host exposes AndroidX WebKit and the installed WebView supports
- * it, and installs a gateway-origin-restricted document-start shim for the WebView-only `window.chrome`
- * and `Notification` markers. The module bundles AndroidX WebKit into its plugin DEX because the
- * official `.cs3` packaging task does not bundle external AARs; APIs remain feature-guarded for older
- * System WebView versions. The desktop-UA retry still works if a compatibility API is unavailable.
+ * On Android, the gateway WebView uses a mobile Chrome-compatible User-Agent derived from the
+ * installed Chromium version: it removes only Android WebView's `; wv` and `Version/4.0` markers,
+ * keeps the device's Android/mobile identity, and aligns User-Agent Client Hints when supported.
+ * This is browser compatibility, not a full Chrome process or a way to override a server-side WAF.
+ * Only actual interactive challenges are exposed for user action; static access-denial pages fail fast.
+ * AndroidX WebKit is bundled because the official `.cs3` packaging task does not bundle external
+ * AARs; its optional APIs remain feature-guarded for older System WebView versions.
  *
- * These changes are a compatibility workaround based on the gateway's browser-gate diagnostics,
- * not a claim of successful validation on a physical CloudStream device. The JVM/desktop CI path is
- * likewise not an Android WebView or CloudStream runtime test.
+ * The JVM/desktop CI path does not exercise a physical Android WebView or CloudStream runtime.
  *
  * The solver also manages the gateway session and `X-Requested-With` suppression, follows allowed
- * popup destinations, waits for the site's countdown, and reveals the gateway for a real user tap
- * when its continue button, a CAPTCHA, or a WAF response requires interaction. A V8 `/watching/`
- * fallback handles pages OkHttp+Rhino cannot decode.
+ * popup destinations, and waits for the site's countdown. It exposes only genuine user actions
+ * (a detected CAPTCHA or the site's visible continue button); a static HTTP 403/WAF denial is
+ * reported as a hard failure, not presented as something a tap can fix. A V8 `/watching/` fallback
+ * handles pages OkHttp+Rhino cannot decode.
  */
 object CimaNowGatewaySolver {
 
     private const val TAG = "CimaNowGW"
     private const val TOKEN_TTL_MS = 15 * 60 * 1000L
-    private const val ATTEMPT_1_TIMEOUT_MS = 60_000L
-    private const val ATTEMPT_2_TIMEOUT_MS = 28_000L
+    private const val GATEWAY_TIMEOUT_MS = 60_000L
+    private const val MAIN_FRAME_403_SETTLE_MS = 8_000L
     private const val WATCHING_WV_TIMEOUT_MS = 18_000L
 
     data class WebViewWatchingResult(
@@ -79,29 +76,22 @@ object CimaNowGatewaySolver {
     )
 
     internal enum class ManualInteractionReason {
-        HTTP_403,
-        WAF,
-        BROWSER,
-        ADBLOCK,
         CAPTCHA,
         OVERLAY,
         WATCH_BUTTON,
         WAITING_BUTTON,
     }
 
-    internal fun manualInteractionReason(
-        probeResult: String,
-        mainFrameHttp403: Boolean = false,
-    ): ManualInteractionReason? = when {
-        mainFrameHttp403 -> ManualInteractionReason.HTTP_403
-        probeResult == "ERR:WAF" -> ManualInteractionReason.WAF
-        probeResult == "ERR:BROWSER" -> ManualInteractionReason.BROWSER
-        probeResult == "ERR:ADBLOCK" -> ManualInteractionReason.ADBLOCK
+    internal fun manualInteractionReason(probeResult: String): ManualInteractionReason? = when {
         probeResult == "ERR:CAPTCHA" -> ManualInteractionReason.CAPTCHA
         probeResult.startsWith("OVL:") -> ManualInteractionReason.OVERLAY
         probeResult.startsWith("BTN:") -> ManualInteractionReason.WATCH_BUTTON
         else -> null
     }
+
+    internal fun isNonInteractiveGatewayBlock(probeResult: String, mainFrameHttp403: Boolean = false): Boolean =
+        probeResult == "ERR:WAF" || probeResult == "ERR:BROWSER" || probeResult == "ERR:ADBLOCK" ||
+            (mainFrameHttp403 && probeResult == "WAIT")
 
     private data class CachedToken(val mintedWatchingUrl: String, val expiresAtMs: Long)
 
@@ -162,27 +152,24 @@ object CimaNowGatewaySolver {
         tokenCache.remove(cacheKey(itemUrl))
     }
 
-    /**
-     * Prior gateway diagnostics rejected Android/WebView UA + Client Hints variants. Prepare a
-     * desktop identity using this device's installed Chromium version so the UA string and optional
-     * Sec-CH-UA metadata can stay internally consistent. This remains unverified on a real device.
-     */
-    internal fun desktopWebViewUserAgent(rawUa: String): String {
-        val version = Regex("""Chrome/([0-9]+(?:\.[0-9]+){1,3})""", RegexOption.IGNORE_CASE)
-            .find(rawUa)
-            ?.groupValues
-            ?.get(1)
-            ?.takeIf { it.isNotBlank() }
-            ?: "131.0.0.0"
-        return "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/$version Safari/537.36"
+    internal fun chromeCompatibleAndroidUserAgent(rawUa: String): String {
+        val trimmed = rawUa.trim()
+        if (!trimmed.contains("Android", ignoreCase = true) ||
+            !Regex("""Chrome/[0-9]+(?:\.[0-9]+){1,3}""", RegexOption.IGNORE_CASE).containsMatchIn(trimmed)
+        ) {
+            return trimmed
+        }
+        return trimmed
+            .replace(Regex(""";\s*wv(?=\))""", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("""\bVersion/[0-9.]+\s+""", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("\\s+"), " ")
     }
 
-    internal fun buildGatewayDocumentStartShim(): String = """
-        (function(){
-            try { delete window.chrome; } catch (e) {}
-            try { delete window.Notification; } catch (e) {}
-        })();
-    """.trimIndent()
+    internal fun isChromeCompatibleAndroidUserAgent(userAgent: String): Boolean =
+        userAgent.contains("Android", ignoreCase = true) &&
+            userAgent.contains("Chrome/", ignoreCase = true) &&
+            !Regex(""";\s*wv(?=\))""", RegexOption.IGNORE_CASE).containsMatchIn(userAgent) &&
+            !Regex("""\bVersion/[0-9.]+\s+""", RegexOption.IGNORE_CASE).containsMatchIn(userAgent)
 
     private fun isAndroidxWebKitFeatureSupported(featureName: String): Boolean =
         runCatching {
@@ -209,7 +196,7 @@ object CimaNowGatewaySolver {
             ?: error("AndroidX WebKit BrandVersion.Builder.build() returned null")
     }
 
-    private fun applyDesktopUserAgentMetadata(settings: WebSettings, userAgent: String): Boolean =
+    private fun applyAndroidChromeUserAgentMetadata(settings: WebSettings, userAgent: String): Boolean =
         runCatching {
             if (!isAndroidxWebKitFeatureSupported("USER_AGENT_METADATA")) return@runCatching false
             val version = Regex("""Chrome/([0-9]+(?:\.[0-9]+){1,3})""", RegexOption.IGNORE_CASE)
@@ -217,21 +204,39 @@ object CimaNowGatewaySolver {
                 ?.groupValues
                 ?.get(1)
                 ?: return@runCatching false
+            val major = version.substringBefore('.')
             val brands = listOf(
-                buildReflectiveBrandVersion("Google Chrome", version.substringBefore('.'), version),
-                buildReflectiveBrandVersion("Chromium", version.substringBefore('.'), version),
                 buildReflectiveBrandVersion("Not(A:Brand", "24", "24.0.0.0"),
+                buildReflectiveBrandVersion("Chromium", major, version),
+                buildReflectiveBrandVersion("Google Chrome", major, version),
             )
             val metadataBuilderClass = Class.forName("androidx.webkit.UserAgentMetadata\$Builder")
             val metadataBuilder = metadataBuilderClass.getConstructor().newInstance()
             setReflectiveBuilderValue(metadataBuilder, "setBrandVersionList", brands)
             setReflectiveBuilderValue(metadataBuilder, "setFullVersion", version)
-            setReflectiveBuilderValue(metadataBuilder, "setPlatform", "Linux")
-            setReflectiveBuilderValue(metadataBuilder, "setPlatformVersion", "6.8.0")
-            setReflectiveBuilderValue(metadataBuilder, "setArchitecture", "x86")
-            setReflectiveBuilderValue(metadataBuilder, "setModel", "")
-            setReflectiveBuilderValue(metadataBuilder, "setMobile", false)
-            setReflectiveBuilderValue(metadataBuilder, "setBitness", 64)
+            setReflectiveBuilderValue(metadataBuilder, "setPlatform", "Android")
+            val release = Build.VERSION.RELEASE.trim()
+            val platformVersion = when {
+                release.matches(Regex("\\d+")) -> "$release.0.0"
+                release.matches(Regex("\\d+\\.\\d+")) -> "$release.0"
+                else -> release
+            }
+            if (platformVersion.isNotBlank()) {
+                setReflectiveBuilderValue(metadataBuilder, "setPlatformVersion", platformVersion)
+            }
+            val architecture = Build.SUPPORTED_ABIS.firstOrNull()?.let { abi ->
+                when {
+                    abi.startsWith("arm", ignoreCase = true) -> "arm"
+                    abi.startsWith("x86", ignoreCase = true) -> "x86"
+                    else -> ""
+                }
+            }.orEmpty()
+            if (architecture.isNotBlank()) {
+                setReflectiveBuilderValue(metadataBuilder, "setArchitecture", architecture)
+            }
+            setReflectiveBuilderValue(metadataBuilder, "setModel", Build.MODEL.orEmpty())
+            setReflectiveBuilderValue(metadataBuilder, "setMobile", userAgent.contains("Mobile", ignoreCase = true))
+            setReflectiveBuilderValue(metadataBuilder, "setBitness", if (Build.SUPPORTED_64_BIT_ABIS.isNotEmpty()) 64 else 32)
             setReflectiveBuilderValue(metadataBuilder, "setWow64", false)
             val metadata = metadataBuilderClass.getMethod("build").invoke(metadataBuilder)
                 ?: return@runCatching false
@@ -241,41 +246,6 @@ object CimaNowGatewaySolver {
                 .invoke(null, settings, metadata)
             true
         }.getOrDefault(false)
-
-    internal fun gatewayShimAllowedOrigins(gatewayHost: String): Set<String> {
-        val host = gatewayHost.trim().trimEnd('.').lowercase()
-        if (host.isBlank()) return emptySet()
-        val allowedOrigins = linkedSetOf("https://$host")
-        val gatewayDomain = baseDomainOf(host)
-        if (Regex("""^freex2line\.[a-z]+$""", RegexOption.IGNORE_CASE).matches(gatewayDomain)) {
-            allowedOrigins += "https://$gatewayDomain"
-            allowedOrigins += "https://*.$gatewayDomain"
-        }
-        return allowedOrigins
-    }
-
-    private fun isGatewayShimOrigin(url: String?, gatewayHost: String): Boolean {
-        val host = hostOnly(url)
-        if (host.isBlank()) return false
-        val normalizedGatewayHost = gatewayHost.trim().trimEnd('.').lowercase()
-        if (host == normalizedGatewayHost) return true
-        val gatewayDomain = baseDomainOf(normalizedGatewayHost)
-        return Regex("""^freex2line\.[a-z]+$""", RegexOption.IGNORE_CASE).matches(gatewayDomain) &&
-            (host == gatewayDomain || host.endsWith(".$gatewayDomain"))
-    }
-
-    private fun installGatewayDocumentStartShim(webView: WebView, gatewayHost: String): Any? =
-        runCatching {
-            if (!isAndroidxWebKitFeatureSupported("DOCUMENT_START_SCRIPT")) return@runCatching null
-            Class.forName("androidx.webkit.WebViewCompat")
-                .getMethod("addDocumentStartJavaScript", WebView::class.java, String::class.java, Set::class.java)
-                .invoke(null, webView, buildGatewayDocumentStartShim(), gatewayShimAllowedOrigins(gatewayHost))
-        }.getOrNull()
-
-    private fun removeGatewayDocumentStartShim(handler: Any?) {
-        if (handler == null) return
-        runCatching { handler.javaClass.getMethod("remove").invoke(handler) }
-    }
 
     internal fun unwrapHrefLi(url: String): String? {
         val clean = url.trim()
@@ -436,27 +406,6 @@ object CimaNowGatewaySolver {
         return if (modes.isEmpty()) "native-m130+" else modes.joinToString("+")
     }
 
-    /**
-     * Purges ALL WebView cookies (including `HttpOnly` Cloudflare `cf_clearance` / `__cf_bm` cookies
-     * that `setCookie("...; Max-Age=0")` cannot delete in Chromium `CookieMonster`).
-     */
-    private suspend fun purgeAllWebViewCookiesOnMain() {
-        if (Build.VERSION.SDK_INT <= 0) return
-        withTimeoutOrNull(3_000L) {
-            withContext(Dispatchers.Main) {
-                runCatching {
-                    val cm = CookieManager.getInstance()
-                    suspendCancellableCoroutine<Boolean> { cont ->
-                        cm.removeAllCookies { removed ->
-                            if (cont.isActive) cont.resume(removed)
-                        }
-                    }
-                    cm.flush()
-                }
-            }
-        }
-    }
-
     suspend fun mintWatchingUrl(shineUrl: String, itemUrl: String): String? {
         getCachedWatchingUrl(itemUrl)?.let { return it }
 
@@ -468,32 +417,13 @@ object CimaNowGatewaySolver {
 
             val previousPreferredUa = CimaNowNetwork.preferredUserAgent
             val activeActivity = if (Build.VERSION.SDK_INT > 0) CimaNowNetwork.resolveActivity() else null
-            var manualGatewayInteractionRequested = false
             val minted = if (Build.VERSION.SDK_INT > 0 && activeActivity != null) {
-                // Attempt #1 preserves the stock WebView identity and any existing gateway session.
                 mintViaAndroidWebView(
                     shineUrl = cleanShine,
                     itemUrl = itemUrl,
-                    timeoutMs = ATTEMPT_1_TIMEOUT_MS,
+                    timeoutMs = GATEWAY_TIMEOUT_MS,
                     attempt = 1,
-                    useNativeDefaultUa = true,
-                    onManualVerificationRequired = { manualGatewayInteractionRequested = true },
-                ) ?: if (manualGatewayInteractionRequested) {
-                    null
-                } else {
-                    // Prior gateway diagnostics rejected Android/WebView identity variants. Retry
-                    // with a desktop UA, matching Sec-CH-UA metadata when available, and a document-
-                    // start shim for WebView-only `window.chrome` / `Notification` markers.
-                    purgeAllWebViewCookiesOnMain()
-                    mintViaAndroidWebView(
-                        shineUrl = cleanShine,
-                        itemUrl = itemUrl,
-                        timeoutMs = ATTEMPT_2_TIMEOUT_MS,
-                        attempt = 2,
-                        useNativeDefaultUa = false,
-                        onManualVerificationRequired = { manualGatewayInteractionRequested = true },
-                    )
-                }
+                )
             } else if (Build.VERSION.SDK_INT == 0) {
                 mintViaHeadlessChromiumCli(cleanShine, itemUrl)
             } else {
@@ -506,7 +436,7 @@ object CimaNowGatewaySolver {
                 tokenCache[cacheKey(itemUrl)] = CachedToken(normalized, System.currentTimeMillis() + TOKEN_TTL_MS)
                 normalized
             } else {
-                // Failed mint should not leave a desktop fallback UA on the shared OkHttp client.
+                // Failed mint should not change the shared OkHttp client away from its previous UA.
                 CimaNowNetwork.preferredUserAgent = previousPreferredUa
                 null
             }
@@ -519,8 +449,6 @@ object CimaNowGatewaySolver {
         itemUrl: String,
         timeoutMs: Long,
         attempt: Int,
-        useNativeDefaultUa: Boolean,
-        onManualVerificationRequired: () -> Unit,
     ): String? {
         val activity = CimaNowNetwork.resolveActivity() ?: return null
         if (activity.isFinishing || activity.isDestroyed) return null
@@ -529,7 +457,6 @@ object CimaNowGatewaySolver {
         val deferred = CompletableDeferred<String?>()
         var containerRef: PassThroughWebViewContainer? = null
         var webViewRef: WebView? = null
-        var documentStartShim: Any? = null
         val popupWebViews = ArrayList<WebView>(2)
         val mainFrame403Seen = AtomicBoolean(false)
         val mainHandler = Handler(Looper.getMainLooper())
@@ -573,7 +500,7 @@ object CimaNowGatewaySolver {
                     .getOrNull()
                     ?.takeIf { it.isNotBlank() }
                     ?: wv.settings.userAgentString.orEmpty()
-                val desktopUa = desktopWebViewUserAgent(rawDefaultUa)
+                val chromeCompatibleUa = chromeCompatibleAndroidUserAgent(rawDefaultUa)
                 val xrwMode = suppressXRequestedWithHeader(wv.settings)
 
                 wv.settings.apply {
@@ -590,36 +517,29 @@ object CimaNowGatewaySolver {
                     cacheMode = WebSettings.LOAD_DEFAULT
                     setSupportMultipleWindows(true)
                     javaScriptCanOpenWindowsAutomatically = true
-                    if (!useNativeDefaultUa) {
-                        // Do not use a cleaned Android UA: prior diagnostics rejected WebView-like
-                        // identities. Keep this device's Chromium version in a desktop-style UA.
-                        userAgentString = desktopUa
-                    }
+                    // Preserve the device's real Android/mobile Chrome profile; remove only the two
+                    // legacy markers WebView appends to its default UA. This is not desktop spoofing.
+                    userAgentString = chromeCompatibleUa
                 }
 
-                val uaMetadataMode = if (useNativeDefaultUa) {
-                    "native"
-                } else if (applyDesktopUserAgentMetadata(wv.settings, desktopUa)) {
-                    "desktop-metadata"
+                val uaMetadataMode = if (chromeCompatibleUa != rawDefaultUa &&
+                    applyAndroidChromeUserAgentMetadata(wv.settings, chromeCompatibleUa)
+                ) {
+                    "android-chrome-metadata"
+                } else if (chromeCompatibleUa != rawDefaultUa) {
+                    "android-no-hints-fallback"
                 } else {
-                    "desktop-no-hints-fallback"
-                }
-                if (!useNativeDefaultUa) {
-                    documentStartShim = installGatewayDocumentStartShim(wv, gatewayHost)
+                    "native"
                 }
 
-                // Every HTTP request after minting must use the exact identity used to mint the token.
-                // This keeps CF clearance and the IP/UA-bound /watching/?token= session coherent.
+                // Keep network requests and WebView navigation on the same Android/mobile identity.
                 val activeUa = wv.settings.userAgentString.orEmpty()
                 if (activeUa.isNotBlank()) {
-                    if (useNativeDefaultUa) {
-                        CimaNowNetwork.nativeWebViewUserAgent = activeUa
-                    }
+                    CimaNowNetwork.nativeWebViewUserAgent = activeUa
                     CimaNowNetwork.preferredUserAgent = activeUa
                 }
                 logInfo(
-                    "Attempt #$attempt init WebView (nativeUa=$useNativeDefaultUa, profile=$uaMetadataMode, " +
-                        "docStart=${documentStartShim != null}, xrw=$xrwMode, root=${root.width}x${root.height}, " +
+                    "Gateway WebView init (profile=$uaMetadataMode, xrw=$xrwMode, root=${root.width}x${root.height}, " +
                         "ua=${activeUa.take(96)})",
                 )
 
@@ -775,13 +695,6 @@ object CimaNowGatewaySolver {
                             return
                         }
                         if (target.startsWith("http")) {
-                            if (attempt == 2 && isGatewayShimOrigin(target, gatewayHost)) {
-                                // Best-effort fallback for hosts without AndroidX WebKit's document-start
-                                // API. onPageStarted is not guaranteed to precede all inline page scripts.
-                                runCatching {
-                                    view?.evaluateJavascript(buildGatewayDocumentStartShim(), null)
-                                }
-                            }
                             logInfo("Attempt #$attempt nav -> ${target.substringBefore('?').take(85)}")
                         }
                     }
@@ -793,7 +706,7 @@ object CimaNowGatewaySolver {
                     ) {
                         if (request?.isForMainFrame == true) {
                             if (errorResponse?.statusCode == 403) mainFrame403Seen.set(true)
-                            logWarn("Attempt #$attempt HTTP ${errorResponse?.statusCode} on ${request.url.toString().take(90)}")
+                            logWarn("Attempt #$attempt HTTP ${errorResponse?.statusCode} on ${request.url.toString().substringBefore('?').take(90)}")
                         }
                     }
 
@@ -830,8 +743,7 @@ object CimaNowGatewaySolver {
                 suspend fun revealGatewayForManualInteraction(reason: ManualInteractionReason) {
                     if (manualInteractionVisible) return
                     manualInteractionVisible = true
-                    onManualVerificationRequired()
-                    logWarn("Attempt #$attempt gateway requires manual interaction ($reason); showing the gateway page")
+                    logInfo("Attempt #$attempt gateway requires genuine user interaction ($reason); showing the gateway page")
                     withContext(Dispatchers.Main) {
                         containerRef?.let { container ->
                             container.alpha = 1f
@@ -847,9 +759,6 @@ object CimaNowGatewaySolver {
                             webView.bringToFront()
                         }
                         val instruction = when (reason) {
-                            ManualInteractionReason.HTTP_403,
-                            ManualInteractionReason.WAF ->
-                                "CimaNow: أكمل أي تحقق ظاهر في صفحة البوابة؛ ستتابع الإضافة بعد التحويل."
                             ManualInteractionReason.WATCH_BUTTON ->
                                 "CimaNow: انتهى العدّاد. اضغط زر المتابعة الظاهر لإكمال المشاهدة."
                             ManualInteractionReason.WAITING_BUTTON ->
@@ -858,9 +767,6 @@ object CimaNowGatewaySolver {
                                 "CimaNow: أكمل اختبار التحقق يدويًا؛ ستتابع الإضافة بعد نجاحه."
                             ManualInteractionReason.OVERLAY ->
                                 "CimaNow: أغلق الإعلان الذي يغطي الصفحة ثم اضغط زر المتابعة."
-                            ManualInteractionReason.BROWSER,
-                            ManualInteractionReason.ADBLOCK ->
-                                "CimaNow: اتبع تعليمات صفحة البوابة ثم اضغط زر المتابعة إن ظهر."
                         }
                         Toast.makeText(activity, instruction, Toast.LENGTH_LONG).show()
                     }
@@ -906,16 +812,24 @@ object CimaNowGatewaySolver {
                         firstBtnSeenMs = nowMs
                     }
 
-                    manualInteractionReason(
-                        probeResult = probeResult,
-                        mainFrameHttp403 = mainFrame403Seen.getAndSet(false),
-                    )?.let { reason ->
+                    manualInteractionReason(probeResult)?.let { reason ->
                         revealGatewayForManualInteraction(reason)
                     }
 
-                    if (probeResult == "ERR:WAF" || probeResult == "ERR:BROWSER" || probeResult == "ERR:ADBLOCK") {
-                        logWarn("Attempt #$attempt gateway blocked automated access ($probeResult) at ${elapsedMs}ms; keeping the page open for manual interaction")
-                        continue
+                    val isTerminalBlock = isNonInteractiveGatewayBlock(probeResult, mainFrame403Seen.get())
+                    val hasSettledHttp403 = probeResult != "WAIT" || elapsedMs >= MAIN_FRAME_403_SETTLE_MS
+                    if (isTerminalBlock && hasSettledHttp403) {
+                        val block = if (probeResult == "WAIT") "HTTP 403 without an interactive challenge" else probeResult
+                        logWarn("Attempt #$attempt gateway denied access ($block) at ${elapsedMs}ms; aborting without exposing a static block page")
+                        withContext(Dispatchers.Main) {
+                            Toast.makeText(
+                                activity,
+                                "CimaNow: رفضت بوابة المصدر الطلب، ولا يظهر تحقق تفاعلي لإكماله.",
+                                Toast.LENGTH_LONG,
+                            ).show()
+                        }
+                        deferred.complete(null)
+                        break
                     }
                     if (probeResult == "ERR:CAPTCHA" || probeResult.startsWith("OVL:") || probeResult.startsWith("BTN:")) {
                         // Do not synthesize a click for the redirect page's final button. The HAR
@@ -940,7 +854,7 @@ object CimaNowGatewaySolver {
                 deferred.await()
             }.also { res ->
                 if (res == null && !deferred.isCompleted) {
-                    logWarn("Attempt #$attempt timed out after ${timeoutMs}ms (lastUrl=${webViewRef?.url?.take(85)})")
+                    logWarn("Attempt #$attempt timed out after ${timeoutMs}ms (lastRoute=${webViewRef?.url?.substringBefore('?')?.take(85)})")
                 }
             }
         } catch (t: Throwable) {
@@ -957,8 +871,6 @@ object CimaNowGatewaySolver {
                     }
                 }
                 popupWebViews.clear()
-                removeGatewayDocumentStartShim(documentStartShim)
-                documentStartShim = null
                 webViewRef?.let { wv ->
                     runCatching {
                         wv.stopLoading()
@@ -1037,6 +949,18 @@ object CimaNowGatewaySolver {
                         bodyText.indexOf('الرجاء حل الكابتشا') !== -1 || bodyText.indexOf('حل الكابتشا') !== -1;
                     var explicitReady = hAttr === '#watch-ready' || hProp.slice(-12) === '#watch-ready';
                     if ((captchaPrompt || captchaWidget) && !captchaTokenReady && !explicitReady) return 'ERR:CAPTCHA';
+
+                    // A real access-denial response is terminal even if the page contains a hidden
+                    // template button. Do not expose a static denial page as a manual challenge.
+                    if (bodyLower.indexOf('unable to access freex2line') !== -1 || bodyLower.indexOf('sorry, you have been blocked') !== -1) {
+                        return 'ERR:WAF';
+                    }
+                    if (bodyText.indexOf('استخدم متصفح اخر') !== -1 || bodyText.indexOf('متصفح آخر') !== -1) {
+                        return 'ERR:BROWSER';
+                    }
+                    if (bodyText.indexOf('منع الإعلانات') !== -1 || bodyText.indexOf('منع الاعلانات') !== -1) {
+                        return 'ERR:ADBLOCK';
+                    }
 
                     var vv = window.visualViewport;
                     var vw = Math.round((vv && vv.width > 0) ? vv.width : ((document.documentElement && document.documentElement.clientWidth) || window.innerWidth || 0));
@@ -1117,16 +1041,6 @@ object CimaNowGatewaySolver {
                                     return 'BTN:' + bvx + ',' + bvy + ',' + vw + ',' + vh;
                                 }
                             }
-                        }
-                    } else {
-                        if (bodyLower.indexOf('unable to access freex2line') !== -1 || bodyLower.indexOf('sorry, you have been blocked') !== -1) {
-                            return 'ERR:WAF';
-                        }
-                        if (bodyText.indexOf('استخدم متصفح اخر') !== -1 || bodyText.indexOf('متصفح آخر') !== -1) {
-                            return 'ERR:BROWSER';
-                        }
-                        if (bodyText.indexOf('منع الإعلانات') !== -1 || bodyText.indexOf('منع الاعلانات') !== -1) {
-                            return 'ERR:ADBLOCK';
                         }
                     }
 
@@ -1225,7 +1139,7 @@ object CimaNowGatewaySolver {
 
                     suppressXRequestedWithHeader(wv.settings)
                     val targetUa = CimaNowNetwork.preferredUserAgent
-                    var desktopIdentityInherited = false
+                    var androidChromeIdentityInherited = false
                     wv.settings.apply {
                         javaScriptEnabled = true
                         domStorageEnabled = true
@@ -1239,17 +1153,16 @@ object CimaNowGatewaySolver {
                         mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
                         setSupportMultipleWindows(true)
                         javaScriptCanOpenWindowsAutomatically = false
-                        // Preserve exact User-Agent parity with CimaNowNetwork / CookieManager,
-                        // including the desktop retry profile minted on the gateway WebView.
+                        // Preserve the Android/mobile User-Agent parity used to mint the token.
                         val defaultUa = userAgentString.orEmpty()
                         if (targetUa.isNotBlank() && targetUa != defaultUa && targetUa != CimaNowNetwork.MOBILE_UA) {
                             userAgentString = targetUa
-                            desktopIdentityInherited = targetUa.contains("(X11; Linux x86_64)")
+                            androidChromeIdentityInherited = isChromeCompatibleAndroidUserAgent(targetUa)
                         }
                     }
-                    if (desktopIdentityInherited) {
-                        val hintsSet = applyDesktopUserAgentMetadata(wv.settings, targetUa)
-                        logInfo("Watching WebView inherited desktop UA profile (clientHints=$hintsSet)")
+                    if (androidChromeIdentityInherited) {
+                        val hintsSet = applyAndroidChromeUserAgentMetadata(wv.settings, targetUa)
+                        logInfo("Watching WebView inherited Android Chrome-compatible UA (clientHints=$hintsSet)")
                     }
 
                     runCatching {

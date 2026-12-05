@@ -170,35 +170,33 @@ class CimaNowLiveE2ETest {
             handle.decodeCoreIframe("""<iframe src="javascript:void(0);" data-cnb="https://vid.example/e/1"></iframe>"""),
         )
 
-        // 6. Desktop fallback stays version-matched to the installed Chromium engine; this is a
-        // source-level regression test, not a real Android WebView/browser-gate verification.
+        // 6. Keep the real Android/mobile Chromium profile and remove only WebView-specific UA markers.
+        // This verifies the string transformation, not a real-device acceptance by the gateway's WAF.
         val xiaomiWvUa =
             "Mozilla/5.0 (Linux; Android 14; M2006C3MG Build/UP1A.231005.007; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/150.0.7871.63 Mobile Safari/537.36"
-        val desktopUa = CimaNowGatewaySolver.desktopWebViewUserAgent(xiaomiWvUa)
+        val chromeCompatibleUa = CimaNowGatewaySolver.chromeCompatibleAndroidUserAgent(xiaomiWvUa)
+        assertEquals(
+            "Mozilla/5.0 (Linux; Android 14; M2006C3MG Build/UP1A.231005.007) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.7871.63 Mobile Safari/537.36",
+            chromeCompatibleUa,
+        )
+        assertTrue(CimaNowGatewaySolver.isChromeCompatibleAndroidUserAgent(chromeCompatibleUa))
+        assertFalse(CimaNowGatewaySolver.isChromeCompatibleAndroidUserAgent(xiaomiWvUa))
+        assertTrue(chromeCompatibleUa.contains("Android 14"))
+        assertTrue(chromeCompatibleUa.contains("M2006C3MG"))
+        assertTrue(chromeCompatibleUa.contains("Mobile"))
+        assertEquals(
+            "Mozilla/5.0 (Linux; Android 14; Pixel 8 Pro) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36",
+            CimaNowGatewaySolver.chromeCompatibleAndroidUserAgent(
+                "Mozilla/5.0 (Linux; Android 14; Pixel 8 Pro) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36",
+            ),
+        )
+        assertEquals("unknown WebView", CimaNowGatewaySolver.chromeCompatibleAndroidUserAgent("unknown WebView"))
         assertEquals(
             "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.7871.63 Safari/537.36",
-            desktopUa,
+            CimaNowGatewaySolver.chromeCompatibleAndroidUserAgent(
+                "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.7871.63 Safari/537.36",
+            ),
         )
-        assertFalse(desktopUa.contains("Android"))
-        assertFalse(desktopUa.contains("; wv"))
-        assertFalse(desktopUa.contains("Mobile"))
-        assertEquals(
-            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-            CimaNowGatewaySolver.desktopWebViewUserAgent("unknown WebView"),
-        )
-        val shim = CimaNowGatewaySolver.buildGatewayDocumentStartShim()
-        assertTrue(shim.contains("delete window.chrome"))
-        assertTrue(shim.contains("delete window.Notification"))
-        val shimOrigins = CimaNowGatewaySolver.gatewayShimAllowedOrigins("RM.FreeX2Line.online")
-        assertEquals(
-            setOf("https://rm.freex2line.online", "https://freex2line.online", "https://*.freex2line.online"),
-            shimOrigins,
-        )
-        assertEquals(
-            setOf("https://other.example"),
-            CimaNowGatewaySolver.gatewayShimAllowedOrigins("other.example"),
-        )
-        assertTrue(CimaNowGatewaySolver.gatewayShimAllowedOrigins("").isEmpty())
 
         assertEquals(
             "https://cimanow.cc/movie/watching/?token=abc123",
@@ -253,27 +251,34 @@ class CimaNowLiveE2ETest {
         assertTrue(probeAfterCountdown.contains("var timedReady = true && countdownDone"))
         assertFalse(probeAfterCountdown.contains("hAttr !== 'javascript:void(0);'"))
         assertFalse(probeAfterCountdown.contains("return 'TS:'"))
+        val wafDetectionIndex = probeAfterCountdown.indexOf("return 'ERR:WAF';")
+        val buttonHandlingIndex = probeAfterCountdown.indexOf("if (btn) {")
+        assertTrue(
+            "A static WAF page must be classified before any hidden gateway button is considered",
+            wafDetectionIndex >= 0 && buttonHandlingIndex >= 0 && wafDetectionIndex < buttonHandlingIndex,
+        )
     }
 
     @Test
-    fun testInteractiveRedirectButtonAndWafRequireVisibleManualWebView() {
+    fun testOnlyInteractiveGatewayStatesRequireVisibleManualWebView() {
         assertEquals(
             CimaNowGatewaySolver.ManualInteractionReason.WATCH_BUTTON,
             CimaNowGatewaySolver.manualInteractionReason("BTN:180,420,393,873"),
         )
         assertEquals(
-            CimaNowGatewaySolver.ManualInteractionReason.WAF,
-            CimaNowGatewaySolver.manualInteractionReason("ERR:WAF"),
-        )
-        assertEquals(
-            CimaNowGatewaySolver.ManualInteractionReason.HTTP_403,
-            CimaNowGatewaySolver.manualInteractionReason("WAIT", mainFrameHttp403 = true),
-        )
-        assertEquals(
             CimaNowGatewaySolver.ManualInteractionReason.CAPTCHA,
             CimaNowGatewaySolver.manualInteractionReason("ERR:CAPTCHA"),
         )
+        assertNull(CimaNowGatewaySolver.manualInteractionReason("ERR:WAF"))
+        assertNull(CimaNowGatewaySolver.manualInteractionReason("ERR:BROWSER"))
         assertNull(CimaNowGatewaySolver.manualInteractionReason("WAIT:HASBTN:CD=8:DONE=false"))
+
+        assertTrue(CimaNowGatewaySolver.isNonInteractiveGatewayBlock("ERR:WAF"))
+        assertTrue(CimaNowGatewaySolver.isNonInteractiveGatewayBlock("ERR:BROWSER"))
+        assertTrue(CimaNowGatewaySolver.isNonInteractiveGatewayBlock("ERR:ADBLOCK"))
+        assertTrue(CimaNowGatewaySolver.isNonInteractiveGatewayBlock("WAIT", mainFrameHttp403 = true))
+        assertFalse(CimaNowGatewaySolver.isNonInteractiveGatewayBlock("WAIT:HASBTN:CD=8:DONE=false", mainFrameHttp403 = true))
+        assertFalse(CimaNowGatewaySolver.isNonInteractiveGatewayBlock("ERR:CAPTCHA", mainFrameHttp403 = true))
 
         val probe = CimaNowGatewaySolver.buildReadOnlyGatewayProbeJs(countdownElapsed = true)
         assertTrue("The ready countdown button must be surfaced for a physical tap", probe.contains("return 'BTN:'"))
