@@ -342,7 +342,7 @@
         "iconUrl": "https://github.com/mehdigm4life/mehdigm-stream/raw/refs/heads/main/build/TopCinema.png",
         "apiVersion": 1,
         "repositoryUrl": "https://github.com/mehdigm4life/mehdigm-stream",
-        "fileSize": 50519,
+        "fileSize": 50526,
         "status": 1,
         "language": "ar",
         "authors": [
@@ -353,7 +353,7 @@
             "Movie",
             "Anime"
         ],
-        "version": 10,
+        "version": 11,
         "internalName": "TopCinema",
         "url": "https://github.com/mehdigm4life/mehdigm-stream/raw/refs/heads/main/build/TopCinema.cs3",
         "name": "توب سينما (TopCinema)",
