@@ -6,6 +6,26 @@ import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
 
+/** Prevents repeated session bootstrap attempts during a short failure cooldown. */
+internal class SessionFailureCooldown(private val durationMs: Long) {
+    init {
+        require(durationMs >= 0L)
+    }
+
+    private var retryAtElapsedMs = 0L
+
+    fun recordFailure(nowElapsedMs: Long) {
+        retryAtElapsedMs = nowElapsedMs + durationMs
+    }
+
+    fun remainingMs(nowElapsedMs: Long): Long =
+        (retryAtElapsedMs - nowElapsedMs).coerceAtLeast(0L)
+
+    fun clear() {
+        retryAtElapsedMs = 0L
+    }
+}
+
 /** Correlated, privacy-conscious diagnostics for one CartoonAnime operation. */
 internal class CartoonAnimeDiagnosticSession(operationName: String) {
     val id: String = UUID.randomUUID().toString().replace("-", "").take(8)
@@ -86,6 +106,9 @@ internal class CartoonAnimeDiagnosticSession(operationName: String) {
         private val deviceBlockPattern = Regex(
             """(?i)(?:(?:device|phone|android|fingerprint|attestation|integrity|hardware|ip)[\s_-]{0,30}(?:(?:is|has[\s_-]+been)[\s_-]+)?(?:ban(?:ned)?|block(?:ed)?|blacklist(?:ed)?|den(?:y|ied)|reject(?:ed)?|restrict(?:ed)?)|(?:ban(?:ned)?|block(?:ed)?|blacklist(?:ed)?|den(?:y|ied)|reject(?:ed)?|restrict(?:ed)?)[\s_-]{0,30}(?:by[\s_-]+)?(?:device|phone|android|fingerprint|attestation|integrity|hardware|ip))""",
         )
+        private val cloudflareBlockPattern = Regex(
+            """(?i)(?:attention required!?|cf-mitigated\s*[:=]\s*challenge|cloudflare ray id|error\s*1020)""",
+        )
         private val generalBlockPattern = Regex(
             """(?i)\b(?:banned|blocked|blacklisted|access denied|not allowed|temporarily restricted)\b""",
         )
@@ -141,6 +164,9 @@ internal class CartoonAnimeDiagnosticSession(operationName: String) {
 
         internal fun classifyResponse(status: Int, body: String): String {
             if (deviceBlockPattern.containsMatchIn(body)) return "possible_device_or_integrity_block"
+            if (status == 403 && cloudflareBlockPattern.containsMatchIn(body)) {
+                return "cloudflare_edge_block_or_challenge"
+            }
             if (generalBlockPattern.containsMatchIn(body)) return "possible_access_block"
             return when {
                 status in 200..299 -> "ok"
