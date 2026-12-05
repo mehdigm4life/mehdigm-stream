@@ -18,7 +18,8 @@ concurrency:
 
 jobs:
   build:
-    if: "!contains(github.event.head_commit.message, '[skip ci]') && !contains(github.event.head_commit.message, '🤖')"
+    # Permit the marked CimaNow release commit while unrelated plugin workflows skip its 🤖 marker.
+    if: "!contains(github.event.head_commit.message, '[skip ci]') && (!contains(github.event.head_commit.message, '🤖') || contains(github.event.head_commit.message, '[cimanow-release]'))"
     runs-on: ubuntu-latest
     timeout-minutes: 15
 
