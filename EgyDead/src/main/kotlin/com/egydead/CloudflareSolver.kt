@@ -88,7 +88,10 @@ object CloudflareSolver {
             fun complete(result: SolverResult?) {
                 if (!finished.compareAndSet(false, true)) return
                 val withLatestCookies = result?.let {
-                    val latest = runCatching { cookieManager?.getCookie(initialUrl) }.getOrNull()
+                    val latest = runCatching {
+                        cookieManager?.getCookie(it.finalUrl)?.takeIf { value -> value.isNotBlank() }
+                            ?: cookieManager?.getCookie(initialUrl)
+                    }.getOrNull()
                     it.copy(cookies = latest ?: it.cookies)
                 }
                 runCatching { cookieManager?.flush() }
@@ -138,7 +141,9 @@ object CloudflareSolver {
                         title.contains("لحظة")
 
                     if (!challengePage && EgyDeadNetwork.isValidEgyDeadHtml(200, html)) {
-                        val cookies = runCatching { cm.getCookie(initialUrl) ?: cm.getCookie(safeUrl) }.getOrNull()
+                        val cookies = runCatching {
+                            cm.getCookie(safeUrl)?.takeIf { it.isNotBlank() } ?: cm.getCookie(initialUrl)
+                        }.getOrNull()
                         complete(SolverResult(safeUrl, cookies, html))
                         return
                     }

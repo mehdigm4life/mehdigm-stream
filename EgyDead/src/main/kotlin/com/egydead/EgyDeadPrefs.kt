@@ -13,6 +13,7 @@ object EgyDeadPrefs {
     private const val KEY_CF_CLEARANCE = "cf_clearance"
     private const val KEY_SAVED_COOKIE_HEADER = "saved_cookie_header"
     private const val KEY_CF_UA = "cf_ua"
+    private const val KEY_CF_DOMAIN_ORIGIN = "cf_domain_origin"
     private const val KEY_WORKING_PROXIES = "working_proxies_v1"
 
     @Volatile
@@ -107,12 +108,48 @@ object EgyDeadPrefs {
             }
         }
 
-    /** Removes legacy persisted clearance/session values without touching proxy configuration. */
+    /**
+     * Returns the last verified Cloudflare cookie snapshot only when it has complete origin/UA
+     * metadata. Legacy values without that scope are discarded rather than replayed blindly.
+     */
+    internal fun savedCloudflareSession(): CachedEgyDeadSession? {
+        val currentPrefs = prefs ?: return null
+        val header = currentPrefs.getString(KEY_SAVED_COOKIE_HEADER, null)
+        val origin = currentPrefs.getString(KEY_CF_DOMAIN_ORIGIN, null)
+        val userAgent = currentPrefs.getString(KEY_CF_UA, null)
+        val savedClearance = currentPrefs.getString(KEY_CF_CLEARANCE, null)
+        val session = EgyDeadCookieSession.createSession(header, origin, userAgent)
+        if (session == null || EgyDeadCookieSession.clearanceValue(session.cookieHeader) != savedClearance) {
+            if (header != null || origin != null || userAgent != null || savedClearance != null) {
+                clearStoredCookieCredentials()
+            }
+            return null
+        }
+        return session
+    }
+
+    /** Persist only Cloudflare cookies; the response remains the authority on whether they expire. */
+    internal fun saveCloudflareSession(cookieHeader: String, origin: String, userAgent: String): Boolean {
+        val currentPrefs = prefs ?: return false
+        val session = EgyDeadCookieSession.createSession(cookieHeader, origin, userAgent) ?: return false
+        val clearance = EgyDeadCookieSession.clearanceValue(session.cookieHeader) ?: return false
+        return runCatching {
+            currentPrefs.edit()
+                .putString(KEY_CF_CLEARANCE, clearance)
+                .putString(KEY_SAVED_COOKIE_HEADER, session.cookieHeader)
+                .putString(KEY_CF_UA, session.userAgent)
+                .putString(KEY_CF_DOMAIN_ORIGIN, session.domainOrigin)
+                .commit()
+        }.getOrDefault(false)
+    }
+
+    /** Removes stored session data without touching proxy or domain configuration. */
     fun clearStoredCookieCredentials() {
         prefs?.edit()
             ?.remove(KEY_CF_CLEARANCE)
             ?.remove(KEY_SAVED_COOKIE_HEADER)
             ?.remove(KEY_CF_UA)
+            ?.remove(KEY_CF_DOMAIN_ORIGIN)
             ?.apply()
         EgyDeadPrefsEncoder.clear()
     }
