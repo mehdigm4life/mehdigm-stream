@@ -393,11 +393,12 @@ class FaselHD(private val context: Context) : MainAPI() {
     private fun Element.toSearchResult(base: String = mainUrl): SearchResponse? {
         val link = selectFirst("a[href]") ?: return null
         val href = toAbsolute(link.attr("href"), base) ?: return null
-        val title = selectFirst(".h1, .h4, .h5, .title, h2, h3")?.text()
+        val rawTitle = selectFirst(".h1, .h4, .h5, .title, h2, h3")?.text()
             ?.replace(Regex("\\s+"), " ")?.trim()
             ?.takeIf { it.isNotBlank() }
             ?: selectFirst("img[alt]")?.attr("alt")?.trim()?.takeIf { it.isNotBlank() }
             ?: return null
+        val title = stripFaselHDRating(rawTitle).takeIf { it.isNotBlank() } ?: return null
         if (isFaselPlusPromotionalCard(title, href)) return null
         val poster = selectFirst("img")?.posterUrl(base)
         val path = href.substringBefore('?').lowercase()
@@ -495,7 +496,10 @@ class FaselHD(private val context: Context) : MainAPI() {
 
             val slides = doc.select("#homeSlide .swiper-slide").mapNotNull { slide ->
                 val href = toAbsolute(slide.selectFirst("a")?.attr("href"), docBase) ?: return@mapNotNull null
-                val title = slide.selectFirst(".h1 a, .h1, h1, h2")?.text()?.trim() ?: return@mapNotNull null
+                val rawTitle = slide.selectFirst(".h1 a, .h1, h1, h2")?.text()
+                    ?.replace(Regex("\\s+"), " ")?.trim()?.takeIf { it.isNotBlank() }
+                    ?: return@mapNotNull null
+                val title = stripFaselHDRating(rawTitle).takeIf { it.isNotBlank() } ?: return@mapNotNull null
                 if (isFaselPlusPromotionalCard(title, href)) return@mapNotNull null
                 val poster = slide.selectFirst(".poster img, img")?.posterUrl(docBase)
                 newMovieSearchResponse(title, href, TvType.Movie) {
@@ -620,9 +624,10 @@ class FaselHD(private val context: Context) : MainAPI() {
     ) {
         val href = toAbsolute(el.attr("href"), base) ?: return
         if (out.any { it.data == href }) return
-        val name = el.ownText().ifBlank { el.text() }
+        val rawName = el.ownText().ifBlank { el.text() }
             .replace(Regex("\\s+"), " ")
             .trim()
+        val name = stripFaselHDRating(rawName)
         if (name.isBlank()) return
         val number = extractEpisodeNumber(name)
         out.add(
@@ -644,10 +649,11 @@ class FaselHD(private val context: Context) : MainAPI() {
         val doc = smartGet(pageUrl)
         val docBase = doc.location().takeIf { it.startsWith("http", ignoreCase = true) } ?: pageUrl
 
-        val title = doc.selectFirst(".singleInfo h1.title, h1.title, h1.entry-title, .movie-title, h1")
+        val rawTitle = doc.selectFirst(".singleInfo h1.title, h1.title, h1.entry-title, .movie-title, h1")
             ?.text()?.replace(Regex("\\s+"), " ")?.trim()?.takeIf { it.isNotBlank() }
             ?: doc.selectFirst("meta[property='og:title']")?.attr("content")?.trim()?.takeIf { it.isNotBlank() }
             ?: return null
+        val title = stripFaselHDRating(rawTitle).takeIf { it.isNotBlank() } ?: return null
 
         val plot = doc.selectFirst(".singleDesc p, .story p, .entry-content p")?.text()?.trim()
             ?.takeIf { it.isNotBlank() }
