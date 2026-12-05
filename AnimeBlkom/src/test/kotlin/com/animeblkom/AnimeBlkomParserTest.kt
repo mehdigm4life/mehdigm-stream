@@ -287,6 +287,66 @@ class AnimeBlkomParserTest {
     }
 
     @Test
+    fun replacesPlaceholderCatalogTitlesWithoutChangingValidNames() {
+        val html = """
+            <main>
+              <article class="anime-card">
+                <a href="/anime/bleach" title="تفاصيل الأنمي">
+                  <img src="/uploads/bleach.jpg" alt="Bleach poster">
+                  <h3 class="anime-title">تفاصيل الأنمي</h3>
+                </a>
+              </article>
+              <article class="anime-card">
+                <a href="/anime/hyakuemu">
+                  <img src="/uploads/hyakuemu.jpg">
+                  <h3 class="anime-title">تفاصيل الأنمي</h3>
+                  <span>366 2004</span>
+                </a>
+              </article>
+              <article class="anime-card">
+                <a href="/anime/one-piece">
+                  <h3 class="anime-title">One Piece</h3>
+                </a>
+              </article>
+            </main>
+        """.trimIndent()
+
+        val results = AnimeBlkomParser.parseCatalogItems(html)
+
+        assertEquals(listOf("Bleach", "Hyakuemu", "One Piece"), results.map { it.title })
+    }
+
+    @Test
+    fun replacesPlaceholderHomeTitlesAndKeepsExistingNames() {
+        val html = """
+            <main>
+              <article class="episode-card">
+                <a href="/watch/hyakuemu/1">
+                  <img src="/uploads/hyakuemu.jpg" alt="Hyakuemu poster">
+                  <h3 class="anime-title">تفاصيل الأنمي</h3>
+                </a>
+              </article>
+              <article class="episode-card">
+                <a href="/watch/bleach/2">
+                  <h3 class="anime-title">تفاصيل الأنمي</h3>
+                  <span>366 2004</span>
+                </a>
+              </article>
+              <article class="episode-card">
+                <a href="/watch/one-piece/3">
+                  <h3 class="anime-title">One Piece</h3>
+                  <span>الحلقة 3</span>
+                </a>
+              </article>
+            </main>
+        """.trimIndent()
+
+        val results = AnimeBlkomParser.parseHomeEpisodes(html)
+
+        assertEquals(listOf("Hyakuemu", "Bleach", "One Piece"), results.map { it.title })
+    }
+
+    @Test
     fun parsesTitleMetadataAndNumericallySortedEpisodes() {
         val pageUrl = "https://blkom.com/anime/demo-show"
         val html = """
