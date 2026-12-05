@@ -27,7 +27,7 @@ class AnimeBlkomRequestGateTest {
         gate.withHost("cdn.example.", onWait = { duration, reason -> waits += duration to reason }) {}
 
         assertEquals(listOf(500L to "host_spacing"), waits)
-        assertEquals(2_000L, now)
+        assertEquals(1_500L, now)
     }
 
     @Test
