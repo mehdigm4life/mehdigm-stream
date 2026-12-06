@@ -8,6 +8,7 @@ on:
       - 'AnimeDay/**'
       - 'Animerco/**'
       - 'StarDima/**'
+      - 'plugins.json'
       - 'build.gradle.kts'
       - 'settings.gradle.kts'
       - 'gradle.properties'

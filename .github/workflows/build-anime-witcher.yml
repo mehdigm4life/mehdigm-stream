@@ -5,6 +5,7 @@ on:
   push:
     paths:
       - 'AnimeWitcher/**'
+      - 'plugins.json'
       - 'build.gradle.kts'
       - 'settings.gradle.kts'
       - 'gradle/**'
