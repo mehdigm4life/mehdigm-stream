@@ -26,11 +26,14 @@ jobs:
           java-version: '17'
           cache: 'gradle'
 
-      - name: Configure Android SDK and build Shahid4u plugin
+      - name: Configure Android SDK and run Shahid4u tests
         run: |
           chmod +x gradlew
           echo "sdk.dir=$ANDROID_HOME" > local.properties
-          ./gradlew :Shahid4u:testDebugUnitTest :Shahid4u:make --no-daemon
+          ./gradlew :Shahid4u:testDebugUnitTest --no-daemon
+
+      - name: Build Shahid4u plugin
+        run: ./gradlew :Shahid4u:make --no-daemon
 
       - name: Upload Shahid4u.cs3 artifact
         uses: actions/upload-artifact@v4
