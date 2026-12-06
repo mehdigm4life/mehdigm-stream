@@ -40,5 +40,8 @@ class Shahid4uProvider : Plugin() {
         registerExtractorAPI(Shahid4uOneCloudFileApi())
         registerExtractorAPI(Shahid4uKoramaUpApi())
         registerExtractorAPI(Shahid4uOkRuApi())
+        registerExtractorAPI(Shahid4uLplaygoApi())
+        registerExtractorAPI(Shahid4uUpboltApi())
+        registerExtractorAPI(Shahid4uContentStApi())
     }
 }

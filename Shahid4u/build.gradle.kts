@@ -1,4 +1,4 @@
-version = 16
+version = 17
 
 cloudstream {
     description = "شاهد فور يو — إعادة بناء شاملة من الصفر مع تجاوز Cloudflare ودعم جميع سيرفرات المشاهدة والتحميل وكافة الجودات."
@@ -37,4 +37,5 @@ dependencies {
     }
 
     testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303")
 }
