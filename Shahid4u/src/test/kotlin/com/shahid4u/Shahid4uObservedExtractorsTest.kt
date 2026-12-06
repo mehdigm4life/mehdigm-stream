@@ -103,6 +103,20 @@ class Shahid4uObservedExtractorsTest {
     }
 
     @Test
+    fun unpacksPackedPlayerScriptBeforeExtractingMediaUrls() {
+        val html = """
+            <html><body><script>
+              eval(function(p,a,c,k,e,d){}('0.1.2',36,3,'https://cdn.content.st/master|.|m3u8'.split('|'),0,{}))
+            </script></body></html>
+        """.trimIndent()
+
+        assertEquals(
+            listOf("https://cdn.content.st/master.m3u8"),
+            Shahid4uObservedExtractors.extractPlayerMediaUrls(html, "https://lplaygo.com/e/sample")
+        )
+    }
+
+    @Test
     fun recreatesContentStPlayerPlanProofPayload() {
         val config = """{"id":"sample","plan":{"mode":"custom","gate":{"clicks":2,"urls":[]}},"pk":"fixture-key","pe":123} """
         val payload = Shahid4uObservedExtractors.buildContentStUnlockBody(config)
