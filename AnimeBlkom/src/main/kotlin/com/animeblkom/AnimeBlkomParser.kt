@@ -198,6 +198,7 @@ internal object AnimeBlkomParser {
         val title = document.title().lowercase(Locale.ROOT)
         val visibleText = document.body()?.text().orEmpty().lowercase(Locale.ROOT)
         val challengeTitles = listOf(
+            "performing security verification",
             "just a moment",
             "checking your browser",
             "checking if the site connection is secure",
@@ -231,6 +232,7 @@ internal object AnimeBlkomParser {
         ).any(lower::contains)
         val turnstileChallenge = lower.contains("cf-turnstile") && lower.contains("challenges.cloudflare.com")
         val challengeText = listOf(
+            "performing security verification",
             "checking your browser",
             "checking if the site connection is secure",
             "just a moment",
