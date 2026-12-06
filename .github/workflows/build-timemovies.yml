@@ -2,12 +2,6 @@ name: Build TimeMovies Plugin
 
 on:
   workflow_dispatch:
-  push:
-    paths:
-      - 'TimeMovies/**'
-      - 'build/TimeMovies.png'
-      - '.github/workflows/build-timemovies.yml'
-
 permissions:
   contents: write
   checks: write
