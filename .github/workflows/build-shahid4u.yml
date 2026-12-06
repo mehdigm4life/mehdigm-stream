@@ -41,38 +41,10 @@ jobs:
           if [ -f "$RUNNER_TEMP/shahid4u-tests.log" ]; then
             {
               echo '## Shahid4u test failure details'
-              echo '### Compiler and Gradle diagnostics'
               echo '```text'
-              grep -n -E '(^e: |error:|FAILURE:|Execution failed for task|There were failing tests|FAILED|Caused by:)' "$RUNNER_TEMP/shahid4u-tests.log" | head -n 80 || true
+              tail -n 120 "$RUNNER_TEMP/shahid4u-tests.log"
               echo '```'
-              echo '### JUnit failure reports'
-              python3 - <<'PY'
-          import glob
-          import xml.etree.ElementTree as ET
-
-          reports = glob.glob("Shahid4u/build/test-results/testDebugUnitTest/*.xml")
-          found = False
-          for report in reports:
-              root = ET.parse(report).getroot()
-              for case in root.iter("testcase"):
-                  for tag in ("failure", "error"):
-                      failure = case.find(tag)
-                      if failure is None:
-                          continue
-                      found = True
-                      print(f"{case.get('classname', '')}.{case.get('name', '')}: {failure.get('message', '')}")
-                      detail = (failure.text or "").strip()
-                      if detail:
-                          print(detail[-4000:])
-          if not found:
-              print("No JUnit failure XML found (likely a compile/configuration failure).")
-          PY
-              echo '### Gradle log tail'
-              echo '```text'
-              tail -n 35 "$RUNNER_TEMP/shahid4u-tests.log"
-              echo '```'
-            } > "$RUNNER_TEMP/shahid4u-test-diagnostic.md"
-            cat "$RUNNER_TEMP/shahid4u-test-diagnostic.md" >> "$GITHUB_STEP_SUMMARY"
+            } >> "$GITHUB_STEP_SUMMARY"
           fi
 
       - name: Publish test failure excerpt to the pull request
@@ -80,7 +52,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if [ ! -s "$RUNNER_TEMP/shahid4u-test-diagnostic.md" ]; then
+          if [ ! -s "$RUNNER_TEMP/shahid4u-tests.log" ]; then
             exit 0
           fi
           pr_number="$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$GITHUB_REF_NAME" --state open --json number --jq '.[0].number // empty')"
@@ -93,7 +65,9 @@ jobs:
             echo
             echo "[Open workflow run]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)"
             echo
-            sed -E 's/(Authorization|Cookie|Set-Cookie|token)=([^[:space:]]+)/\1=[REDACTED]/Ig' "$RUNNER_TEMP/shahid4u-test-diagnostic.md"
+            echo '```text'
+            tail -n 120 "$RUNNER_TEMP/shahid4u-tests.log" | sed -E 's/(Authorization|Cookie|Set-Cookie|token)=([^[:space:]]+)/\1=[REDACTED]/Ig'
+            echo '```'
           } > "$RUNNER_TEMP/shahid4u-pr-comment.md"
           gh pr comment "$pr_number" --body-file "$RUNNER_TEMP/shahid4u-pr-comment.md"
 
