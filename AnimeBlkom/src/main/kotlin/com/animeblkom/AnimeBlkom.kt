@@ -1756,11 +1756,13 @@ class AnimeBlkom(private val context: Context) : MainAPI() {
                                 ).length > 0;
                                 var sitePage = title.indexOf('animeblkom') >= 0 ||
                                     title.indexOf('أنمي بالكوم') >= 0 || siteLinks;
-                                var challengeTitle = title.indexOf('checking your browser') >= 0 ||
+                                var challengeTitle = title.indexOf('performing security verification') >= 0 ||
+                                    title.indexOf('checking your browser') >= 0 ||
                                     title.indexOf('just a moment') >= 0 ||
                                     title.indexOf('attention required') >= 0 ||
                                     title.indexOf('verify you are human') >= 0;
-                                var challengeText = visibleText.indexOf('checking your browser') >= 0 ||
+                                var challengeText = visibleText.indexOf('performing security verification') >= 0 ||
+                                    visibleText.indexOf('checking your browser') >= 0 ||
                                     visibleText.indexOf('checking if the site connection is secure') >= 0 ||
                                     visibleText.indexOf('just a moment') >= 0 ||
                                     visibleText.indexOf('verify you are human') >= 0 ||
@@ -1795,11 +1797,18 @@ class AnimeBlkom(private val context: Context) : MainAPI() {
                         if (!ready || stillChallenged) {
                             verificationInProgress = false
                             instruction.text = if (stillChallenged) {
-                                "لم يكتمل التحقق بعد. أكمل الاختبار داخل WebView ثم حاول المتابعة مجددًا."
+                                "يجري Cloudflare التحقق الآن. انتظر؛ سيُعاد الفحص تلقائيًا. إذا ظهر اختبار تفاعلي، أكمله داخل الصفحة."
                             } else {
-                                "انتظر اكتمال تحميل الموقع ثم اضغط «تحقق وحفظ الجلسة الآن»."
+                                "جارٍ تحميل صفحة الموقع. سيُعاد فحصها تلقائيًا."
                             }
                             if (!automatic) Toast.makeText(activity, instruction.text, Toast.LENGTH_SHORT).show()
+                            // Cloudflare can keep its challenge running after onPageFinished; poll the
+                            // live document until it clears instead of requiring the user to tap again.
+                            handler.postDelayed({
+                                if (!finished && !verificationInProgress) {
+                                    verifyAndCapturePage(automatic = true)
+                                }
+                            }, WEBVIEW_CHALLENGE_POLL_INTERVAL_MS)
                             return@inspectPage
                         }
 
@@ -1820,8 +1829,13 @@ class AnimeBlkom(private val context: Context) : MainAPI() {
                             }.getOrNull().orEmpty()
                             if (html.isBlank() || AnimeBlkomParser.isCloudflareChallenge(200, html)) {
                                 verificationInProgress = false
-                                instruction.text = "ما زالت صفحة التحقق ظاهرة. أكملها ثم حاول مرة أخرى."
+                                instruction.text = "ما زالت صفحة التحقق ظاهرة. سيُعاد فحصها تلقائيًا؛ أكمل أي اختبار تفاعلي إن ظهر."
                                 if (!automatic) Toast.makeText(activity, instruction.text, Toast.LENGTH_SHORT).show()
+                                handler.postDelayed({
+                                    if (!finished && !verificationInProgress) {
+                                        verifyAndCapturePage(automatic = true)
+                                    }
+                                }, WEBVIEW_CHALLENGE_POLL_INTERVAL_MS)
                                 return@capturePage
                             }
                             val capturedUrl = webView.url.orEmpty()
@@ -2052,6 +2066,7 @@ class AnimeBlkom(private val context: Context) : MainAPI() {
         const val DEFAULT_USER_AGENT = "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
         const val CLOUDFLARE_TIMEOUT_MS = 180_000L
         const val WEBVIEW_AUTO_CAPTURE_DELAY_MS = 750L
+        const val WEBVIEW_CHALLENGE_POLL_INTERVAL_MS = 1_000L
         const val MAX_CONCURRENT_RESOLVERS = 2
         private val globalRequestGate = AnimeBlkomRequestGate()
         private val downloadFallbackEmptyCache = AnimeBlkomDownloadFallbackCache()

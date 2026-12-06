@@ -63,6 +63,27 @@ class AnimeBlkomParserTest {
     }
 
     @Test
+    fun detectsCloudflaresPerformingSecurityVerificationInterstitial() {
+        val titleChallenge = """
+            <html>
+              <head><title>Performing security verification</title></head>
+              <body><p>This website uses a security service to verify you are not a bot.</p></body>
+            </html>
+        """.trimIndent()
+        val bodyChallenge = """
+            <html>
+              <head><title>blkom.com</title></head>
+              <body><h1>Performing security verification</h1><p>Verifying...</p></body>
+            </html>
+        """.trimIndent()
+
+        assertTrue(AnimeBlkomParser.isCloudflareChallenge(200, titleChallenge))
+        assertTrue(AnimeBlkomParser.isDefinitiveCloudflareChallenge(200, titleChallenge))
+        assertTrue(AnimeBlkomParser.isCloudflareChallenge(200, bodyChallenge))
+        assertTrue(AnimeBlkomParser.isDefinitiveCloudflareChallenge(200, bodyChallenge))
+    }
+
+    @Test
     fun doesNotTreatAnIsolatedCloudflare503AsProofThatClearanceWasRejected() {
         val statusPage = "Service unavailable"
 
