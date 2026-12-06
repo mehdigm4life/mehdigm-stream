@@ -50,7 +50,7 @@ import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
 
 /**
- * Comprehensive suite of modern video & download host extractors for Shahid4u (v14).
+ * Comprehensive suite of modern video & download host extractors for Shahid4u (v17).
  *
  * Covers watch-page and multi-quality download providers for Shahid4u:
  *  - Vinovo (`vinovo.to`, `vinovo.si`) — `/e/<id>` & `/d/<id>` -> `/api/file/url/<id>` MP4/HLS
@@ -65,6 +65,9 @@ import javax.crypto.spec.SecretKeySpec
  *  - Vids.st (`vids.st`) — TrustAll SSL + ArtPlayer `const url` MP4/HLS + subtitles
  *  - Upzur (`upzur.com`) — `POST op=download2` direct multi-quality MP4
  *  - Ok.ru (`ok.ru`, `odnoklassniki.ru`) — `data-options` HLS + multi-quality MP4s
+ *  - LuluStream / LPlayGo (`lplaygo.com`) — XFS `/dl` + packed JWPlayer HLS/MP4 sources
+ *  - Upbolt (`upbolt.to`) — XFS `/dl` + signed HLS master playlist
+ *  - Content.st (`content.st`) — signed `/x/k/<id>` HLS source
  *  - Vidstack / UPNShare (`upns.pro`, `rpmplay.me`, `streamp2p.com`) — AES-128-CBC `/api/v1/video`
  */
 object Shahid4uExtractors {
@@ -160,6 +163,10 @@ object Shahid4uExtractors {
             host.contains("1cloudfile") -> "1cloudfile"
             host.contains("koramaup") -> "koramaup"
             host == "ok.ru" || host.endsWith(".ok.ru") || host.contains("odnoklassniki") -> "okru"
+            host == "upbolt.to" || host.endsWith(".upbolt.to") -> "upbolt"
+            host == "content.st" || host.endsWith(".content.st") -> "contentst"
+            host == "lplaygo.com" || host.endsWith(".lplaygo.com") ||
+                host.contains("lulustream") || host.contains("luluvdo") -> "lulustream"
             else -> host
         }
         val seg = path.trim('/')
@@ -194,6 +201,9 @@ object Shahid4uExtractors {
             s.contains("1cloudfile") ||
             s.contains("koramaup") ||
             s == "ok" || s.contains("ok.ru") ||
+            s.contains("lplaygo") ||
+            s.contains("upbolt") ||
+            s.contains("content.st") ||
             s.contains("streamwish") ||
             s.contains("filemoon") ||
             s.contains("vidmoly") ||
@@ -268,6 +278,16 @@ object Shahid4uExtractors {
 
                 host == "ok.ru" || host.endsWith(".ok.ru") || host.contains("odnoklassniki") ->
                     extractOkRu(url, safeReferer, wrappedCallback)
+
+                host == "lplaygo.com" || host.endsWith(".lplaygo.com") ||
+                    host.contains("lulustream") || host.contains("luluvdo") ->
+                    Shahid4uObservedExtractors.extractLuluStream(url, safeReferer, qualityHint, subtitleCallback, wrappedCallback)
+
+                host == "upbolt.to" || host.endsWith(".upbolt.to") ->
+                    Shahid4uObservedExtractors.extractUpbolt(url, safeReferer, qualityHint, subtitleCallback, wrappedCallback)
+
+                host == "content.st" || host.endsWith(".content.st") ->
+                    Shahid4uObservedExtractors.extractContentSt(url, safeReferer, qualityHint, subtitleCallback, wrappedCallback)
 
                 host.contains("upns.") || host.contains("uns.bio") || host.contains("rpmplay") ||
                     host.contains("streamp2p") || host.contains("p2pplay") ->
