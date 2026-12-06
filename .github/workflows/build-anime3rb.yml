@@ -5,7 +5,6 @@ on:
   push:
     paths:
       - 'Anime3rb/**'
-      - 'plugins.json'
       - 'build.gradle.kts'
       - 'settings.gradle.kts'
       - 'gradle/**'

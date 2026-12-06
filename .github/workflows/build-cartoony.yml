@@ -5,7 +5,6 @@ on:
   push:
     paths:
       - 'Cartoony/**'
-      - 'plugins.json'
       - 'gradle/**'
       - 'build.gradle.kts'
       - 'settings.gradle'

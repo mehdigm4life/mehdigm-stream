@@ -5,7 +5,6 @@ on:
   push:
     paths:
       - 'TopCinema/**'
-      - 'plugins.json'
       - '.github/workflows/build-topcinema.yml'
 
 permissions:

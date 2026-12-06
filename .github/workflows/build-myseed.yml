@@ -5,7 +5,6 @@ on:
   push:
     paths:
       - 'MySeed/**'
-      - 'plugins.json'
       - 'build.gradle.kts'
       - 'settings.gradle.kts'
       - 'gradle/**'
