@@ -2,12 +2,6 @@ name: Verify Animerco Live Episode
 
 on:
   workflow_dispatch:
-  push:
-    paths:
-      - 'Animerco/src/main/kotlin/com/animerco/**'
-      - 'Animerco/src/test/kotlin/com/animerco/**'
-      - '.github/workflows/verify-animerco-live.yml'
-
 permissions:
   contents: read
 

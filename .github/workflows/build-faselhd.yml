@@ -2,10 +2,6 @@ name: Build FaselHD Plugin
 
 on:
   workflow_dispatch:
-  push:
-    paths:
-      - 'FaselHD/**'
-
 permissions:
   contents: write
 
