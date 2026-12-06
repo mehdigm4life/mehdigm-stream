@@ -5,6 +5,7 @@ on:
   push:
     paths:
       - 'ShahiidAnime/**'
+      - 'plugins.json'
       - 'settings.gradle.kts'
       - 'build.gradle.kts'
       - 'gradle/**'
