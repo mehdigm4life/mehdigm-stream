@@ -9,20 +9,23 @@ import org.junit.Test
 class Shahid4uNetworkTest {
     @Test
     fun recognizesConfiguredSiteHostsWithoutAcceptingLookalikes() {
+        assertTrue(Shahid4uNetwork.isShahid4uHost("shiid4u.info"))
+        assertTrue(Shahid4uNetwork.isShahid4uHost("www.shiid4u.info"))
         assertTrue(Shahid4uNetwork.isShahid4uHost("shaeed4u.net"))
         assertTrue(Shahid4uNetwork.isShahid4uHost("www.shaeed4u.net"))
         assertTrue(Shahid4uNetwork.isShahid4uHost("shahied-4u.net"))
         assertTrue(Shahid4uNetwork.isShahid4uHost("www.shahied-4u.net"))
         assertTrue(Shahid4uNetwork.isShahid4uHost("cdn.shah4u.name"))
         assertFalse(Shahid4uNetwork.isShahid4uHost("notshahied-4u.net"))
+        assertFalse(Shahid4uNetwork.isShahid4uHost("shiid4u.info.attacker.example"))
         assertFalse(Shahid4uNetwork.isShahid4uHost("shaeed4u.net.attacker.example"))
         assertFalse(Shahid4uNetwork.isShahid4uHost("shahied-4u.net.attacker.example"))
     }
 
     @Test
     fun usesCurrentSiteDomainAndBrandFromTheObservedRedirect() {
-        assertEquals("https://shaeed4u.net", Shahid4uNetwork.DEFAULT_MAIN_URL)
-        val html = "<title>Shaeed4u</title>" + "x".repeat(1500)
+        assertEquals("https://shiid4u.info", Shahid4uNetwork.DEFAULT_MAIN_URL)
+        val html = "<title>Shiid4u</title>" + "x".repeat(1500)
         assertTrue(Shahid4uNetwork.isValidShahid4uHtml(200, html))
     }
 

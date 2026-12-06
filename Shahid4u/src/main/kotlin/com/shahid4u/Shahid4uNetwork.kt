@@ -85,10 +85,10 @@ object Shahid4uNetwork {
     private const val KEY_USER_AGENT = "user_agent"
     private const val KEY_ACTIVE_DOMAIN = "active_domain"
 
-    const val DEFAULT_MAIN_URL = "https://shaeed4u.net"
+    const val DEFAULT_MAIN_URL = "https://shiid4u.info"
 
     private val SHAHID4U_DOMAIN_LABELS = setOf(
-        "shaeed4u", "shahied-4u", "shahied4u", "shah4u", "shahid4u", "shaahid4u", "shaahidd4u", "shahid", "shaahid"
+        "shiid4u", "shaeed4u", "shahied-4u", "shahied4u", "shah4u", "shahid4u", "shaahid4u", "shaahidd4u", "shahid", "shaahid"
     )
 
     internal fun isShahid4uHost(host: String): Boolean {
@@ -556,9 +556,9 @@ object Shahid4uNetwork {
         if (code !in 200..299 || body.length < 1500) return false
         if (isCloudflareOrBlocked(code, body)) return false
         val low = if (body.length > 20000) body.substring(0, 20000).lowercase() else body.lowercase()
-        return low.contains("shahid4u") || low.contains("shaahidd4u") || low.contains("shaeed4u") ||
-            low.contains("shahied-4u") || low.contains("shahied4u") || low.contains("shah4u") ||
-            body.contains("شاهد فور يو")
+        return low.contains("shahid4u") || low.contains("shaahidd4u") || low.contains("shiid4u") ||
+            low.contains("shaeed4u") || low.contains("shahied-4u") || low.contains("shahied4u") ||
+            low.contains("shah4u") || body.contains("شاهد فور يو")
     }
 
     fun isCanaryUrl(url: String?): Boolean {
