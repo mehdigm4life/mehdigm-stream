@@ -9,6 +9,8 @@ on:
 
 permissions:
   contents: write
+  issues: write
+  pull-requests: write
 
 jobs:
   build:
@@ -44,6 +46,30 @@ jobs:
               echo '```'
             } >> "$GITHUB_STEP_SUMMARY"
           fi
+
+      - name: Publish test failure excerpt to the pull request
+        if: failure() && github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ ! -s "$RUNNER_TEMP/shahid4u-tests.log" ]; then
+            exit 0
+          fi
+          pr_number="$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$GITHUB_REF_NAME" --state open --json number --jq '.[0].number // empty')"
+          if [ -z "$pr_number" ]; then
+            echo "No open pull request found for $GITHUB_REF_NAME; see workflow summary."
+            exit 0
+          fi
+          {
+            echo "### Shahid4u test failure — run $GITHUB_RUN_ID"
+            echo
+            echo "[Open workflow run]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)"
+            echo
+            echo '```text'
+            tail -n 120 "$RUNNER_TEMP/shahid4u-tests.log" | sed -E 's/(Authorization|Cookie|Set-Cookie|token)=([^[:space:]]+)/\1=[REDACTED]/Ig'
+            echo '```'
+          } > "$RUNNER_TEMP/shahid4u-pr-comment.md"
+          gh pr comment "$pr_number" --body-file "$RUNNER_TEMP/shahid4u-pr-comment.md"
 
       - name: Build Shahid4u plugin
         run: ./gradlew :Shahid4u:make --no-daemon
