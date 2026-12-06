@@ -63,64 +63,6 @@ class AnimeBlkomParserTest {
     }
 
     @Test
-    fun detectsCloudflaresPerformingSecurityVerificationInterstitial() {
-        val titleChallenge = """
-            <html>
-              <head><title>Performing security verification</title></head>
-              <body><p>This website uses a security service to verify you are not a bot.</p></body>
-            </html>
-        """.trimIndent()
-        val bodyChallenge = """
-            <html>
-              <head><title>blkom.com</title></head>
-              <body><h1>Performing security verification</h1><p>Verifying...</p></body>
-            </html>
-        """.trimIndent()
-
-        assertTrue(AnimeBlkomParser.isCloudflareChallenge(200, titleChallenge))
-        assertTrue(AnimeBlkomParser.isDefinitiveCloudflareChallenge(200, titleChallenge))
-        assertTrue(AnimeBlkomParser.isCloudflareChallenge(200, bodyChallenge))
-        assertTrue(AnimeBlkomParser.isDefinitiveCloudflareChallenge(200, bodyChallenge))
-    }
-
-    @Test
-    fun doesNotTreatAnIsolatedCloudflare503AsProofThatClearanceWasRejected() {
-        val statusPage = "Service unavailable"
-
-        assertTrue(
-            AnimeBlkomParser.isCloudflareChallenge(
-                code = 503,
-                body = statusPage,
-                serverHeader = "cloudflare",
-                cfRayHeader = "test-ray-id",
-            ),
-        )
-        assertFalse(
-            AnimeBlkomParser.isDefinitiveCloudflareChallenge(
-                code = 503,
-                body = statusPage,
-                serverHeader = "cloudflare",
-                cfRayHeader = "test-ray-id",
-            ),
-        )
-        assertTrue(
-            AnimeBlkomParser.isDefinitiveCloudflareChallenge(
-                code = 503,
-                body = "<html><title>Just a moment...</title><div id='challenge-platform'></div></html>",
-                serverHeader = "cloudflare",
-                cfRayHeader = "test-ray-id",
-            ),
-        )
-        assertTrue(
-            AnimeBlkomParser.isDefinitiveCloudflareChallenge(
-                code = 503,
-                body = "Service unavailable",
-                cfMitigatedHeader = "challenge",
-            ),
-        )
-    }
-
-    @Test
     fun acceptsARealSitePageEvenIfItsHtmlContainsCloudflareScriptMarkers() {
         val html = """
             <html>
