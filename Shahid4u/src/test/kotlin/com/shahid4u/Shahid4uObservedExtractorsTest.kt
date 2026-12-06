@@ -106,7 +106,7 @@ class Shahid4uObservedExtractorsTest {
     fun unpacksPackedPlayerScriptBeforeExtractingMediaUrls() {
         val html = """
             <html><body><script>
-              eval(function(p,a,c,k,e,d){}('0.1.2',36,3,'https://cdn.content.st/master|.|m3u8'.split('|'),0,{}))
+              eval(function(p,a,c,k,e,d){}('0://1/2.3',36,4,'https|cdn.content.st|master|m3u8'.split('|'),0,{}))
             </script></body></html>
         """.trimIndent()
 

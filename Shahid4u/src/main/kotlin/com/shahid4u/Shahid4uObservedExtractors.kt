@@ -1,5 +1,6 @@
 package com.shahid4u
 
+import com.fasterxml.jackson.databind.ObjectMapper
 import com.lagradost.cloudstream3.SubtitleFile
 import com.lagradost.cloudstream3.utils.ExtractorApi
 import com.lagradost.cloudstream3.utils.ExtractorLink
@@ -16,7 +17,6 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
-import org.json.JSONArray
 import org.json.JSONObject
 import org.jsoup.Jsoup
 import java.security.MessageDigest
@@ -42,6 +42,7 @@ internal object Shahid4uObservedExtractors {
     )
 
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
+    private val proofJsonMapper = ObjectMapper()
 
     /**
      * Convert provider-player URL literals (absolute, protocol-relative, root-relative, or bare
@@ -267,16 +268,11 @@ internal object Shahid4uObservedExtractors {
             val pe = config.optLong("pe", -1L)
             if (pe < 0L) return null
 
-            val planValue = if (config.has("plan")) config.opt("plan") else "undefined"
-            val planJson = when (planValue) {
-                null -> "undefined"
-                JSONObject.NULL -> "null"
-                is JSONObject -> planValue.toString()
-                is JSONArray -> planValue.toString()
-                is String -> JSONObject.quote(planValue)
-                is Number, is Boolean -> planValue.toString()
-                else -> return null
-            }
+            // org.json may reorder nested object properties; Content.st hashes JSON.stringify(plan),
+            // which preserves input insertion order. Jackson's tree keeps that order for the proof.
+            val root = proofJsonMapper.readTree(configJson)
+            val planNode = root.get("plan")
+            val planJson = if (planNode == null) "undefined" else proofJsonMapper.writeValueAsString(planNode)
             val proof = MessageDigest.getInstance("SHA-256")
                 .digest(planJson.toByteArray(Charsets.UTF_8))
                 .joinToString(separator = "") { byte ->
