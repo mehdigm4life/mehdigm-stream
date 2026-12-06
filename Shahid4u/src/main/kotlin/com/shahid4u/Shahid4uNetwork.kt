@@ -87,6 +87,16 @@ object Shahid4uNetwork {
 
     const val DEFAULT_MAIN_URL = "https://shah4u.name"
 
+    private val SHAHID4U_DOMAIN_LABELS = setOf(
+        "shahied-4u", "shahied4u", "shah4u", "shahid4u", "shaahid4u", "shaahidd4u", "shahid", "shaahid"
+    )
+
+    internal fun isShahid4uHost(host: String): Boolean {
+        val labels = host.trim().lowercase().trimEnd('.').split('.')
+        val registeredDomainLabel = labels.getOrNull(labels.lastIndex - 1) ?: return false
+        return registeredDomainLabel in SHAHID4U_DOMAIN_LABELS
+    }
+
     private const val DEFAULT_UA =
         "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
 
@@ -421,9 +431,8 @@ object Shahid4uNetwork {
                 val sp = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 sp.getString(KEY_USER_AGENT, null)?.takeIf { it.isNotBlank() }?.let { userAgent = it }
                 val savedDomain = sp.getString(KEY_ACTIVE_DOMAIN, null)?.takeIf { it.startsWith("http") }
-                val savedHost = savedDomain?.toHttpUrlOrNull()?.host?.removePrefix("www.")
-                val currentHost = DEFAULT_MAIN_URL.toHttpUrlOrNull()?.host?.removePrefix("www.")
-                if (savedDomain != null && savedHost != null && savedHost == currentHost) {
+                val savedHost = savedDomain?.toHttpUrlOrNull()?.host
+                if (savedDomain != null && savedHost != null && isShahid4uHost(savedHost)) {
                     mainUrl = savedDomain.trimEnd('/')
                     sp.getString(KEY_CF_COOKIES, null)?.takeIf { it.isNotBlank() }?.let {
                         directCookies.importCookieHeader(mainUrl, it)
@@ -448,7 +457,7 @@ object Shahid4uNetwork {
 
     private fun updateDomainIfRedirected(finalUrl: String) {
         val host = finalUrl.toHttpUrlOrNull()?.host?.lowercase() ?: return
-        if ((host.contains("shahid") || host.contains("shaahid") || host.contains("shah4u")) && !host.contains("google")) {
+        if (isShahid4uHost(host) && !host.contains("google")) {
             val scheme = finalUrl.substringBefore("://", "https")
             val newBase = "$scheme://$host"
             if (newBase != mainUrl) {
@@ -547,7 +556,8 @@ object Shahid4uNetwork {
         if (code !in 200..299 || body.length < 1500) return false
         if (isCloudflareOrBlocked(code, body)) return false
         val low = if (body.length > 20000) body.substring(0, 20000).lowercase() else body.lowercase()
-        return low.contains("shahid4u") || low.contains("shaahidd4u") || low.contains("shah4u") || body.contains("شاهد فور يو")
+        return low.contains("shahid4u") || low.contains("shaahidd4u") || low.contains("shahied-4u") ||
+            low.contains("shahied4u") || low.contains("shah4u") || body.contains("شاهد فور يو")
     }
 
     fun isCanaryUrl(url: String?): Boolean {
@@ -696,7 +706,7 @@ object Shahid4uNetwork {
     // ── Public High-Level API ────────────────────────────────────────────────
 
     /**
-     * Fetches a `shah4u.name` HTML page, automatically overcoming Cloudflare, DNS blocks,
+     * Fetches a Shahid4u HTML page, automatically overcoming Cloudflare, DNS blocks,
      * TLS-bound challenges, and ASN blocks, then returns a sanitized Jsoup [Document] + sticky [TransportHandle].
      */
     suspend fun getPage(
@@ -879,8 +889,8 @@ object Shahid4uNetwork {
     }
 
     /**
-     * Resolves a single-hop `/m/<hash>` redirect on the exact same [TransportHandle] (same cookies & IP)
-     * that loaded `/watch/<slug>` or `/download/<slug>`, returning the external video host URL.
+     * Resolves a `/m/<hash>` Location or visible iframe on the exact same [TransportHandle]
+     * (same cookies & IP) that loaded `/watch/<slug>` or `/download/<slug>`, returning its external host URL.
      */
     suspend fun resolveRedirectSticky(
         url: String,
@@ -890,8 +900,8 @@ object Shahid4uNetwork {
         val absUrl = resolveUrl(url) ?: return@withContext null
         if (isCanaryUrl(absUrl)) return@withContext null
 
-        val host = absUrl.toHttpUrlOrNull()?.host?.lowercase().orEmpty()
-        val isInternalM = (host.contains("shahid") || host.contains("shaahid")) && absUrl.contains("/m/")
+        val parsedUrl = absUrl.toHttpUrlOrNull() ?: return@withContext null
+        val isInternalM = isShahid4uHost(parsedUrl.host) && parsedUrl.encodedPath.startsWith("/m/")
         if (!isInternalM) return@withContext absUrl
 
         paceSameSiteCall(150L)
@@ -917,7 +927,7 @@ object Shahid4uNetwork {
 
         val clean = resolved?.trim()?.takeIf { it.isNotEmpty() && !isCanaryUrl(it) } ?: return@withContext null
         val targetHost = clean.toHttpUrlOrNull()?.host?.lowercase().orEmpty()
-        if (targetHost.contains("shahid") || targetHost.contains("shaahid")) {
+        if (isShahid4uHost(targetHost)) {
             return@withContext null
         }
         clean
@@ -977,16 +987,46 @@ object Shahid4uNetwork {
         return try {
             val reqBuilder = Request.Builder().url(url)
             browserHeaders(referer).forEach { (k, v) -> reqBuilder.header(k, v) }
+            reqBuilder.header("Accept-Encoding", "identity")
             noRedirectClient.newCall(reqBuilder.build()).execute().use { res ->
-                val loc = res.header("Location") ?: res.header("location")
-                if (!loc.isNullOrBlank()) {
-                    resolveUrl(loc, url)
-                } else null
+                val location = res.header("Location") ?: res.header("location")
+                val redirected = location?.takeIf { it.isNotBlank() }
+                    ?.let { url.toHttpUrlOrNull()?.resolve(it)?.toString() }
+                if (redirected != null) {
+                    redirected
+                } else if (!res.isSuccessful) {
+                    null
+                } else {
+                    val encoding = res.header("Content-Encoding").orEmpty().trim()
+                    if (encoding.isNotEmpty() && !encoding.equals("identity", true)) null
+                    else extractExternalFrameUrl(res.body?.string().orEmpty(), url)
+                }
             }
         } catch (e: Throwable) {
             if (e is CancellationException) throw e
             null
         }
+    }
+
+    /** Extract only a visible external frame; do not execute page scripts or interstitial logic. */
+    internal fun extractExternalFrameUrl(html: String, pageUrl: String): String? {
+        if (html.isBlank()) return null
+        val doc = Jsoup.parse(html, pageUrl)
+        val frameTarget = doc.select("iframe[src], frame[src]")
+            .asSequence()
+            .filterNot { isHiddenOrTrapElement(it) }
+            .mapNotNull { it.absUrl("src").trim().takeIf { value -> value.isNotBlank() } }
+            .firstOrNull(::isExternalMTarget)
+        return frameTarget
+    }
+
+    private fun isExternalMTarget(url: String): Boolean {
+        val parsed = url.toHttpUrlOrNull() ?: return false
+        val host = parsed.host.lowercase()
+        return (parsed.scheme == "http" || parsed.scheme == "https") &&
+            !isShahid4uHost(host) &&
+            !host.contains("cloudflare") &&
+            !isCanaryUrl(url)
     }
 
     // ── Silent Android WebView Solver + TLS-Bound Transport ──────────────────
@@ -1270,8 +1310,7 @@ object Shahid4uNetwork {
                         val nextHost = request?.url?.host?.lowercase().orEmpty()
                         if (nextUrl.startsWith("http") &&
                             nextHost.isNotEmpty() &&
-                            !nextHost.contains("shahid") &&
-                            !nextHost.contains("shaahid") &&
+                            !isShahid4uHost(nextHost) &&
                             !nextHost.contains("cloudflare")
                         ) {
                             view?.stopLoading()
