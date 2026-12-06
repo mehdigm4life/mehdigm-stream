@@ -114,6 +114,12 @@ internal object AnimeBlkomCookieSession {
         .firstOrNull { it.name.equals("cf_clearance", ignoreCase = true) }
         ?.value
 
+    /** A rejected HTTP request must not invalidate the same clearance still held by Chromium. */
+    fun isClearancePresentInBrowser(rejectedCookieHeader: String?, browserCookieHeader: String?): Boolean {
+        val rejectedClearance = clearanceValue(rejectedCookieHeader) ?: return false
+        return rejectedClearance == clearanceValue(browserCookieHeader)
+    }
+
     fun isConfirmedClearanceRejection(
         firstRequestCookies: String?,
         confirmedRequestCookies: String?,
