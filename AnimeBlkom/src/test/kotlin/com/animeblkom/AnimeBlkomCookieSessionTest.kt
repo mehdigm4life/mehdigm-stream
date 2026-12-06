@@ -107,6 +107,26 @@ class AnimeBlkomCookieSessionTest {
     }
 
     @Test
+    fun preservesAWebViewClearanceWhenOnlyTheHttpClientReportsAChallenge() {
+        val rejectedRequest = "cf_clearance=browser-token; __cf_bm=old-bot-cookie"
+
+        assertTrue(
+            AnimeBlkomCookieSession.isClearancePresentInBrowser(
+                rejectedRequest,
+                "cf_clearance=browser-token; __cf_bm=new-bot-cookie",
+            ),
+        )
+        assertFalse(
+            AnimeBlkomCookieSession.isClearancePresentInBrowser(
+                rejectedRequest,
+                "cf_clearance=rotated-token; __cf_bm=new-bot-cookie",
+            ),
+        )
+        assertFalse(AnimeBlkomCookieSession.isClearancePresentInBrowser(rejectedRequest, "__cf_bm=bot-cookie"))
+        assertFalse(AnimeBlkomCookieSession.isClearancePresentInBrowser(null, "cf_clearance=browser-token"))
+    }
+
+    @Test
     fun sessionMatchesOnlyBlkomHostsAndTheOriginalUserAgent() {
         val userAgent = "Mobile Chrome/124"
         val session = AnimeBlkomCookieSession.createSession(

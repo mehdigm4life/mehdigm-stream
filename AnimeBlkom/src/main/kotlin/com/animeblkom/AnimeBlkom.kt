@@ -221,7 +221,7 @@ class AnimeBlkom(private val context: Context) : MainAPI() {
         }
     }
 
-    /** Clear only a repeatedly rejected clearance, and never while peer requests may prove it valid. */
+    /** Invalidate a rejected HTTP clearance only when the browser no longer holds that token. */
     private suspend fun clearRejectedCloudflareSession(
         targetUrl: String,
         rejectedCookieHeader: String,
@@ -233,6 +233,7 @@ class AnimeBlkom(private val context: Context) : MainAPI() {
 
         var storedWasRejected = false
         var storedSessionPresent = false
+        var rejectionIgnoredReason = "concurrent_or_changed_session"
         val invalidated = cloudflareRequestTracker.runIfSafeToInvalidate(rejectedClearance) {
             synchronized(cloudflareSessionLock) {
                 val preferences = cloudflareSessionPreferences
@@ -244,6 +245,28 @@ class AnimeBlkom(private val context: Context) : MainAPI() {
                 storedWasRejected = storedSession != null &&
                     AnimeBlkomCookieSession.clearanceValue(storedSession.cookieHeader) == rejectedClearance &&
                     storedSession.matches(targetUrl, mainUrl, userAgent)
+
+                val browserCookies = runCatching {
+                    val cookieManager = CookieManager.getInstance()
+                    mergeCookieHeaders(
+                        cookieManager.getCookie(targetUrl),
+                        cookieManager.getCookie("${mainUrl.trimEnd('/')}/"),
+                    )
+                }
+                if (browserCookies.isFailure) {
+                    rejectionIgnoredReason = "browser_cookie_lookup_failed"
+                    return@synchronized false
+                }
+                if (AnimeBlkomCookieSession.isClearancePresentInBrowser(
+                        rejectedCookieHeader,
+                        browserCookies.getOrNull(),
+                    )
+                ) {
+                    // A challenge from app.get cannot prove that Chromium rejects its own clearance:
+                    // Cloudflare may bind clearance to the browser/TLS client. Let WebView refresh it.
+                    rejectionIgnoredReason = "browser_clearance_still_present"
+                    return@synchronized false
+                }
 
                 val liveClearance = AnimeBlkomCookieSession.clearanceValue(siteCookieHeader(targetUrl))
                 val savedClearance = AnimeBlkomCookieSession.clearanceValue(savedSiteCookies)
@@ -273,7 +296,7 @@ class AnimeBlkom(private val context: Context) : MainAPI() {
                 "challenge.session.rejection_ignored",
                 "clearance_sent" to true,
                 "stored_cleared" to false,
-                "reason" to "concurrent_or_changed_session",
+                "reason" to rejectionIgnoredReason,
                 "host" to host,
             )
             cookieSessionLog(
