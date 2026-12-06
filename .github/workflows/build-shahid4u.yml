@@ -30,7 +30,20 @@ jobs:
         run: |
           chmod +x gradlew
           echo "sdk.dir=$ANDROID_HOME" > local.properties
-          ./gradlew :Shahid4u:testDebugUnitTest --no-daemon
+          set -o pipefail
+          ./gradlew :Shahid4u:testDebugUnitTest --stacktrace --no-daemon 2>&1 | tee "$RUNNER_TEMP/shahid4u-tests.log"
+
+      - name: Summarize Shahid4u test failure
+        if: failure()
+        run: |
+          if [ -f "$RUNNER_TEMP/shahid4u-tests.log" ]; then
+            {
+              echo '## Shahid4u test failure details'
+              echo '```text'
+              tail -n 120 "$RUNNER_TEMP/shahid4u-tests.log"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
 
       - name: Build Shahid4u plugin
         run: ./gradlew :Shahid4u:make --no-daemon

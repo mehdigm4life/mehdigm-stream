@@ -25,5 +25,16 @@ android {
 
 dependencies {
     val testImplementation by configurations
+    val compileOnly by configurations
+
+    compileOnly.dependencies.withType<FileCollectionDependency>().all {
+        testImplementation(files)
+    }
+    compileOnly.dependencies.withType<ExternalModuleDependency>().all {
+        if (!(group == "com.lagradost" && name == "cloudstream3")) {
+            testImplementation("$group:$name:${version.orEmpty()}")
+        }
+    }
+
     testImplementation("junit:junit:4.13.2")
 }
