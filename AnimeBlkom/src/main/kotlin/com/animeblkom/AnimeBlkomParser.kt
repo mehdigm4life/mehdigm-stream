@@ -151,63 +151,33 @@ internal object AnimeBlkomParser {
         return !firstPathSegment.equals("embedvideo", ignoreCase = true)
     }
 
-    private data class CloudflareChallengeSignals(
-        val challenge: Boolean,
-        val definitive: Boolean,
-    )
-
     fun isCloudflareChallenge(
         code: Int,
         body: String,
         cfMitigatedHeader: String? = null,
         serverHeader: String? = null,
         cfRayHeader: String? = null,
-    ): Boolean = cloudflareChallengeSignals(code, body, cfMitigatedHeader, serverHeader, cfRayHeader).challenge
-
-    /**
-     * A Cloudflare-branded 503 may need browser handling, but it is not proof that clearance was
-     * rejected. This only returns true for explicit challenge evidence in the response.
-     */
-    fun isDefinitiveCloudflareChallenge(
-        code: Int,
-        body: String,
-        cfMitigatedHeader: String? = null,
-        serverHeader: String? = null,
-        cfRayHeader: String? = null,
-    ): Boolean = cloudflareChallengeSignals(code, body, cfMitigatedHeader, serverHeader, cfRayHeader).definitive
-
-    private fun cloudflareChallengeSignals(
-        code: Int,
-        body: String,
-        cfMitigatedHeader: String?,
-        serverHeader: String?,
-        cfRayHeader: String?,
-    ): CloudflareChallengeSignals {
-        if (cfMitigatedHeader.equals("challenge", ignoreCase = true)) {
-            return CloudflareChallengeSignals(challenge = true, definitive = true)
-        }
+    ): Boolean {
+        if (cfMitigatedHeader.equals("challenge", ignoreCase = true)) return true
 
         val boundedBody = body.take(128_000)
         val lower = boundedBody.lowercase(Locale.ROOT)
         val blockedStatus = code == 403 || code == 429 || code == 503 || code in 520..526 || code == 530
         val hasCloudflareSignal = serverHeader?.contains("cloudflare", ignoreCase = true) == true ||
             !cfRayHeader.isNullOrBlank() || lower.contains("cloudflare")
-        val cloudflareEdgeFailure = blockedStatus && hasCloudflareSignal
+        if (blockedStatus && hasCloudflareSignal) return true
 
         val document = Jsoup.parse(boundedBody)
         val title = document.title().lowercase(Locale.ROOT)
         val visibleText = document.body()?.text().orEmpty().lowercase(Locale.ROOT)
         val challengeTitles = listOf(
-            "performing security verification",
             "just a moment",
             "checking your browser",
             "checking if the site connection is secure",
             "attention required",
             "verify you are human",
         )
-        if (challengeTitles.any(title::contains)) {
-            return CloudflareChallengeSignals(challenge = true, definitive = true)
-        }
+        if (challengeTitles.any(title::contains)) return true
 
         // A post-challenge page can still contain Cloudflare scripts or harmless text such as
         // "Ray ID". Treat a recognizable AnimeBlkom document as success before inspecting those
@@ -219,9 +189,7 @@ internal object AnimeBlkomParser {
                 listOf("/watch/", "/anime/", "/movie/", "/ova/", "/ona/", "/special/")
                     .any(path::startsWith)
             }
-        if (hasAnimeBlkomSignature) {
-            return CloudflareChallengeSignals(challenge = cloudflareEdgeFailure, definitive = false)
-        }
+        if (hasAnimeBlkomSignature) return false
 
         val challengeMarkup = listOf(
             "cf-browser-verification",
@@ -229,10 +197,11 @@ internal object AnimeBlkomParser {
             "__cf_chl",
             "challenge-platform",
             "/cdn-cgi/challenge-platform/",
-        ).any(lower::contains)
-        val turnstileChallenge = lower.contains("cf-turnstile") && lower.contains("challenges.cloudflare.com")
+        )
+        if (challengeMarkup.any(lower::contains)) return true
+        if (lower.contains("cf-turnstile") && lower.contains("challenges.cloudflare.com")) return true
+
         val challengeText = listOf(
-            "performing security verification",
             "checking your browser",
             "checking if the site connection is secure",
             "just a moment",
@@ -240,14 +209,9 @@ internal object AnimeBlkomParser {
             "attention required",
             "error 1020",
             "you have been blocked",
-        ).any(visibleText::contains)
-        val explicitChallengeEvidence = challengeMarkup || turnstileChallenge || challengeText
-        val rayIdPage = visibleText.contains("ray id") && hasCloudflareSignal
-
-        return CloudflareChallengeSignals(
-            challenge = cloudflareEdgeFailure || explicitChallengeEvidence || rayIdPage,
-            definitive = explicitChallengeEvidence,
         )
+        return challengeText.any(visibleText::contains) ||
+            (visibleText.contains("ray id") && hasCloudflareSignal)
     }
 
     fun kindForDetailUrl(rawUrl: String, baseUrl: String = SITE_URL): AnimeBlkomKind? {

@@ -49,7 +49,6 @@ import com.lagradost.cloudstream3.utils.Qualities
 import com.lagradost.cloudstream3.utils.loadExtractor
 import com.lagradost.cloudstream3.utils.newExtractorLink
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.supervisorScope
@@ -58,12 +57,9 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
-import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONTokener
 import java.net.URI
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.coroutines.resume
 
@@ -77,9 +73,7 @@ class AnimeBlkom(private val context: Context) : MainAPI() {
     override val supportedTypes = setOf(TvType.Anime, TvType.AnimeMovie, TvType.OVA)
 
     private val userAgent: String by lazy {
-        // Cloudflare clearance is commonly bound to the User-Agent used during verification.
-        // Reuse the saved value after process restarts instead of silently changing that identity.
-        storedCloudflareSession()?.userAgent ?: runCatching {
+        runCatching {
             WebSettings.getDefaultUserAgent(context)
                 .replace("; wv)", ")")
                 .replace("Version/4.0 ", "")
@@ -95,17 +89,8 @@ class AnimeBlkom(private val context: Context) : MainAPI() {
         val cfMitigated: String?,
         val server: String?,
         val cfRay: String?,
-        val requestCookieHeader: String?,
     ) {
         fun isCloudflareChallenge(): Boolean = AnimeBlkomParser.isCloudflareChallenge(
-            code = code,
-            body = body,
-            cfMitigatedHeader = cfMitigated,
-            serverHeader = server,
-            cfRayHeader = cfRay,
-        )
-
-        fun isDefinitiveCloudflareChallenge(): Boolean = AnimeBlkomParser.isDefinitiveCloudflareChallenge(
             code = code,
             body = body,
             cfMitigatedHeader = cfMitigated,
@@ -118,284 +103,10 @@ class AnimeBlkom(private val context: Context) : MainAPI() {
         }
     }
 
-    private data class WebViewChallengeResult(
-        val html: String,
-        val cookies: String?,
-        val sessionSaved: Boolean,
-    )
+    private data class WebViewChallengeResult(val html: String, val cookies: String?)
 
     private val cloudflareMutex = Mutex()
-    private val cloudflareRequestTracker = AnimeBlkomCloudflareRequestTracker()
     private val requestGate = globalRequestGate
-    private val cloudflareSessionPreferences by lazy {
-        context.applicationContext.getSharedPreferences(CF_SESSION_PREFS, Context.MODE_PRIVATE)
-    }
-
-    private fun storedCloudflareSession(): AnimeBlkomCloudflareSession? = synchronized(cloudflareSessionLock) {
-        val preferences = cloudflareSessionPreferences
-        val rawCookies = preferences.getString(KEY_CF_COOKIES, null)
-        val rawOrigin = preferences.getString(KEY_CF_ORIGIN, null)
-        val rawUserAgent = preferences.getString(KEY_CF_USER_AGENT, null)
-        val session = AnimeBlkomCookieSession.createSession(rawCookies, rawOrigin, rawUserAgent)
-        if (session == null && (rawCookies != null || rawOrigin != null || rawUserAgent != null)) {
-            clearStoredCloudflareSession()
-        }
-        session
-    }
-
-    private fun saveCloudflareSession(cookieHeader: String?): Boolean = synchronized(cloudflareSessionLock) {
-        val session = AnimeBlkomCookieSession.createSession(cookieHeader, mainUrl, userAgent)
-            ?: return@synchronized false
-        runCatching {
-            cloudflareSessionPreferences.edit()
-                .putString(KEY_CF_COOKIES, session.cookieHeader)
-                .putString(KEY_CF_ORIGIN, session.siteOrigin)
-                .putString(KEY_CF_USER_AGENT, session.userAgent)
-                .commit()
-        }.getOrDefault(false)
-    }
-
-    private fun clearStoredCloudflareSession() = synchronized(cloudflareSessionLock) {
-        runCatching {
-            cloudflareSessionPreferences.edit()
-                .remove(KEY_CF_COOKIES)
-                .remove(KEY_CF_ORIGIN)
-                .remove(KEY_CF_USER_AGENT)
-                .commit()
-        }
-    }
-
-    /** Rehydrate missing cookies without overwriting a newer value already present in Chromium. */
-    private suspend fun restorePersistedCloudflareSession(targetUrl: String): Boolean {
-        if (!AnimeBlkomParser.isSiteUrl(targetUrl)) return false
-        val session = storedCloudflareSession()
-            ?.takeIf { it.matches(targetUrl, mainUrl, userAgent) }
-            ?: return false
-        val cookieManager = runCatching { CookieManager.getInstance() }.getOrNull() ?: return false
-        val rootUrl = "${mainUrl.trimEnd('/')}/"
-        val existingCookies = mergeCookieHeaders(
-            runCatching { cookieManager.getCookie(targetUrl) }.getOrNull(),
-            runCatching { cookieManager.getCookie(rootUrl) }.getOrNull(),
-        )
-        val existingPairs = AnimeBlkomCookieSession.parseCookieHeader(existingCookies)
-        val existingByName = existingPairs.associateBy { it.name.lowercase() }
-        val existingSession = AnimeBlkomCookieSession.createSession(existingCookies, mainUrl, userAgent)
-        if (existingSession != null && existingSession.cookieHeader != session.cookieHeader) {
-            // Chromium is the live WebView jar; keep a newer browser-issued clearance across a restart.
-            saveCloudflareSession(existingSession.cookieHeader)
-        }
-        val missingCookies = AnimeBlkomCookieSession.parseCookieHeader(session.cookieHeader)
-            .filter { it.name.lowercase() !in existingByName }
-        if (missingCookies.isEmpty()) return true
-        val siteDomain = runCatching { URI(mainUrl).host?.lowercase() }.getOrNull() ?: return false
-
-        return withContext(Dispatchers.Main) {
-            withTimeoutOrNull(4_000L) {
-                suspendCancellableCoroutine { continuation ->
-                    val manager = runCatching { CookieManager.getInstance() }.getOrNull()
-                    if (manager == null) {
-                        if (continuation.isActive) continuation.resume(false)
-                        return@suspendCancellableCoroutine
-                    }
-                    runCatching { manager.setAcceptCookie(true) }
-                    val remaining = AtomicInteger(missingCookies.size)
-                    val restored = java.util.concurrent.atomic.AtomicBoolean(true)
-                    fun finish(accepted: Boolean) {
-                        if (!accepted) restored.set(false)
-                        if (remaining.decrementAndGet() == 0) {
-                            runCatching { manager.flush() }
-                            if (continuation.isActive) continuation.resume(restored.get())
-                        }
-                    }
-                    missingCookies.forEach { cookie ->
-                        runCatching {
-                            manager.setCookie(targetUrl, cookie.asSetCookieHeader(siteDomain)) { accepted ->
-                                finish(accepted)
-                            }
-                        }.onFailure {
-                            finish(false)
-                        }
-                    }
-                }
-            } ?: false
-        }
-    }
-
-    /** Invalidate a rejected HTTP clearance only when the browser no longer holds that token. */
-    private suspend fun clearRejectedCloudflareSession(
-        targetUrl: String,
-        rejectedCookieHeader: String,
-        diagnostics: AnimeBlkomDiagnosticSession? = null,
-        host: String = "blkom.com",
-    ): Boolean {
-        val rejectedClearance = AnimeBlkomCookieSession.clearanceValue(rejectedCookieHeader)
-        if (rejectedClearance == null) return false
-
-        var storedWasRejected = false
-        var storedSessionPresent = false
-        var rejectionIgnoredReason = "concurrent_or_changed_session"
-        val invalidated = cloudflareRequestTracker.runIfSafeToInvalidate(rejectedClearance) {
-            synchronized(cloudflareSessionLock) {
-                val preferences = cloudflareSessionPreferences
-                val rawCookies = preferences.getString(KEY_CF_COOKIES, null)
-                val rawOrigin = preferences.getString(KEY_CF_ORIGIN, null)
-                val rawUserAgent = preferences.getString(KEY_CF_USER_AGENT, null)
-                val storedSession = AnimeBlkomCookieSession.createSession(rawCookies, rawOrigin, rawUserAgent)
-                storedSessionPresent = storedSession != null
-                storedWasRejected = storedSession != null &&
-                    AnimeBlkomCookieSession.clearanceValue(storedSession.cookieHeader) == rejectedClearance &&
-                    storedSession.matches(targetUrl, mainUrl, userAgent)
-
-                val browserCookies = runCatching {
-                    val cookieManager = CookieManager.getInstance()
-                    mergeCookieHeaders(
-                        cookieManager.getCookie(targetUrl),
-                        cookieManager.getCookie("${mainUrl.trimEnd('/')}/"),
-                    )
-                }
-                if (browserCookies.isFailure) {
-                    rejectionIgnoredReason = "browser_cookie_lookup_failed"
-                    return@synchronized false
-                }
-                if (AnimeBlkomCookieSession.isClearancePresentInBrowser(
-                        rejectedCookieHeader,
-                        browserCookies.getOrNull(),
-                    )
-                ) {
-                    // A challenge from app.get cannot prove that Chromium rejects its own clearance:
-                    // Cloudflare may bind clearance to the browser/TLS client. Let WebView refresh it.
-                    rejectionIgnoredReason = "browser_clearance_still_present"
-                    return@synchronized false
-                }
-
-                val liveClearance = AnimeBlkomCookieSession.clearanceValue(siteCookieHeader(targetUrl))
-                val savedClearance = AnimeBlkomCookieSession.clearanceValue(savedSiteCookies)
-                val liveWasRejected = liveClearance == rejectedClearance
-                val savedWasRejected = savedClearance == rejectedClearance
-                if (!storedWasRejected && !liveWasRejected && !savedWasRejected) return@synchronized false
-
-                if (storedWasRejected) {
-                    val committed = runCatching {
-                        preferences.edit()
-                            .remove(KEY_CF_COOKIES)
-                            .remove(KEY_CF_ORIGIN)
-                            .remove(KEY_CF_USER_AGENT)
-                            .commit()
-                    }.getOrDefault(false)
-                    if (!committed) return@synchronized false
-                }
-                if (savedWasRejected) {
-                    savedSiteCookies = AnimeBlkomCookieSession
-                        .removeMatchingCloudflareCookies(savedSiteCookies, rejectedCookieHeader).orEmpty()
-                }
-                true
-            }
-        }
-        if (!invalidated) {
-            diagnostics?.info(
-                "challenge.session.rejection_ignored",
-                "clearance_sent" to true,
-                "stored_cleared" to false,
-                "reason" to rejectionIgnoredReason,
-                "host" to host,
-            )
-            cookieSessionLog(
-                "rejection_ignored",
-                targetUrl,
-                "clearance_sent" to true,
-                "stored_cleared" to false,
-            )
-            return false
-        }
-
-        removeRejectedCookiesFromWebView(targetUrl, rejectedCookieHeader)
-        diagnostics?.info(
-            "challenge.session.rejected",
-            "clearance_sent" to true,
-            "stored_cleared" to storedWasRejected,
-            "stored_session_present" to storedSessionPresent,
-            "host" to host,
-        )
-        cookieSessionLog(
-            "rejected",
-            targetUrl,
-            "clearance_sent" to true,
-            "stored_cleared" to storedWasRejected,
-            "stored_present" to storedSessionPresent,
-        )
-        return storedWasRejected
-    }
-
-    private suspend fun removeRejectedCookiesFromWebView(targetUrl: String, cookieHeader: String?) {
-        val rejectedCookies = AnimeBlkomCookieSession.parseCookieHeader(cookieHeader)
-            .filter { AnimeBlkomCookieSession.isCloudflareCookieName(it.name) }
-        if (rejectedCookies.isEmpty()) return
-        val siteDomain = runCatching { URI(mainUrl).host?.lowercase() }.getOrNull() ?: return
-        val rootUrl = "${mainUrl.trimEnd('/')}/"
-
-        withContext(Dispatchers.Main) {
-            withTimeoutOrNull(4_000L) {
-                suspendCancellableCoroutine<Unit> { continuation ->
-                    val manager = runCatching { CookieManager.getInstance() }.getOrNull()
-                    if (manager == null) {
-                        if (continuation.isActive) continuation.resume(Unit)
-                        return@suspendCancellableCoroutine
-                    }
-                    val currentPairs = (listOf(targetUrl, rootUrl).distinct())
-                        .flatMap { target ->
-                            runCatching { manager.getCookie(target) }.getOrNull()
-                                ?.let(AnimeBlkomCookieSession::parseCookieHeader)
-                                .orEmpty()
-                        }
-                    val safeNames = rejectedCookies.filter { rejected ->
-                        val currentValues = currentPairs.filter {
-                            it.name.equals(rejected.name, ignoreCase = true)
-                        }.map { it.value }.distinct()
-                        currentValues.isNotEmpty() && currentValues.all { it == rejected.value }
-                    }.map { it.name }.distinctBy { it.lowercase() }
-                    if (safeNames.isEmpty()) {
-                        if (continuation.isActive) continuation.resume(Unit)
-                        return@suspendCancellableCoroutine
-                    }
-                    val targets = listOf(targetUrl, rootUrl).distinct()
-                    val deletions = buildList {
-                        targets.forEach { target ->
-                            safeNames.forEach { name ->
-                                add(target to "$name=; Max-Age=0; Path=/; Secure; HttpOnly")
-                                add(target to "$name=; Max-Age=0; Domain=.$siteDomain; Path=/; Secure; HttpOnly")
-                            }
-                        }
-                    }
-                    val remaining = AtomicInteger(deletions.size)
-                    fun finish() {
-                        if (remaining.decrementAndGet() == 0) {
-                            runCatching { manager.flush() }
-                            if (continuation.isActive) continuation.resume(Unit)
-                        }
-                    }
-                    deletions.forEach { (target, value) ->
-                        runCatching { manager.setCookie(target, value) { finish() } }
-                            .onFailure { finish() }
-                    }
-                }
-            }
-        }
-    }
-
-    private fun cookieSessionLog(event: String, url: String, vararg fields: Pair<String, Any?>) {
-        val host = runCatching { URI(url).host.orEmpty().lowercase() }
-            .getOrDefault("")
-            .takeIf { it == "blkom.com" || it.endsWith(".blkom.com") }
-            ?: "unknown"
-        val details = fields.joinToString(" ") { (key, value) ->
-            val safeValue = when (value) {
-                is Boolean, is Byte, is Short, is Int, is Long -> value.toString()
-                else -> "redacted"
-            }
-            "$key=$safeValue"
-        }
-        runCatching { android.util.Log.i("AnimeBlkomCookie", "event=$event host=$host $details") }
-    }
 
     override val mainPage = mainPageOf(
         "home" to "آخر الحلقات",
@@ -1344,47 +1055,16 @@ class AnimeBlkom(private val context: Context) : MainAPI() {
                 return null
             }
 
+            val cookiesBeforeWait = siteCookieHeader(url).orEmpty()
             val recoveredHtml = cloudflareMutex.withLock {
-                // Revalidate after waiting on the shared gate. Another parallel request may already
-                // have refreshed the browser jar or proven that this clearance still works.
-                val confirmation = requestHtml()
-                confirmation?.usableHtml()?.let {
-                    outcome = "html_loaded_after_challenge_revalidation"
-                    return@withLock it
-                }
-                if (confirmation != null && !confirmation.isCloudflareChallenge()) {
-                    outcome = "challenge_not_reproduced"
-                    return@withLock null
-                }
-
-                val confirmedRejection = AnimeBlkomCookieSession.isConfirmedClearanceRejection(
-                    firstRequestCookies = response.requestCookieHeader,
-                    confirmedRequestCookies = confirmation?.requestCookieHeader,
-                    firstWasDefinitiveChallenge = response.isDefinitiveCloudflareChallenge(),
-                    confirmationWasDefinitiveChallenge = confirmation?.isDefinitiveCloudflareChallenge() == true,
-                )
-                if (confirmedRejection) {
-                    // Require two explicit, same-cookie challenge responses; a lone 503/header
-                    // or a stale response racing with successful requests cannot erase the snapshot.
-                    clearRejectedCloudflareSession(
-                        url,
-                        confirmation?.requestCookieHeader.orEmpty(),
-                        diagnostics,
-                        source?.host ?: "unknown",
-                    )
-                } else if (AnimeBlkomCookieSession.clearanceValue(response.requestCookieHeader) != null) {
-                    diagnostics?.info(
-                        "challenge.session.rejection_unconfirmed",
-                        "clearance_sent" to true,
-                        "stored_cleared" to false,
-                        "host" to (source?.host ?: "unknown"),
-                    )
-                    cookieSessionLog(
-                        "rejection_unconfirmed",
-                        url,
-                        "clearance_sent" to true,
-                        "stored_cleared" to false,
-                    )
+                // Another request may have opened the WebView and solved the challenge while this
+                // request waited for the shared gate. Reuse those cookies before prompting again.
+                val currentCookies = siteCookieHeader(url).orEmpty()
+                if (currentCookies.isNotBlank() && currentCookies != cookiesBeforeWait) {
+                    requestHtml()?.usableHtml()?.let {
+                        outcome = "html_loaded_after_cookie_refresh"
+                        return@withLock it
+                    }
                 }
 
                 val browserResult = showCloudflareWebView(url, diagnostics, requestRole)
@@ -1392,30 +1072,7 @@ class AnimeBlkom(private val context: Context) : MainAPI() {
                     outcome = "challenge_unresolved"
                     return@withLock null
                 }
-                synchronized(cloudflareSessionLock) {
-                    savedSiteCookies = mergeCookieHeaders(savedSiteCookies, browserResult.cookies).orEmpty()
-                }
-                val hasClearance = AnimeBlkomCookieSession.clearanceValue(browserResult.cookies) != null
-                val sessionSaved = browserResult.sessionSaved ||
-                    (hasClearance && saveCloudflareSession(browserResult.cookies))
-                diagnostics?.info(
-                    "challenge.session.persist",
-                    "clearance_present" to hasClearance,
-                    "saved" to sessionSaved,
-                    "host" to (source?.host ?: "unknown"),
-                )
-                cookieSessionLog(
-                    "persist",
-                    url,
-                    "clearance_present" to hasClearance,
-                    "saved" to sessionSaved,
-                )
-                if (hasClearance && !sessionSaved) {
-                    diagnostics?.warn(
-                        "challenge.session.persist_failed",
-                        "host" to (source?.host ?: "unknown"),
-                    )
-                }
+                savedSiteCookies = mergeCookieHeaders(savedSiteCookies, browserResult.cookies).orEmpty()
 
                 // Prefer the normal HTTP client when the clearance cookie is reusable. If Cloudflare
                 // binds clearance to WebView TLS, the verified page HTML is still usable immediately.
@@ -1474,106 +1131,15 @@ class AnimeBlkom(private val context: Context) : MainAPI() {
             "host" to (source?.host ?: "unknown"),
             "source_kind" to (source?.kind ?: "unclassified"),
         )
-        var trackedClearance: String? = null
-        var requestTracked = false
-        var usableResponse = false
         return try {
-            val restored = restorePersistedCloudflareSession(url)
-            val headers = requestHeaders(url, referer)
-            trackedClearance = AnimeBlkomCookieSession.clearanceValue(headers["Cookie"])
-            if (trackedClearance != null) {
-                cloudflareRequestTracker.requestStarted(trackedClearance)
-                requestTracked = true
-            }
-            val storedSession = storedCloudflareSession()
-            val storedSessionMatches = storedSession?.matches(url, mainUrl, userAgent) == true
-            val clearanceSent = trackedClearance != null
-            if (AnimeBlkomParser.isSiteUrl(url)) {
-                diagnostics?.info(
-                    "cookie.session.request",
-                    "stored" to (storedSession != null),
-                    "scope_match" to storedSessionMatches,
-                    "ua_match" to (storedSession?.userAgent == userAgent),
-                    "restored" to restored,
-                    "clearance_sent" to clearanceSent,
-                    "host" to (source?.host ?: "unknown"),
-                )
-                cookieSessionLog(
-                    "request",
-                    url,
-                    "stored" to (storedSession != null),
-                    "scope_match" to storedSessionMatches,
-                    "ua_match" to (storedSession?.userAgent == userAgent),
-                    "restored" to restored,
-                    "clearance_sent" to clearanceSent,
-                )
-            }
-            val requestHost = source?.host ?: AnimeBlkomDiagnosticSession.describeSource(url).host
-            val response = requestGate.withHost(
-                host = requestHost,
-                onWait = { waitMillis, reason ->
-                    diagnostics?.info(
-                        "http.request.gate_wait",
-                        "role" to requestRole,
-                        "attempt" to attempt,
-                        "host" to requestHost,
-                        "wait_ms" to waitMillis,
-                        "reason" to reason,
-                    )
-                },
-            ) {
-                app.get(url, headers = headers).also { httpResponse ->
-                    requestGate.recordResponse(
-                        host = requestHost,
-                        statusCode = httpResponse.code,
-                        retryAfter = httpResponse.headers["retry-after"],
-                    )?.let { cooldown ->
-                        diagnostics?.warn(
-                            "http.host.cooldown",
-                            "role" to requestRole,
-                            "host" to requestHost,
-                            "http_code" to httpResponse.code,
-                            "reason" to cooldown.reason,
-                            "cooldown_ms" to cooldown.cooldownMillis,
-                            "retry_after_ms" to (cooldown.retryAfterMillis ?: -1L),
-                        )
-                    }
-                }
-            }
+            val response = app.get(url, headers = requestHeaders(url, referer))
             val htmlResponse = SiteHtmlResponse(
                 code = response.code,
                 body = response.text,
                 cfMitigated = response.headers["cf-mitigated"],
                 server = response.headers["server"],
                 cfRay = response.headers["cf-ray"],
-                requestCookieHeader = headers["Cookie"],
             )
-            usableResponse = htmlResponse.usableHtml() != null
-            val setCookieHeaders = response.headers.values("set-cookie")
-            if (AnimeBlkomParser.isSiteUrl(url) && htmlResponse.usableHtml() != null && setCookieHeaders.isNotEmpty()) {
-                val sessionUpdated = rememberSuccessfulResponseCookies(url, setCookieHeaders)
-                diagnostics?.info(
-                    "cookie.session.response_refresh",
-                    "set_cookie_count" to setCookieHeaders.size,
-                    "session_updated" to sessionUpdated,
-                    "host" to (source?.host ?: "unknown"),
-                )
-                cookieSessionLog(
-                    "response_refresh",
-                    url,
-                    "set_cookie_count" to setCookieHeaders.size,
-                    "session_updated" to sessionUpdated,
-                )
-            }
-            if (AnimeBlkomParser.isSiteUrl(url)) {
-                cookieSessionLog(
-                    "response",
-                    url,
-                    "http_code" to htmlResponse.code,
-                    "challenge" to htmlResponse.isCloudflareChallenge(),
-                    "clearance_sent" to clearanceSent,
-                )
-            }
             diagnostics?.info(
                 "http.request.finish",
                 "role" to requestRole,
@@ -1585,7 +1151,6 @@ class AnimeBlkom(private val context: Context) : MainAPI() {
                     htmlResponse.isCloudflareChallenge() -> "challenge_page"
                     else -> "rejected_html"
                 },
-                "clearance_sent" to clearanceSent,
                 "body_chars" to htmlResponse.body.length,
                 "duration_ms" to (SystemClock.elapsedRealtime() - startedAt),
             )
@@ -1609,24 +1174,7 @@ class AnimeBlkom(private val context: Context) : MainAPI() {
                 "duration_ms" to (SystemClock.elapsedRealtime() - startedAt),
             )
             null
-        } finally {
-            if (requestTracked) {
-                cloudflareRequestTracker.requestFinished(trackedClearance, usableResponse)
-            }
         }
-    }
-
-    private fun rememberSuccessfulResponseCookies(url: String, setCookieHeaders: List<String>): Boolean {
-        if (!AnimeBlkomParser.isSiteUrl(url)) return false
-        val responseCookies = AnimeBlkomCookieSession.cookieHeaderFromSetCookieHeaders(setCookieHeaders)
-            ?: return false
-        synchronized(cloudflareSessionLock) {
-            savedSiteCookies = mergeCookieHeaders(savedSiteCookies, responseCookies).orEmpty()
-        }
-        if (AnimeBlkomCookieSession.cloudflareCookieNames(responseCookies).isEmpty()) return false
-
-        val updatedCookies = mergeCookieHeaders(siteCookieHeader(url), responseCookies) ?: return false
-        return saveCloudflareSession(updatedCookies)
     }
 
     private fun requestHeaders(url: String, referer: String?): Map<String, String> = buildMap {
@@ -1641,16 +1189,10 @@ class AnimeBlkom(private val context: Context) : MainAPI() {
 
     private fun siteCookieHeader(url: String): String? {
         if (!AnimeBlkomParser.isSiteUrl(url)) return null
-        return synchronized(cloudflareSessionLock) {
-            val cookieManager = runCatching { CookieManager.getInstance() }.getOrNull()
-            val pageCookies = runCatching { cookieManager?.getCookie(url) }.getOrNull()
-            val rootCookies = runCatching { cookieManager?.getCookie("${mainUrl.trimEnd('/')}/") }.getOrNull()
-            val persistedSession = storedCloudflareSession()
-                ?.takeIf { it.matches(url, mainUrl, userAgent) }
-                ?.cookieHeader
-            // Persisted cookies fill gaps after restart; newer in-memory/browser values override them.
-            mergeCookieHeaders(persistedSession, savedSiteCookies, pageCookies, rootCookies)
-        }
+        val cookieManager = runCatching { CookieManager.getInstance() }.getOrNull()
+        val pageCookies = runCatching { cookieManager?.getCookie(url) }.getOrNull()
+        val rootCookies = runCatching { cookieManager?.getCookie("${mainUrl.trimEnd('/')}/") }.getOrNull()
+        return mergeCookieHeaders(savedSiteCookies, pageCookies, rootCookies)
     }
 
     private fun mergeCookieHeaders(vararg headers: String?): String? {
@@ -1745,11 +1287,9 @@ class AnimeBlkom(private val context: Context) : MainAPI() {
                     finished = true
                     handler.removeCallbacksAndMessages(null)
                     runCatching { webView.stopLoading() }
-                    runCatching { webView.webViewClient = WebViewClient() }
-                    runCatching { webView.webChromeClient = WebChromeClient() }
                     runCatching { (webView.parent as? ViewGroup)?.removeView(webView) }
-                    runCatching { dialog.dismiss() }
                     runCatching { webView.destroy() }
+                    runCatching { dialog.dismiss() }
                     if (continuation.isActive) continuation.resume(result)
                 }
                 cancelCurrent = { complete(null) }
@@ -1757,13 +1297,13 @@ class AnimeBlkom(private val context: Context) : MainAPI() {
                 fun dp(value: Int): Int = (value * activity.resources.displayMetrics.density).toInt()
 
                 val instruction = TextView(activity).apply {
-                    text = "أكمل اختبار Cloudflare داخل الصفحة؛ سيُحفظ التحقق تلقائيًا عند ظهور صفحة الموقع."
+                    text = "أكمل اختبار Cloudflare يدويًا داخل الصفحة، ثم اضغط «تم التحقق والمتابعة»."
                     textSize = 14f
                     setPadding(dp(12), dp(8), dp(12), dp(8))
                 }
                 val cookieManager = CookieManager.getInstance()
 
-                fun verifyAndCapturePage(automatic: Boolean = false) {
+                fun verifyAndCapturePage() {
                     if (finished || verificationInProgress) return
                     verificationInProgress = true
                     val inspectScript = """
@@ -1779,13 +1319,11 @@ class AnimeBlkom(private val context: Context) : MainAPI() {
                                 ).length > 0;
                                 var sitePage = title.indexOf('animeblkom') >= 0 ||
                                     title.indexOf('أنمي بالكوم') >= 0 || siteLinks;
-                                var challengeTitle = title.indexOf('performing security verification') >= 0 ||
-                                    title.indexOf('checking your browser') >= 0 ||
+                                var challengeTitle = title.indexOf('checking your browser') >= 0 ||
                                     title.indexOf('just a moment') >= 0 ||
                                     title.indexOf('attention required') >= 0 ||
                                     title.indexOf('verify you are human') >= 0;
-                                var challengeText = visibleText.indexOf('performing security verification') >= 0 ||
-                                    visibleText.indexOf('checking your browser') >= 0 ||
+                                var challengeText = visibleText.indexOf('checking your browser') >= 0 ||
                                     visibleText.indexOf('checking if the site connection is secure') >= 0 ||
                                     visibleText.indexOf('just a moment') >= 0 ||
                                     visibleText.indexOf('verify you are human') >= 0 ||
@@ -1820,26 +1358,19 @@ class AnimeBlkom(private val context: Context) : MainAPI() {
                         if (!ready || stillChallenged) {
                             verificationInProgress = false
                             instruction.text = if (stillChallenged) {
-                                "يجري Cloudflare التحقق الآن. انتظر؛ سيُعاد الفحص تلقائيًا. إذا ظهر اختبار تفاعلي، أكمله داخل الصفحة."
+                                "لم يكتمل التحقق بعد. أكمل الاختبار داخل WebView ثم حاول المتابعة مجددًا."
                             } else {
-                                "جارٍ تحميل صفحة الموقع. سيُعاد فحصها تلقائيًا."
+                                "انتظر اكتمال تحميل الموقع ثم اضغط «تم التحقق والمتابعة»."
                             }
-                            if (!automatic) Toast.makeText(activity, instruction.text, Toast.LENGTH_SHORT).show()
-                            // Cloudflare can keep its challenge running after onPageFinished; poll the
-                            // live document until it clears instead of requiring the user to tap again.
-                            handler.postDelayed({
-                                if (!finished && !verificationInProgress) {
-                                    verifyAndCapturePage(automatic = true)
-                                }
-                            }, WEBVIEW_CHALLENGE_POLL_INTERVAL_MS)
+                            Toast.makeText(activity, instruction.text, Toast.LENGTH_SHORT).show()
                             return@inspectPage
                         }
 
                         val currentUrl = webView.url.orEmpty()
                         if (!AnimeBlkomParser.isSiteUrl(currentUrl)) {
                             verificationInProgress = false
-                            instruction.text = "ارجع إلى صفحة blkom.com ثم اضغط تحقق وحفظ الجلسة."
-                            if (!automatic) Toast.makeText(activity, instruction.text, Toast.LENGTH_SHORT).show()
+                            instruction.text = "ارجع إلى صفحة blkom.com ثم اضغط متابعة."
+                            Toast.makeText(activity, instruction.text, Toast.LENGTH_SHORT).show()
                             return@inspectPage
                         }
 
@@ -1852,40 +1383,24 @@ class AnimeBlkom(private val context: Context) : MainAPI() {
                             }.getOrNull().orEmpty()
                             if (html.isBlank() || AnimeBlkomParser.isCloudflareChallenge(200, html)) {
                                 verificationInProgress = false
-                                instruction.text = "ما زالت صفحة التحقق ظاهرة. سيُعاد فحصها تلقائيًا؛ أكمل أي اختبار تفاعلي إن ظهر."
-                                if (!automatic) Toast.makeText(activity, instruction.text, Toast.LENGTH_SHORT).show()
-                                handler.postDelayed({
-                                    if (!finished && !verificationInProgress) {
-                                        verifyAndCapturePage(automatic = true)
-                                    }
-                                }, WEBVIEW_CHALLENGE_POLL_INTERVAL_MS)
-                                return@capturePage
-                            }
-                            val capturedUrl = webView.url.orEmpty()
-                            if (!AnimeBlkomParser.isSiteUrl(capturedUrl)) {
-                                verificationInProgress = false
-                                instruction.text = "ارجع إلى صفحة blkom.com ثم اضغط تحقق وحفظ الجلسة."
-                                if (!automatic) Toast.makeText(activity, instruction.text, Toast.LENGTH_SHORT).show()
+                                instruction.text = "ما زالت صفحة التحقق ظاهرة. أكملها ثم حاول مرة أخرى."
+                                Toast.makeText(activity, instruction.text, Toast.LENGTH_SHORT).show()
                                 return@capturePage
                             }
 
                             runCatching { cookieManager.flush() }
                             val cookies = mergeCookieHeaders(
-                                runCatching { cookieManager.getCookie(capturedUrl) }.getOrNull(),
+                                runCatching { cookieManager.getCookie(currentUrl) }.getOrNull(),
                                 runCatching { cookieManager.getCookie("${mainUrl.trimEnd('/')}/") }.getOrNull(),
                             )
-                            synchronized(cloudflareSessionLock) {
-                                savedSiteCookies = mergeCookieHeaders(savedSiteCookies, cookies).orEmpty()
-                            }
-                            val hasClearance = AnimeBlkomCookieSession.clearanceValue(cookies) != null
-                            val sessionSaved = hasClearance && saveCloudflareSession(cookies)
-                            complete(WebViewChallengeResult(html, cookies, sessionSaved))
+                            savedSiteCookies = mergeCookieHeaders(savedSiteCookies, cookies).orEmpty()
+                            complete(WebViewChallengeResult(html, cookies))
                         }
                     }
                 }
 
                 val verifyButton = Button(activity).apply {
-                    text = "تحقق وحفظ الجلسة الآن"
+                    text = "تم التحقق والمتابعة"
                     setOnClickListener { verifyAndCapturePage() }
                 }
                 val cancelButton = Button(activity).apply {
@@ -1949,26 +1464,19 @@ class AnimeBlkom(private val context: Context) : MainAPI() {
                 webView.webChromeClient = WebChromeClient()
                 webView.webViewClient = object : WebViewClient() {
                     override fun onPageStarted(view: WebView?, pageUrl: String?, favicon: Bitmap?) {
-                        if (finished || view !== webView) return
-                        verificationInProgress = false
                         super.onPageStarted(view, pageUrl, favicon)
                         instruction.text = "جارٍ تحميل صفحة الموقع والتحقق…"
                     }
 
                     override fun onPageFinished(view: WebView?, pageUrl: String?) {
-                        if (finished || view !== webView) return
                         super.onPageFinished(view, pageUrl)
-                        instruction.text = "أكمل الاختبار؛ سيُحفظ التحقق تلقائيًا بعد اكتماله."
-                        webView.postDelayed({
-                            if (!finished && !verificationInProgress) verifyAndCapturePage(automatic = true)
-                        }, WEBVIEW_AUTO_CAPTURE_DELAY_MS)
+                        instruction.text = "أكمل الاختبار إن ظهر، ثم اضغط «تم التحقق والمتابعة»."
                     }
 
                     override fun shouldOverrideUrlLoading(
                         view: WebView?,
                         request: WebResourceRequest,
                     ): Boolean {
-                        if (finished || view !== webView) return true
                         if (!request.isForMainFrame || request.url.scheme.equals("about", ignoreCase = true)) {
                             return false
                         }
@@ -1982,63 +1490,26 @@ class AnimeBlkom(private val context: Context) : MainAPI() {
                     }
                 }
 
-                val navigationStarted = AtomicBoolean(false)
-                fun showDialogAndLoadPage() {
-                    if (finished || !navigationStarted.compareAndSet(false, true)) return
-                    if (activity.isFinishing || activity.isDestroyed) {
-                        complete(null)
-                        return
-                    }
-                    try {
-                        cookieManager.flush()
-                        dialog.show()
-                        dialog.window?.setLayout(
-                            ViewGroup.LayoutParams.MATCH_PARENT,
-                            ViewGroup.LayoutParams.MATCH_PARENT,
-                        )
-                        dialog.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
-                        webView.loadUrl(url)
-                    } catch (_: Exception) {
-                        complete(null)
-                    }
-                }
-
-                handler.postDelayed({ complete(null) }, CLOUDFLARE_TIMEOUT_MS)
                 runCatching {
                     cookieManager.setAcceptCookie(true)
                     cookieManager.setAcceptThirdPartyCookies(webView, true)
+                    siteCookieHeader(url).orEmpty().split(';').map(String::trim)
+                        .filter { it.contains('=') }
+                        .forEach { cookie -> cookieManager.setCookie(url, "$cookie; Path=/; Secure") }
+                    cookieManager.flush()
                 }
-                val cookiesToSeed = AnimeBlkomCookieSession.parseCookieHeader(siteCookieHeader(url))
-                if (cookiesToSeed.isEmpty()) {
-                    showDialogAndLoadPage()
-                } else {
-                    val siteDomain = runCatching { URI(mainUrl).host.orEmpty().lowercase() }
-                        .getOrDefault("blkom.com")
-                    val cloudflareNames = cookiesToSeed
-                        .filter { AnimeBlkomCookieSession.isCloudflareCookieName(it.name) }
-                        .map { it.name.lowercase() }
-                        .toSet()
-                    val remaining = AtomicInteger(cookiesToSeed.size)
-                    cookiesToSeed.forEach { cookie ->
-                        val callbackHandled = AtomicBoolean(false)
-                        fun cookieWriteFinished() {
-                            if (!callbackHandled.compareAndSet(false, true)) return
-                            if (remaining.decrementAndGet() == 0) {
-                                handler.post {
-                                    if (!finished) showDialogAndLoadPage()
-                                }
-                            }
-                        }
-                        val domainAttribute = if (cookie.name.lowercase() in cloudflareNames) {
-                            "; Domain=.$siteDomain"
-                        } else {
-                            ""
-                        }
-                        val setCookie = "${cookie.name}=${cookie.value}$domainAttribute; Path=/; Secure"
-                        runCatching {
-                            cookieManager.setCookie(url, setCookie) { cookieWriteFinished() }
-                        }.onFailure { cookieWriteFinished() }
-                    }
+
+                handler.postDelayed({ complete(null) }, CLOUDFLARE_TIMEOUT_MS)
+                try {
+                    dialog.show()
+                    dialog.window?.setLayout(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                    )
+                    dialog.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+                    webView.loadUrl(url)
+                } catch (_: Exception) {
+                    complete(null)
                 }
             }
         }
@@ -2088,16 +1559,9 @@ class AnimeBlkom(private val context: Context) : MainAPI() {
     private companion object {
         const val DEFAULT_USER_AGENT = "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
         const val CLOUDFLARE_TIMEOUT_MS = 180_000L
-        const val WEBVIEW_AUTO_CAPTURE_DELAY_MS = 750L
-        const val WEBVIEW_CHALLENGE_POLL_INTERVAL_MS = 1_000L
         const val MAX_CONCURRENT_RESOLVERS = 2
         private val globalRequestGate = AnimeBlkomRequestGate()
         private val downloadFallbackEmptyCache = AnimeBlkomDownloadFallbackCache()
-        private const val CF_SESSION_PREFS = "animeblkom_cf_session_v1"
-        private const val KEY_CF_COOKIES = "cf_cookies"
-        private const val KEY_CF_ORIGIN = "cf_origin"
-        private const val KEY_CF_USER_AGENT = "cf_user_agent"
-        private val cloudflareSessionLock = Any()
         @Volatile private var savedSiteCookies = ""
         val CATALOG_PATHS = setOf("animes-list", "anime-list", "movie-list", "ova-list", "ona-list", "special-list")
     }
