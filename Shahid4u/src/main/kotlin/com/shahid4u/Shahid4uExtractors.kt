@@ -50,16 +50,16 @@ import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
 
 /**
- * Comprehensive suite of modern video & download host extractors for Shahid4u (v13).
+ * Comprehensive suite of modern video & download host extractors for Shahid4u (v14).
  *
- * Covers every active watch & multi-quality download provider on `shah4u.name`:
+ * Covers watch-page and multi-quality download providers for Shahid4u:
  *  - Vinovo (`vinovo.to`, `vinovo.si`) — `/e/<id>` & `/d/<id>` -> `/api/file/url/<id>` MP4/HLS
  *  - Vidaraa / Vidara (`vidaraa.cc`, `vidara.so`, `vidara.to`) — `/e/<id>` & `/v/<id>` -> `/api/stream` HLS
  *  - EarnVids / FastVid (`fastvid.cam`, `dingtezuni.com`, `earnvids.*`, `vidhide.*`, `dintezuvio.*`, `minochinos.*`)
  *  - Byse (`bysevepoin.com`, `byseqekaho.com`, `bysesukior.com`, `bysezejataos.com`, `n1mwq.org`) — ECDSA PoW + AES-GCM
  *  - MixDrop (`m1xdrop.bz`, `mxdrop.click`, `mixdrop.top`, `mixdrop.*`, `mdy48tn97.com`) — `/e/<id>` & `/f/<id>`
  *  - DoodStream / Playmogo (`playmogo.com`, `dood.*`, `dsvplay.com`, `myvidplay.com`, `d000d.com`, `vide0.net`, `do7go.com`)
- *  - VOE (`voe.sx` + JS redirect mirrors like `derricknationtop.com`) — 7-step JSON decoder (HLS + MP4)
+ *  - VOE (`voe.sx` + JS redirect mirrors including `loritrainingstate.com`) — 7-step JSON decoder (HLS + MP4)
  *  - Uqload (`uqload.vc`, `uqload.is`, `uqload.to`, `uqload.com`, `uqload.net`) — XFS `POST /dl` HLS + legacy MP4
  *  - SaveFiles / StreamHLS (`streamhls.to`, `savefiles.com`) — direct & `POST /dl` HLS
  *  - Vids.st (`vids.st`) — TrustAll SSL + ArtPlayer `const url` MP4/HLS + subtitles
@@ -152,7 +152,7 @@ object Shahid4uExtractors {
             host.contains("playmogo") || host.contains("dood") || host.contains("dsvplay") ||
                 host.contains("myvidplay") || host.contains("d000") || host.contains("vide0") ||
                 host.contains("do7go") -> "dood"
-            host.contains("voe.") || host.contains("derricknationtop") -> "voe"
+            host.contains("voe.") || host.contains("derricknationtop") || host.contains("loritrainingstate") -> "voe"
             host.contains("uqload") -> "uqload"
             host.contains("savefiles") || host.contains("streamhls") -> "savefiles"
             host == "vids.st" || host.endsWith(".vids.st") -> "vidsst"
@@ -245,7 +245,7 @@ object Shahid4uExtractors {
                     host.contains("do7go") ->
                     extractDood(url, safeReferer, qualityHint, wrappedCallback)
 
-                host.contains("voe.") || host.contains("derricknationtop") ->
+                host.contains("voe.") || host.contains("derricknationtop") || host.contains("loritrainingstate") ->
                     extractVoe(url, safeReferer, qualityHint, subtitleCallback, wrappedCallback)
 
                 host.contains("uqload") ->
@@ -1330,14 +1330,17 @@ object Shahid4uExtractors {
         var currentUrl = if (URI(url).path.contains("/e/")) url else "${originOf(url) ?: "https://voe.sx"}/e/$code"
         var html = ""
         var finalOrigin = originOf(currentUrl) ?: "https://voe.sx"
+        var hopReferer = referer
 
-        // Follow up to 3 JS `window.location.href` / meta-refresh hops
-        repeat(4) {
+        // Follow up to three ordinary JavaScript redirects, but fetch the final page only once.
+        var pageFetches = 0
+        while (pageFetches < 4) {
+            pageFetches++
             val fetched = runCatching {
                 val req = Request.Builder()
                     .url(currentUrl)
                     .header("User-Agent", DESKTOP_UA)
-                    .header("Referer", referer ?: "$finalOrigin/")
+                    .header("Referer", hopReferer ?: "$finalOrigin/")
                     .build()
                 app.baseClient.newCall(req).execute().use { res ->
                     if (!res.isSuccessful) null else res.request.url.toString() to res.body?.string().orEmpty()
@@ -1351,9 +1354,10 @@ object Shahid4uExtractors {
             val jsNext = Regex("""window\.location\.href\s*=\s*['"](https?://[^'"]+)['"]""").find(html)?.groupValues?.get(1)
                 ?: Regex("""location\.replace\(\s*['"](https?://[^'"]+)['"]\s*\)""").find(html)?.groupValues?.get(1)
             if (jsNext != null && !html.contains("""type="application/json"""")) {
+                hopReferer = "$finalOrigin/"
                 currentUrl = jsNext
             } else {
-                return@repeat
+                break
             }
         }
 
@@ -1468,31 +1472,92 @@ object Shahid4uExtractors {
             .trim()
         if (fileCode.isBlank()) return@withContext
 
+        // Follow the host's embed page and submit its normal hidden form, retaining its cookie session.
+        // A missing form or failed response is treated as a stop condition (never as a challenge to bypass).
+        val client = newSessionClient(cookieJar = EphemeralCookieJar())
+        fun fetchHtml(targetUrl: String, requestReferer: String?): Pair<String, String>? = runCatching {
+            val request = Request.Builder()
+                .url(targetUrl)
+                .header("User-Agent", DESKTOP_UA)
+                .header("Accept-Encoding", "identity")
+                .apply {
+                    requestReferer?.takeIf { it.isNotBlank() }?.let { header("Referer", it) }
+                }
+                .build()
+            client.newCall(request).execute().use { response ->
+                val encoding = response.header("Content-Encoding").orEmpty().trim()
+                if (!response.isSuccessful || (encoding.isNotEmpty() && !encoding.equals("identity", true))) {
+                    null
+                } else {
+                    response.request.url.toString() to response.body?.string().orEmpty()
+                }
+            }
+        }.getOrNull()
+
+        val embedPage = fetchHtml("$origin/e/$fileCode.html", referer) ?: return@withContext
+        val embedFinalUrl = embedPage.first
+        val embedHtml = embedPage.second
+        val embedBase = embedFinalUrl.toHttpUrlOrNull() ?: return@withContext
+        val embedOrigin = originOf(embedFinalUrl) ?: origin
+        val embedDoc = Jsoup.parse(embedHtml, embedFinalUrl)
+        var formAction: HttpUrl? = null
+        val dlForm = embedDoc.select("form").firstOrNull { form ->
+            if (!form.attr("method").equals("post", ignoreCase = true)) return@firstOrNull false
+            val action = embedBase.resolve(form.attr("action").ifBlank { embedFinalUrl })
+                ?: return@firstOrNull false
+            if (action.host != embedBase.host || action.scheme != embedBase.scheme || action.encodedPath != "/dl") {
+                return@firstOrNull false
+            }
+            formAction = action
+            true
+        } ?: return@withContext
+
+        val hiddenInputs = dlForm.select("input[type=hidden][name]").filterNot { it.hasAttr("disabled") }
+        val opInput = hiddenInputs.firstOrNull { it.attr("name") == "op" }
+        val fileCodeInput = hiddenInputs.firstOrNull { it.attr("name") == "file_code" }
+        if (opInput?.attr("value") != "embed" || fileCodeInput == null ||
+            hiddenInputs.none { it.attr("name") == "auto" }
+        ) return@withContext
+        val postedFileCode = fileCodeInput.attr("value").trim()
+        if (postedFileCode.isNotEmpty() && postedFileCode != fileCode) return@withContext
+
+        val formBody = FormBody.Builder().apply {
+            hiddenInputs.forEach { input ->
+                val name = input.attr("name").trim()
+                if (name.isBlank()) return@forEach
+                val value = input.attr("value").let {
+                    if (name == "file_code" && it.isBlank()) fileCode else it
+                }
+                add(name, value)
+            }
+        }.build()
+        val actionUrl = formAction ?: return@withContext
+
         val headers = mapOf(
             "User-Agent" to DESKTOP_UA,
-            "Referer" to "$origin/",
-            "Origin" to origin
+            "Referer" to "$embedOrigin/",
+            "Origin" to embedOrigin
         )
 
         // 1. Modern XFS `POST /dl` (`op=embed&file_code=<id>&auto=1`) -> Packer HLS `.urlset/master.m3u8`
         val dlHtml = runCatching {
-            val form = FormBody.Builder()
-                .add("op", "embed")
-                .add("file_code", fileCode)
-                .add("auto", "1")
-                .add("referer", referer ?: "$origin/")
-                .build()
             val req = Request.Builder()
-                .url("$origin/dl")
-                .post(form)
+                .url(actionUrl)
+                .post(formBody)
                 .header("User-Agent", DESKTOP_UA)
-                .header("Origin", origin)
-                .header("Referer", "$origin/e/$fileCode.html")
+                .header("Origin", "${actionUrl.scheme}://${actionUrl.host}")
+                .header("Referer", embedFinalUrl)
+                .header("Accept-Encoding", "identity")
                 .build()
-            app.baseClient.newCall(req).execute().use { res ->
-                if (res.isSuccessful) res.body?.string().orEmpty() else ""
+            client.newCall(req).execute().use { response ->
+                val encoding = response.header("Content-Encoding").orEmpty().trim()
+                if (!response.isSuccessful || (encoding.isNotEmpty() && !encoding.equals("identity", true))) {
+                    null
+                } else {
+                    response.body?.string().orEmpty()
+                }
             }
-        }.getOrDefault("")
+        }.getOrNull() ?: return@withContext
 
         if (dlHtml.isNotBlank()) {
             val combined = buildString {
@@ -1506,14 +1571,14 @@ object Shahid4uExtractors {
             }
             val m3u8 = Regex("""https?://[^\s"'<>]+\.m3u8[^\s"'<>]*""").find(combined)?.value
             if (m3u8 != null) {
-                val links = M3u8Helper.generateM3u8("Uqload", m3u8, "$origin/", quality = qualityHint, headers = headers)
+                val links = M3u8Helper.generateM3u8("Uqload", m3u8, "$embedOrigin/", quality = qualityHint, headers = headers)
                 if (links.isNotEmpty()) {
                     links.forEach(callback)
                     return@withContext
                 }
                 callback(
                     newExtractorLink("Uqload", "Uqload", m3u8, ExtractorLinkType.M3U8) {
-                        this.referer = "$origin/"
+                        this.referer = "$embedOrigin/"
                         this.quality = qualityHint ?: Qualities.P1080.value
                         this.headers = headers
                     }
@@ -1522,28 +1587,21 @@ object Shahid4uExtractors {
             }
         }
 
-        // 2. Legacy Uqload `/embed-<code>.html` / `/e/<code>.html` direct MP4 fallback
-        for (embedPath in listOf("$origin/embed-$fileCode.html", "$origin/e/$fileCode.html")) {
-            val html = runCatching {
-                val req = Request.Builder()
-                    .url(embedPath)
-                    .header("User-Agent", DESKTOP_UA)
-                    .header("Referer", referer ?: "$origin/")
-                    .build()
-                app.baseClient.newCall(req).execute().use { if (it.isSuccessful) it.body?.string().orEmpty() else "" }
-            }.getOrDefault("")
-            val mp4 = Regex("""https?://[^\s"'<>]+/v\.mp4[^\s"'<>]*""").find(html)?.value
+        // 2. Legacy Uqload direct-MP4 fallback on the embed page and its historical embed route.
+        fun findLegacyMp4(html: String): String? =
+            Regex("""https?://[^\s"'<>]+/v\.mp4[^\s"'<>]*""").find(html)?.value
                 ?: Regex("""sources\s*:\s*\[\s*["'](https?://[^"']+\.mp4[^"']*)["']""").find(html)?.groupValues?.get(1)
-            if (mp4 != null) {
-                callback(
-                    newExtractorLink("Uqload", "Uqload", mp4, ExtractorLinkType.VIDEO) {
-                        this.referer = "$origin/"
-                        this.quality = qualityHint ?: Qualities.P720.value
-                        this.headers = headers
-                    }
-                )
-                return@withContext
-            }
+        val legacyMp4 = findLegacyMp4(embedHtml)
+            ?: fetchHtml("$embedOrigin/embed-$fileCode.html", embedFinalUrl)?.second?.let(::findLegacyMp4)
+        if (legacyMp4 != null) {
+            callback(
+                newExtractorLink("Uqload", "Uqload", legacyMp4, ExtractorLinkType.VIDEO) {
+                    this.referer = "$embedOrigin/"
+                    this.quality = qualityHint ?: Qualities.P720.value
+                    this.headers = headers
+                }
+            )
+            return@withContext
         }
     }
 
@@ -2153,6 +2211,7 @@ open class Shahid4uVoeApi(override val mainUrl: String = "https://voe.sx") : Ext
 }
 
 class Shahid4uDerrickNationApi : Shahid4uVoeApi("https://derricknationtop.com")
+class Shahid4uLoriTrainingStateApi : Shahid4uVoeApi("https://loritrainingstate.com")
 
 open class Shahid4uUqloadApi(override val mainUrl: String = "https://uqload.vc") : ExtractorApi() {
     override val name = "Uqload"

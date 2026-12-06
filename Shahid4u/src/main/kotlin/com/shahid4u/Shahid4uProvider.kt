@@ -29,6 +29,7 @@ class Shahid4uProvider : Plugin() {
         registerExtractorAPI(Shahid4uPlaymogoApi())
         registerExtractorAPI(Shahid4uVoeApi())
         registerExtractorAPI(Shahid4uDerrickNationApi())
+        registerExtractorAPI(Shahid4uLoriTrainingStateApi())
         registerExtractorAPI(Shahid4uUqloadApi())
         registerExtractorAPI(Shahid4uUqloadIsApi())
         registerExtractorAPI(Shahid4uUqloadToApi())
