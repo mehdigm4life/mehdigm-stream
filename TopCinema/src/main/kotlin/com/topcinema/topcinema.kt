@@ -9,14 +9,40 @@ import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 
 class TopCinema : MainAPI() {
-    override var mainUrl = "https://topcinemaa.here"
+    @Volatile
+    override var mainUrl = TopCinemaRedirectResolver.DEFAULT_MAIN_URL
     override var name = "توب سينما (TopCinema)"
     override var lang = "ar"
     override val hasMainPage = true
     override val supportedTypes = setOf(TvType.Movie, TvType.TvSeries, TvType.Anime)
     override val hasDownloadSupport = true
 
-    private val ajaxBase = "$mainUrl/wp-content/themes/movies2023/Ajaxat"
+    private fun ajaxBase(): String = "$mainUrl/wp-content/themes/movies2023/Ajaxat"
+
+    private suspend fun prepareMainUrl(): String {
+        mainUrl = TopCinemaRedirectResolver.discoverCurrentMainOrigin()
+        return mainUrl
+    }
+
+    private fun normalizedUrl(rawUrl: String?, base: String = mainUrl): String? =
+        TopCinemaUrlTools.resolveSiteUrl(
+            rawUrl = rawUrl,
+            currentBase = base,
+            primaryHost = TopCinemaRedirectResolver.PRIMARY_HOST,
+            trustedHosts = TopCinemaRedirectResolver.knownSiteHosts()
+        )
+
+    private fun sitePageUrl(rawUrl: String?, base: String = mainUrl): String? {
+        val resolved = normalizedUrl(rawUrl, base) ?: return null
+        return resolved.takeIf {
+            TopCinemaUrlTools.isSiteUrl(
+                url = it,
+                currentBase = mainUrl,
+                primaryHost = TopCinemaRedirectResolver.PRIMARY_HOST,
+                trustedHosts = TopCinemaRedirectResolver.knownSiteHosts()
+            )
+        }
+    }
 
     override val mainPage = mainPageOf(
         "$mainUrl/recent/" to "المضاف حديثاً",
@@ -52,17 +78,17 @@ class TopCinema : MainAPI() {
         } else TvType.Movie
     }
 
-    private fun toSearchResult(el: Element): SearchResponse? {
+    private fun toSearchResult(el: Element, base: String): SearchResponse? {
         val a = el.selectFirst("a[href]") ?: return null
-        val href = a.attr("href")
-        if (!href.startsWith(mainUrl)) return null
+        val href = sitePageUrl(a.attr("href"), base) ?: return null
         val title = a.attr("title").ifBlank {
             (el.selectFirst("h3.title") ?: el.selectFirst("h2") ?: el.selectFirst(".ep-info h2"))
                 ?.text().orEmpty()
         }.ifBlank { a.text() }.trim()
         if (title.isBlank()) return null
 
-        val poster = posterOf(el.selectFirst(".Poster img") ?: el.selectFirst("img"))?.let { fixUrl(it) }
+        val poster = posterOf(el.selectFirst(".Poster img") ?: el.selectFirst("img"))
+            ?.let { normalizedUrl(it, base) }
         return if (typeOf(title, href) == TvType.Movie) {
             newMovieSearchResponse(title, href, TvType.Movie) { this.posterUrl = poster }
         } else {
@@ -70,27 +96,34 @@ class TopCinema : MainAPI() {
         }
     }
 
-    private fun cards(doc: Document): List<SearchResponse> =
-        doc.select("div.Small--Box").mapNotNull { toSearchResult(it) }
+    private fun cards(doc: Document, base: String = doc.baseUri()): List<SearchResponse> =
+        doc.select("div.Small--Box").mapNotNull { toSearchResult(it, base.ifBlank { mainUrl }) }
 
     // ------------------------------------------------------------------ paging
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
-        val url = if (page <= 1) request.data else "${request.data}page/$page/"
-        val response = app.get(url, referer = mainUrl)
+        val base = prepareMainUrl()
+        val requestUrl = sitePageUrl(request.data, base)
+            ?: return newHomePageResponse(request.name, emptyList(), false)
+        val url = if (page <= 1) requestUrl else {
+            val pageRoot = TopCinemaUrlTools.appendPathSegment(requestUrl, "page") ?: requestUrl
+            TopCinemaUrlTools.appendPathSegment(pageRoot, page.toString()) ?: requestUrl
+        }
+        val response = app.get(url, referer = base)
         if (!response.isSuccessful) return newHomePageResponse(request.name, emptyList(), false)
         val items = cards(response.document)
         return newHomePageResponse(request.name, items, items.isNotEmpty())
     }
 
     override suspend fun search(query: String, page: Int): SearchResponseList? {
+        val base = prepareMainUrl()
         val doc = app.post(
-            "$ajaxBase/Searching.php",
+            "${ajaxBase()}/Searching.php",
             data = mapOf("search" to query, "type" to "all"),
             headers = mapOf("X-Requested-With" to "XMLHttpRequest"),
-            referer = mainUrl
+            referer = base
         ).document
-        val items = cards(doc)
+        val items = cards(doc, base)
         return newSearchResponseList(items, items.isNotEmpty() && page <= 1)
     }
 
@@ -147,38 +180,42 @@ class TopCinema : MainAPI() {
      * episode pages both link back to it.
      */
     private fun resolveShowUrl(doc: Document, self: String): String {
+        val pageBase = doc.baseUri().ifBlank { self }
         val crumbs = doc.select("#mpbreadcrumbs a[href]").mapNotNull { a ->
-            val h = a.attr("href")
-            if (h.startsWith(mainUrl) && h.contains("/series/")) h to a.text() else null
+            val rawHref = a.absUrl("href").ifBlank { a.attr("href") }
+            val href = sitePageUrl(rawHref, pageBase) ?: return@mapNotNull null
+            if (href.contains("/series/")) href to a.text() else null
         }
         val withoutSeason = crumbs.firstOrNull { !it.second.contains("الموسم") }?.first
         return withoutSeason ?: crumbs.firstOrNull()?.first ?: self
     }
 
     override suspend fun load(url: String): LoadResponse {
-        val doc = app.get(url, referer = mainUrl).document
-        val showUrl = resolveShowUrl(doc, url)
-        val showDoc = if (showUrl != url) try {
-            app.get(showUrl, referer = mainUrl).document
+        val base = prepareMainUrl()
+        val targetUrl = sitePageUrl(url, base) ?: error("Unsupported TopCinema page URL")
+        val doc = app.get(targetUrl, referer = base).document
+        val showUrl = resolveShowUrl(doc, targetUrl)
+        val showDoc = if (showUrl != targetUrl) try {
+            app.get(showUrl, referer = base).document
         } catch (_: Throwable) {
             doc
         } else doc
 
         val title = detailTitle(showDoc, showUrl)
-        val poster = detailPoster(showDoc)?.let { fixUrl(it) }
+        val poster = detailPoster(showDoc)?.let { normalizedUrl(it, showDoc.baseUri().ifBlank { showUrl }) }
         val plot = detailPlot(showDoc)
         val year = detailYear(showDoc, title)
         val rating = detailRating(showDoc)
         val tags = metaLinks(showDoc, "نوع ")
 
         val looksSeries = showUrl.contains("/series/") ||
-            url.contains("/series/") ||
+            targetUrl.contains("/series/") ||
             showDoc.selectFirst("section.allseasonss") != null ||
             showDoc.selectFirst("section.allepcont") != null ||
             title.contains("مسلسل")
 
         if (!looksSeries) {
-            return newMovieLoadResponse(title, url, TvType.Movie, url) {
+            return newMovieLoadResponse(title, targetUrl, TvType.Movie, targetUrl) {
                 this.posterUrl = poster
                 this.plot = plot
                 this.year = year
@@ -210,8 +247,9 @@ class TopCinema : MainAPI() {
     ) {
         val container = doc.selectFirst("section.allepcont") ?: return
         container.select("a[href]").forEach { a ->
-            val href = a.attr("href")
-            if (!href.startsWith(mainUrl) || into.containsKey(href)) return@forEach
+            val rawHref = a.absUrl("href").ifBlank { a.attr("href") }
+            val href = sitePageUrl(rawHref, doc.baseUri().ifBlank { mainUrl }) ?: return@forEach
+            if (into.containsKey(href)) return@forEach
             val epTitle = a.attr("title").ifBlank {
                 a.selectFirst("h2, h3")?.text().orEmpty()
             }.ifBlank { a.text() }.trim()
@@ -222,7 +260,8 @@ class TopCinema : MainAPI() {
                 this.name = epTitle
                 this.season = season
                 this.episode = epNum
-                this.posterUrl = posterOf(a.selectFirst("img"))?.let { fixUrl(it) }
+                this.posterUrl = posterOf(a.selectFirst("img"))
+                    ?.let { normalizedUrl(it, doc.baseUri().ifBlank { mainUrl }) }
             }
         }
     }
@@ -234,8 +273,8 @@ class TopCinema : MainAPI() {
         val episodes = LinkedHashMap<String, Episode>()
 
         val seasons = showDoc.select("section.allseasonss a[href]").mapNotNull { a ->
-            val href = a.attr("href")
-            if (!href.startsWith(mainUrl)) return@mapNotNull null
+            val rawHref = a.absUrl("href").ifBlank { a.attr("href") }
+            val href = sitePageUrl(rawHref, showDoc.baseUri().ifBlank { showUrl }) ?: return@mapNotNull null
             val label = a.attr("title").ifBlank {
                 a.selectFirst("h3.title, h2")?.text().orEmpty()
             }.ifBlank { a.selectFirst(".epnum")?.text().orEmpty() }.trim()
@@ -270,7 +309,7 @@ class TopCinema : MainAPI() {
     private suspend fun embedUrl(id: String, index: String, referer: String): String? {
         val body = try {
             app.post(
-                "$ajaxBase/Single/Server.php",
+                "${ajaxBase()}/Single/Server.php",
                 data = mapOf("id" to id, "i" to index),
                 headers = mapOf(
                     "X-Requested-With" to "XMLHttpRequest",
@@ -281,8 +320,10 @@ class TopCinema : MainAPI() {
         } catch (_: Throwable) {
             return null
         }
-        return Regex("""src\s*=\s*["']([^"']+)["']""").find(body)?.groupValues?.get(1)
-            ?.takeIf { it.startsWith("http") }
+        val rawEmbed = Regex("""src\s*=\s*["']([^"']+)["']""").find(body)?.groupValues?.get(1)
+            ?: return null
+        return normalizedUrl(rawEmbed, referer)
+            ?.takeIf { it.startsWith("http://") || it.startsWith("https://") }
     }
 
     private suspend fun emit(
@@ -342,11 +383,13 @@ class TopCinema : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
+        val base = prepareMainUrl()
+        val siteData = sitePageUrl(data, base) ?: return false
         var found = false
 
-        val watchUrl = if (data.endsWith("/")) "${data}watch/" else "$data/watch/"
+        val watchUrl = TopCinemaUrlTools.appendPathSegment(siteData, "watch") ?: return false
         val watchDoc = try {
-            app.get(watchUrl, referer = mainUrl).document
+            app.get(watchUrl, referer = base).document
         } catch (_: Throwable) {
             null
         }
@@ -365,15 +408,17 @@ class TopCinema : MainAPI() {
         }
 
         // download page: direct file-host mirrors (VideoTube / UpDown expose real qualities)
+        val downloadUrl = TopCinemaUrlTools.appendPathSegment(siteData, "download") ?: return found
         val downloadDoc = try {
-            val dUrl = if (data.endsWith("/")) "${data}download/" else "$data/download/"
-            app.get(dUrl, referer = mainUrl).document
+            app.get(downloadUrl, referer = base).document
         } catch (_: Throwable) {
             null
         }
         downloadDoc?.select("a.downloadsLink[href]")?.forEach { a ->
-            val href = a.attr("href")
-            if (!href.startsWith("http")) return@forEach
+            val rawHref = a.absUrl("href").ifBlank { a.attr("href") }
+            val href = normalizedUrl(rawHref, downloadDoc.baseUri().ifBlank { downloadUrl })
+                ?: return@forEach
+            if (!href.startsWith("http://") && !href.startsWith("https://")) return@forEach
             val provider = a.selectFirst("span")?.text()?.trim().orEmpty()
             val label = a.selectFirst("p")?.text()?.trim().orEmpty()
             val quality = soleQuality(label)
@@ -384,7 +429,7 @@ class TopCinema : MainAPI() {
                 else -> null
             }
             if (custom == null) return@forEach
-            custom.getUrl(resolveDownload(href) ?: href, data, subtitleCallback) { link ->
+            custom.getUrl(resolveDownload(href) ?: href, siteData, subtitleCallback) { link ->
                 if (link.quality <= 0 && quality != null) link.quality = quality
                 callback(link)
                 found = true
