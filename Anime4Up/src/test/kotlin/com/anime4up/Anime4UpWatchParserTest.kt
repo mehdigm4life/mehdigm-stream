@@ -91,9 +91,9 @@ class Anime4UpWatchParserTest {
     }
 
     @Test
-    fun buildsSameOriginA4slEndpointWithTheExactBareFlag() {
+    fun buildsSameOriginA4slEndpointWithTheExactValueOneFlag() {
         assertEquals(
-            "https://4j.qmeh2db.shop/episode/example/?foo=bar&a4sl_media",
+            "https://4j.qmeh2db.shop/episode/example/?foo=bar&a4sl_media=1",
             Anime4UpWatchParser.mediaEndpoint(
                 "https://4j.qmeh2db.shop/episode/example/?foo=bar&a4sl_media=0#autoplay"
             )

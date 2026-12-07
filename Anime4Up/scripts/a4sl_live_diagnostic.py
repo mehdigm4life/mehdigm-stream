@@ -34,7 +34,7 @@ from a4sl_live_smoke import (
 
 ANDROID_UA = (
     "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
+    "(KHTML, like Gecko) Chrome/137.0.0.0 Mobile Safari/537.36"
 )
 MAX_PAGE_BYTES = 2 * 1024 * 1024
 MAX_RESPONSE_BYTES = 256 * 1024
@@ -166,7 +166,7 @@ def _request_headers(referer: str | None, *, fetch_dest: str, fetch_mode: str, f
     headers = {
         "User-Agent": ANDROID_UA,
         "Accept-Language": "ar,en-US;q=0.9,en;q=0.8",
-        "Sec-Ch-Ua": '"Chromium";v="124", "Google Chrome";v="124", "Not-A.Brand";v="99"',
+        "Sec-Ch-Ua": '"Chromium";v="137", "Google Chrome";v="137", "Not-A.Brand";v="24"',
         "Sec-Ch-Ua-Mobile": "?1",
         "Sec-Ch-Ua-Platform": '"Android"',
         "Sec-Fetch-Dest": fetch_dest,
@@ -265,6 +265,7 @@ def probe_a4sl(opener, episode_url: str, episode_id: str, kind: str, index: int,
         "Accept": "application/json",
         "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
         "Origin": origin,
+        "X-Requested-With": "XMLHttpRequest",
         "Cache-Control": "no-store",
     }
     req = Request(endpoint, data=body, headers=headers, method="POST")
