@@ -1,4 +1,4 @@
-version = 17
+version = 18
 
 cloudstream {
     description = "شاهد فور يو — إعادة بناء شاملة من الصفر مع تجاوز Cloudflare ودعم جميع سيرفرات المشاهدة والتحميل وكافة الجودات."

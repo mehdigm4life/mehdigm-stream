@@ -5,6 +5,7 @@ import android.app.Activity
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
 import android.view.View
 import android.view.ViewGroup
@@ -84,6 +85,9 @@ object Shahid4uNetwork {
     private const val KEY_CF_COOKIES = "cf_cookies"
     private const val KEY_USER_AGENT = "user_agent"
     private const val KEY_ACTIVE_DOMAIN = "active_domain"
+    private const val DOMAIN_DISCOVERY_INTERVAL_MS = 6 * 60 * 60 * 1000L
+    private const val DOMAIN_DISCOVERY_RETRY_INTERVAL_MS = 5 * 60 * 1000L
+    private const val DOMAIN_DISCOVERY_TIMEOUT_MS = 12_000L
 
     const val DEFAULT_MAIN_URL = "https://shiid4u.info"
 
@@ -95,6 +99,25 @@ object Shahid4uNetwork {
         val labels = host.trim().lowercase().trimEnd('.').split('.')
         val registeredDomainLabel = labels.getOrNull(labels.lastIndex - 1) ?: return false
         return registeredDomainLabel in SHAHID4U_DOMAIN_LABELS
+    }
+
+    internal fun normalizeShahid4uDomainUrl(candidate: String?): String? {
+        val parsed = candidate?.trim()?.toHttpUrlOrNull() ?: return null
+        val host = parsed.host.lowercase()
+        if (!isShahid4uHost(host) || host.contains("google")) return null
+        return "https://$host"
+    }
+
+    internal fun rebaseShahid4uUrl(url: String, newBase: String): String? {
+        val parsedUrl = url.toHttpUrlOrNull() ?: return null
+        val parsedBase = normalizeShahid4uDomainUrl(newBase)?.toHttpUrlOrNull() ?: return null
+        if (!isShahid4uHost(parsedUrl.host)) return null
+        return parsedUrl.newBuilder()
+            .scheme(parsedBase.scheme)
+            .host(parsedBase.host)
+            .port(parsedBase.port)
+            .build()
+            .toString()
     }
 
     private const val DEFAULT_UA =
@@ -114,6 +137,13 @@ object Shahid4uNetwork {
     @Volatile
     private var preferWebViewTransport = false
 
+    @Volatile
+    private var lastDomainDiscoveryAt: Long? = null
+
+    @Volatile
+    private var lastDomainDiscoveryFailedAt: Long? = null
+
+    private val domainDiscoveryMutex = Mutex()
     private val cfMutex = Mutex()
     private val proxyMutex = Mutex()
     private val hostPaceLock = Mutex()
@@ -456,14 +486,149 @@ object Shahid4uNetwork {
     }
 
     private fun updateDomainIfRedirected(finalUrl: String) {
-        val host = finalUrl.toHttpUrlOrNull()?.host?.lowercase() ?: return
-        if (isShahid4uHost(host) && !host.contains("google")) {
-            val scheme = finalUrl.substringBefore("://", "https")
-            val newBase = "$scheme://$host"
-            if (newBase != mainUrl) {
-                mainUrl = newBase
-                savePrefs()
+        val newBase = normalizeShahid4uDomainUrl(finalUrl) ?: return
+        if (newBase != mainUrl) {
+            mainUrl = newBase
+            lastDomainDiscoveryAt = SystemClock.elapsedRealtime()
+            lastDomainDiscoveryFailedAt = null
+            savePrefs()
+        }
+    }
+
+    /**
+     * Finds the site's current domain in an off-screen WebView, following its own redirects.
+     * A verified active domain is cached for six hours; normal requests still refresh it as needed.
+     */
+    internal suspend fun discoverCurrentDomain(force: Boolean = false): String? {
+        ensurePrefsLoaded()
+        val now = SystemClock.elapsedRealtime()
+        val current = mainUrl
+        if (!force && isDomainDiscoveryFresh(now, lastDomainDiscoveryAt)) return current
+
+        return domainDiscoveryMutex.withLock {
+            val lockedNow = SystemClock.elapsedRealtime()
+            val lockedCurrent = mainUrl
+            if (!force && isDomainDiscoveryFresh(lockedNow, lastDomainDiscoveryAt)) {
+                return@withLock lockedCurrent
             }
+            if (isDomainDiscoveryFresh(lockedNow, lastDomainDiscoveryFailedAt, DOMAIN_DISCOVERY_RETRY_INTERVAL_MS)) {
+                return@withLock lockedCurrent.takeIf { normalizeShahid4uDomainUrl(it) != null }
+            }
+
+            val activity = findActiveActivity() ?: return@withLock null
+            val discovered = discoverDomainInHiddenWebView(activity)
+            val targetBase = normalizeShahid4uDomainUrl(discovered)
+            if (targetBase == null) {
+                lastDomainDiscoveryFailedAt = SystemClock.elapsedRealtime()
+                return@withLock lockedCurrent.takeIf { normalizeShahid4uDomainUrl(it) != null }
+            }
+
+            updateDomainIfRedirected(targetBase)
+            lastDomainDiscoveryAt = SystemClock.elapsedRealtime()
+            lastDomainDiscoveryFailedAt = null
+            targetBase
+        }
+    }
+
+    private fun isDomainDiscoveryFresh(
+        now: Long,
+        lastDiscoveryAt: Long?,
+        intervalMs: Long = DOMAIN_DISCOVERY_INTERVAL_MS
+    ): Boolean = lastDiscoveryAt != null && now >= lastDiscoveryAt && now - lastDiscoveryAt < intervalMs
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private suspend fun discoverDomainInHiddenWebView(
+        activity: Activity,
+        timeoutMs: Long = DOMAIN_DISCOVERY_TIMEOUT_MS
+    ): String? {
+        val deferred = CompletableDeferred<String?>()
+        val mainHandler = Handler(Looper.getMainLooper())
+        val activityRef = WeakReference(activity)
+        var webViewRef: WebView? = null
+
+        mainHandler.post {
+            val act = activityRef.get()
+            if (act == null || act.isFinishing || act.isDestroyed) {
+                deferred.complete(null)
+                return@post
+            }
+            try {
+                val startUrls = listOf(mainUrl, DEFAULT_MAIN_URL)
+                    .mapNotNull { normalizeShahid4uDomainUrl(it) }
+                    .distinct()
+                    .map { "${it.trimEnd('/')}/" }
+                if (startUrls.isEmpty()) {
+                    deferred.complete(null)
+                    return@post
+                }
+                var startUrlIndex = 0
+                val webView = WebView(act)
+                webViewRef = webView
+                configureStealthWebView(webView, CookieManager.getInstance())
+                webView.webViewClient = object : WebViewClient() {
+                    private fun acceptCandidate(candidate: String?): Boolean {
+                        val domainUrl = normalizeShahid4uDomainUrl(candidate) ?: return false
+                        if (!deferred.isCompleted) deferred.complete(domainUrl)
+                        webView.stopLoading()
+                        return true
+                    }
+
+                    private fun tryNextStartUrl(view: WebView?) {
+                        if (deferred.isCompleted) return
+                        if (view != null && startUrlIndex + 1 < startUrls.size) {
+                            startUrlIndex += 1
+                            view.loadUrl(startUrls[startUrlIndex])
+                        } else {
+                            deferred.complete(null)
+                        }
+                    }
+
+                    override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                        if (acceptCandidate(request?.url?.toString())) return true
+                        return false
+                    }
+
+                    override fun onPageFinished(view: WebView?, url: String?) {
+                        super.onPageFinished(view, url)
+                        if (acceptCandidate(url)) return
+                        view?.evaluateJavascript(
+                            "(function(){try{return location.href}catch(e){return ''}})()"
+                        ) { result ->
+                            if (!deferred.isCompleted) acceptCandidate(decodeJsJsonString(result))
+                        }
+                    }
+
+                    override fun onReceivedError(
+                        view: WebView?,
+                        request: WebResourceRequest?,
+                        error: android.webkit.WebResourceError?
+                    ) {
+                        super.onReceivedError(view, request, error)
+                        if (request?.isForMainFrame == true) tryNextStartUrl(view)
+                    }
+
+                    override fun onReceivedHttpError(
+                        view: WebView?,
+                        request: WebResourceRequest?,
+                        errorResponse: android.webkit.WebResourceResponse?
+                    ) {
+                        super.onReceivedHttpError(view, request, errorResponse)
+                        if (request?.isForMainFrame == true && (errorResponse?.statusCode ?: 200) >= 400) {
+                            tryNextStartUrl(view)
+                        }
+                    }
+                }
+                attachHiddenWebView(act, webView)
+                webView.loadUrl(startUrls.first())
+            } catch (_: Throwable) {
+                deferred.complete(null)
+            }
+        }
+
+        return try {
+            withTimeoutOrNull(timeoutMs) { deferred.await() }
+        } finally {
+            mainHandler.post { destroyHiddenWebView(webViewRef); webViewRef = null }
         }
     }
 
@@ -715,13 +880,16 @@ object Shahid4uNetwork {
         referer: String? = "$mainUrl/"
     ): SanitizedPage? = withContext(Dispatchers.IO) {
         ensurePrefsLoaded()
-        val encodedUrl = encodeUrl(url)
-        if (isCanaryUrl(encodedUrl)) return@withContext null
+        val requestedUrl = encodeUrl(url)
+        if (isCanaryUrl(requestedUrl)) return@withContext null
+        val currentBase = mainUrl
+        val encodedUrl = rebaseShahid4uUrl(requestedUrl, currentBase) ?: requestedUrl
+        val requestReferer = referer?.let { ref -> rebaseShahid4uUrl(ref, currentBase) ?: ref }
 
         // 0. If previous calls proved Cloudflare requires TLS-bound WebView on this device/network, try WebView first
         if (preferWebViewTransport) {
             findActiveActivity()?.let { act ->
-                webViewFetchHtml(act, encodedUrl, referer)?.let { (finalUrl, html) ->
+                webViewFetchHtml(act, encodedUrl, requestReferer)?.let { (finalUrl, html) ->
                     if (isValidShahid4uHtml(200, html)) {
                         updateDomainIfRedirected(finalUrl)
                         val (doc, traps) = sanitizeHtmlToDoc(html, finalUrl)
@@ -732,7 +900,7 @@ object Shahid4uNetwork {
         }
 
         // 1. Fast Path: Direct session-sticky OkHttpClient
-        executeOkHttpGet(directClient, encodedUrl, referer)?.let { (code, finalUrl, body) ->
+        executeOkHttpGet(directClient, encodedUrl, requestReferer)?.let { (code, finalUrl, body) ->
             if (isValidShahid4uHtml(code, body)) {
                 updateDomainIfRedirected(finalUrl)
                 val (doc, traps) = sanitizeHtmlToDoc(body, finalUrl)
@@ -744,7 +912,7 @@ object Shahid4uNetwork {
         for (proxySpec in workingProxies.toList()) {
             if (deadProxies.contains(proxySpec)) continue
             val ps = getOrCreateProxySession(proxySpec) ?: continue
-            val res = executeOkHttpGet(ps.client, encodedUrl, referer, pace = false)
+            val res = executeOkHttpGet(ps.client, encodedUrl, requestReferer, pace = false)
             if (res != null && isValidShahid4uHtml(res.first, res.third)) {
                 proxyFailCounts.remove(proxySpec)
                 val (doc, traps) = sanitizeHtmlToDoc(res.third, res.second)
@@ -762,7 +930,7 @@ object Shahid4uNetwork {
         // 3. Silent Android WebView Solver + TLS-Bound WebView Transport Fallback
         cfMutex.withLock {
             // Re-check direct in case another coroutine just solved Cloudflare
-            executeOkHttpGet(directClient, encodedUrl, referer, pace = false)?.let { (code, finalUrl, body) ->
+            executeOkHttpGet(directClient, encodedUrl, requestReferer, pace = false)?.let { (code, finalUrl, body) ->
                 if (isValidShahid4uHtml(code, body)) {
                     updateDomainIfRedirected(finalUrl)
                     val (doc, traps) = sanitizeHtmlToDoc(body, finalUrl)
@@ -780,7 +948,7 @@ object Shahid4uNetwork {
                         savePrefs()
                     }
                     // Test whether OkHttp can reuse cf_clearance directly (non-TLS-bound) or if WebView TLS is required
-                    val directRetry = executeOkHttpGet(directClient, encodedUrl, referer, pace = false)
+                    val directRetry = executeOkHttpGet(directClient, encodedUrl, requestReferer, pace = false)
                     if (directRetry != null && isValidShahid4uHtml(directRetry.first, directRetry.third)) {
                         updateDomainIfRedirected(directRetry.second)
                         val (doc, traps) = sanitizeHtmlToDoc(directRetry.third, directRetry.second)
@@ -809,7 +977,7 @@ object Shahid4uNetwork {
             }
 
             // 3b. CloudStream CloudflareKiller fallback
-            executeOkHttpGet(cfKillerClient, encodedUrl, referer, pace = false)?.let { (code, finalUrl, body) ->
+            executeOkHttpGet(cfKillerClient, encodedUrl, requestReferer, pace = false)?.let { (code, finalUrl, body) ->
                 if (isValidShahid4uHtml(code, body)) {
                     updateDomainIfRedirected(finalUrl)
                     val (doc, traps) = sanitizeHtmlToDoc(body, finalUrl)
@@ -818,12 +986,23 @@ object Shahid4uNetwork {
             }
         }
 
+        // If the cached domain just stopped working, follow its redirect in a hidden WebView
+        // and retry the same path on the newly verified Shahid4u host once.
+        val refreshedBase = discoverCurrentDomain(force = true)
+        val refreshedUrl = refreshedBase?.let { rebaseShahid4uUrl(encodedUrl, it) }
+        if (refreshedUrl != null && refreshedUrl != encodedUrl) {
+            val refreshedReferer = requestReferer?.let { ref ->
+                refreshedBase?.let { rebaseShahid4uUrl(ref, it) } ?: ref
+            }
+            return@withContext getPage(refreshedUrl, refreshedReferer)
+        }
+
         // 4. ASN-Blocked Exit Fallback: Harvest & verify a session-sticky proxy
-        proxyMutex.withLock {
+        val proxiedPage = proxyMutex.withLock {
             for (proxySpec in workingProxies.toList()) {
                 if (deadProxies.contains(proxySpec)) continue
                 val ps = getOrCreateProxySession(proxySpec) ?: continue
-                val res = executeOkHttpGet(ps.client, encodedUrl, referer, pace = false)
+                val res = executeOkHttpGet(ps.client, encodedUrl, requestReferer, pace = false)
                 if (res != null && isValidShahid4uHtml(res.first, res.third)) {
                     proxyFailCounts.remove(proxySpec)
                     val (doc, traps) = sanitizeHtmlToDoc(res.third, res.second)
@@ -836,8 +1015,10 @@ object Shahid4uNetwork {
                     )
                 }
             }
-            discoverStickyProxyAndFetch(encodedUrl, referer)
+            discoverStickyProxyAndFetch(encodedUrl, requestReferer)
         }
+        if (proxiedPage != null) return@withContext proxiedPage
+        null
     }
 
     /**
