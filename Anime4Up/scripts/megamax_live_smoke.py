@@ -524,10 +524,14 @@ def extract_earnvids(opener, mirror: Mirror, megamax_url: str) -> tuple[str, str
         if not found:
             title_match = re.search(r"<title[^>]*>(.*?)</title>", text, re.IGNORECASE | re.DOTALL)
             title = re.sub(r"[^A-Za-z0-9 -]", "", html.unescape(title_match.group(1))).strip()[:60] if title_match else "none"
+            plain = re.sub(r"<[^>]+>", " ", text)
+            plain = re.sub(r"\s+", " ", html.unescape(plain)).strip()
+            excerpt = re.sub(r"[^A-Za-z0-9 .:-]", "", plain)
+            excerpt = re.sub(r"\b[A-Za-z0-9_-]{8,}\b", "<token>", excerpt)[:80] or "none"
             final_host = urlsplit(final_url).hostname or "unknown-host"
             markers = (
-                f"m3u8={'.m3u8' in combined}, hls4={'hls4' in combined}, "
-                f"packed={'eval(function' in text}, bytes={len(text)}, title={title}"
+                f"http={status}, m3u8={'.m3u8' in combined}, hls4={'hls4' in combined}, "
+                f"packed={'eval(function' in text}, bytes={len(text)}, title={title}, text={excerpt}"
             )
             SMOKE_DIAGNOSTICS.append(
                 f"EarnVids /{prefix} page at {final_host} exposed no recognized HLS URL ({markers})"
