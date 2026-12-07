@@ -31,8 +31,26 @@ jobs:
       - name: Test and build Anime4Up plugin
         run: |
           echo "sdk.dir=$ANDROID_HOME" > local.properties
-          ./gradlew :Anime4Up:clean :Anime4Up:testDebugUnitTest :Anime4Up:make --no-daemon --console=plain --stacktrace
+          set -o pipefail
+          ./gradlew :Anime4Up:clean :Anime4Up:testDebugUnitTest :Anime4Up:make --no-daemon --console=plain --stacktrace 2>&1 | tee /tmp/anime4up-gradle.log
           test -s Anime4Up/build/Anime4Up.cs3
+
+      - name: Report Gradle failure details
+        if: failure()
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          log = Path("/tmp/anime4up-gradle.log")
+          lines = log.read_text(encoding="utf-8", errors="replace").splitlines() if log.exists() else []
+          keywords = ("failure:", "failed", "error", "exception", "assertion", "unresolved reference", "what went wrong", "could not")
+          details = [line for line in lines if any(word in line.lower() for word in keywords)]
+          if not details:
+              details = lines[-40:]
+          for line in details[-30:]:
+              message = line.replace("%", "%25").replace("\r", "").replace("\n", "")
+              print(f"::error title=Anime4Up Gradle diagnostic::{message}")
+          PY
 
       - name: Upload Anime4Up.cs3 artifact
         uses: actions/upload-artifact@v4
