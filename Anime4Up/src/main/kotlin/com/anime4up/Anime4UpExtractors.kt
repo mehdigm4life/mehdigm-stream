@@ -1,6 +1,7 @@
 package com.anime4up
 
 import android.util.Base64
+import android.util.Log
 import com.lagradost.cloudstream3.SubtitleFile
 import com.lagradost.cloudstream3.app
 import com.lagradost.cloudstream3.newSubtitleFile
@@ -2191,6 +2192,10 @@ internal object Anime4UpSubtitleServer {
 }
 
 open class Anime4UpVnxPlayerExtractor : ExtractorApi() {
+    private companion object {
+        const val TAG = "Anime4UpVNX"
+    }
+
     override val name = "Anime4Up"
     override val mainUrl = "https://4x.c1oiijc.shop"
     override val requiresReferer = true
@@ -2218,14 +2223,16 @@ open class Anime4UpVnxPlayerExtractor : ExtractorApi() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ) {
-        // Use the episode's verified final origin after redirects; fall back to the persisted
-        // canonical origin when the extractor is called without an Anime4Up referer.
-        val siteOrigin = Anime4UpSiteUrls.originOf(referer) ?: Anime4UpSiteUrls.currentBaseUrl()
-        val episodeReferer = referer?.takeIf { it.startsWith("http") } ?: "$siteOrigin/"
+        // The HAR records the VNX player on 4j, which can differ from the episode page's
+        // rotating alias (such as 4k or animee4up.com). Keep the player origin separate from
+        // the episode origin. This is a routing hypothesis from the HAR, not proof of the
+        // reported failure's root cause; loadLinks/player diagnostics below help verify it.
+        val episodeOrigin = Anime4UpSiteUrls.originOf(referer) ?: Anime4UpSiteUrls.currentBaseUrl()
+        val episodeReferer = referer?.takeIf { it.startsWith("http") } ?: "$episodeOrigin/"
+        val siteOrigin = Anime4UpVnxRouting.playerOrigin(url, episodeReferer)
 
-        // Rewrite `4x.c1oiijc.shop/Anime4up-S1/...` or `Anime4up-S2/...` directly onto
-        // `$siteOrigin/Anime4up-S1|S2/...` with `vnx_no_cache` so W3 Total Cache never
-        // serves stale unauthorized pages or expired CDN stream tokens.
+        // Rewrite legacy `4x.c1oiijc.shop` and same-origin VNX paths onto the known VNX player
+        // origin, then add a cache-buster so W3 Total Cache does not serve stale player markup.
         val vnxPathMatch = Regex("""/(Anime4up-S(\d+)/[^?#]+)""", RegexOption.IGNORE_CASE).find(url)
         val serverIndex = vnxPathMatch?.groupValues?.get(2)
         val canonicalPlayerUrl = if (vnxPathMatch != null) {
@@ -2244,8 +2251,9 @@ open class Anime4UpVnxPlayerExtractor : ExtractorApi() {
         val iframeHeaders = mapOf(
             "Sec-Fetch-Dest" to "iframe",
             "Sec-Fetch-Mode" to "navigate",
-            "Sec-Fetch-Site" to "same-origin"
+            "Sec-Fetch-Site" to if (Anime4UpSiteUrls.originOf(episodeReferer) == siteOrigin) "same-origin" else "cross-site"
         )
+        Log.i(TAG, "Fetching player from $siteOrigin (episode origin=${Anime4UpSiteUrls.originOf(episodeReferer) ?: "unknown"})")
 
         val html = Anime4UpNetwork.fetchHtml(
             url = fetchTargetUrl,
@@ -2258,7 +2266,10 @@ open class Anime4UpVnxPlayerExtractor : ExtractorApi() {
                     !body.contains("Domain Restricted", ignoreCase = true) &&
                     (body.contains("streamUrl") || body.contains("VnxPlayer") || body.contains(".m3u8"))
             }
-        ) ?: return
+        ) ?: run {
+            Log.w(TAG, "Player HTML unavailable from $siteOrigin")
+            return
+        }
 
         val combined = Anime4UpExtractorUtils.unpackAllScripts(html)
 
@@ -2277,6 +2288,7 @@ open class Anime4UpVnxPlayerExtractor : ExtractorApi() {
         Regex("""["'](https?://[^"'\s]+\.m3u8[^"'\s]*)["']""").findAll(combined).forEach { m ->
             streamCandidates.add(unescapeJsUrl(m.groupValues[1]))
         }
+        Log.i(TAG, "Found ${streamCandidates.size} VNX stream candidate(s)")
 
         val cdnHeaders = mapOf(
             "User-Agent" to Anime4UpExtractorUtils.UA,
@@ -2312,6 +2324,7 @@ open class Anime4UpVnxPlayerExtractor : ExtractorApi() {
 
         // 4. Nested iframe fallback if `iframeOnly` mode is ever enabled on an episode
         if (!emittedAny) {
+            Log.w(TAG, "No direct VNX stream emitted; checking nested iframe fallback")
             Regex("""<iframe[^>]+src=["'](https?://[^"']+)["']""", RegexOption.IGNORE_CASE).findAll(combined)
                 .map { unescapeJsUrl(it.groupValues[1]) }
                 .filterNot { it.equals(url, ignoreCase = true) || it.equals(canonicalPlayerUrl, ignoreCase = true) }
