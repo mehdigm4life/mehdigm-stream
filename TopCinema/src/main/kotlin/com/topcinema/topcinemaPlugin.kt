@@ -7,6 +7,7 @@ import com.lagradost.cloudstream3.plugins.Plugin
 @CloudstreamPlugin
 class TopCinemaPlugin : Plugin() {
     override fun load(context: Context) {
+        TopCinemaRedirectResolver.initialize(context)
         registerMainAPI(TopCinema())
         registerExtractorAPI(TCStreamWish())
         registerExtractorAPI(TCDoodstream())

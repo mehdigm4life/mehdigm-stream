@@ -3,7 +3,7 @@
         "iconUrl": "https://raw.githubusercontent.com/mehdigm4life/mehdigm-stream/main/build/Anime4Up.png",
         "apiVersion": 1,
         "repositoryUrl": "https://github.com/mehdigm4life/mehdigm-stream",
-        "fileSize": 168096,
+        "fileSize": 221014,
         "status": 1,
         "language": "ar",
         "authors": [
@@ -17,7 +17,7 @@
             "Movie",
             "OVA"
         ],
-        "version": 4,
+        "version": 20,
         "internalName": "Anime4Up",
         "url": "https://github.com/mehdigm4life/mehdigm-stream/raw/refs/heads/main/build/Anime4Up.cs3",
         "name": "انمي فور اب (Anime4Up)",
@@ -73,7 +73,7 @@
         "iconUrl": "https://github.com/mehdigm4life/mehdigm-stream/raw/refs/heads/main/build/Shahid4u.png",
         "apiVersion": 1,
         "repositoryUrl": "https://github.com/mehdigm4life/mehdigm-stream",
-        "fileSize": 171682,
+        "fileSize": 179185,
         "status": 1,
         "language": "ar",
         "authors": [
@@ -85,7 +85,7 @@
             "Anime",
             "AnimeMovie"
         ],
-        "version": 17,
+        "version": 20,
         "internalName": "Shahid4u",
         "url": "https://github.com/mehdigm4life/mehdigm-stream/raw/refs/heads/main/build/Shahid4u.cs3",
         "name": "شاهد فور يو (Shahid4u)",
@@ -130,7 +130,7 @@
             "Movie",
             "Cartoon"
         ],
-        "version": 6,
+        "version": 7,
         "internalName": "CartoonAnime",
         "url": "https://github.com/mehdigm4life/mehdigm-stream/raw/refs/heads/main/build/CartoonAnime.cs3",
         "name": "مسلسلات كرتون وأنمي (CartoonAnime)",
@@ -342,7 +342,7 @@
         "iconUrl": "https://github.com/mehdigm4life/mehdigm-stream/raw/refs/heads/main/build/TopCinema.png",
         "apiVersion": 1,
         "repositoryUrl": "https://github.com/mehdigm4life/mehdigm-stream",
-        "fileSize": 50526,
+        "fileSize": 63005,
         "status": 1,
         "language": "ar",
         "authors": [

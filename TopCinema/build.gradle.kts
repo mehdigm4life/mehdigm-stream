@@ -13,7 +13,7 @@ cloudstream {
         "Anime"
     )
 
-    iconUrl = "https://topcinemaa.here/wp-content/uploads/2023/05/cropped-icon-192x192.png"
+    iconUrl = "https://topcinema.io/wp-content/uploads/2023/05/cropped-icon-192x192.png"
 }
 
 dependencies {

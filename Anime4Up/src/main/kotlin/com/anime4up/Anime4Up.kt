@@ -36,7 +36,8 @@ import java.net.URLEncoder
 import java.util.concurrent.ConcurrentHashMap
 
 class Anime4Up : MainAPI() {
-    override var mainUrl = "https://w1.anime4up.rest"
+    @Volatile
+    override var mainUrl = "https://4k.qqv2tio.shop"
     override var name = "انمي فور اب (Anime4Up)"
     override val hasMainPage = true
     override var lang = "ar"
@@ -72,17 +73,52 @@ class Anime4Up : MainAPI() {
             runCatching { URLDecoder.decode(url, "UTF-8") }.getOrDefault(url)
     }
 
-    override val mainPage = mainPageOf(
-        "$mainUrl/home8/" to "الرئيسية",
-        "$mainUrl/episode" to "أحدث الحلقات المضافة",
-        "$mainUrl/%d9%82%d8%a7%d8%a6%d9%85%d8%a9-%d8%a7%d9%84%d8%a7%d9%86%d9%85%d9%8a" to "قائمة الأنمي",
-        "$mainUrl/anime-category/%d8%a7%d9%84%d8%a3%d9%86%d9%85%d9%8a-%d8%a7%d9%84%d9%85%d8%aa%d8%b1%d8%ac%d9%85" to "الأنمي المترجم",
-        "$mainUrl/anime-category/%d8%a7%d9%84%d8%a7%d9%86%d9%85%d9%8a-%d8%a7%d9%84%d9%85%d8%af%d8%a8%d9%84%d8%ac" to "الأنمي المدبلج",
-        "$mainUrl/anime-type/movie-3" to "أفلام الأنمي",
-        "$mainUrl/anime-type/tv2" to "مسلسلات أنمي (TV)",
-        "$mainUrl/anime-type/ona1" to "أنميات ONA",
-        "$mainUrl/anime-type/ova1" to "حلقات خاصة وأوفا (OVA)"
-    )
+    private data class FetchedSiteDocument(val document: Document, val url: String)
+
+    private suspend fun refreshMainUrl(force: Boolean = false) {
+        val resolvedOrigin = Anime4UpNetwork.resolveCurrentMainOrigin(force) ?: return
+        mainUrl = resolvedOrigin
+    }
+
+    private fun currentSiteUrl(url: String): String =
+        Anime4UpSiteUrls.rewriteToMainOrigin(url, mainUrl) ?: url
+
+    private suspend fun fetchSiteDocument(url: String, referer: String? = null): Document? =
+        fetchSiteDocumentWithUrl(url, referer)?.document
+
+    private suspend fun fetchSiteDocumentWithUrl(url: String, referer: String? = null): FetchedSiteDocument? {
+        val initialUrl = currentSiteUrl(url)
+        val initialReferer = referer?.let(::currentSiteUrl)
+        Anime4UpNetwork.fetchDocument(initialUrl, referer = initialReferer)?.let {
+            return FetchedSiteDocument(it, initialUrl)
+        }
+
+        refreshMainUrl(force = true)
+        val retryUrl = currentSiteUrl(url).takeIf { it != initialUrl }
+            ?: Anime4UpSiteUrls.rewriteKnownSiteUrl(url, mainUrl)
+            ?: return null
+        if (retryUrl == initialUrl) return null
+        val retryReferer = referer?.let { ref ->
+            currentSiteUrl(ref).takeIf { it != initialReferer }
+                ?: Anime4UpSiteUrls.rewriteKnownSiteUrl(ref, mainUrl)
+                ?: ref
+        }
+        val document = Anime4UpNetwork.fetchDocument(retryUrl, referer = retryReferer) ?: return null
+        return FetchedSiteDocument(document, retryUrl)
+    }
+
+    override val mainPage
+        get() = mainPageOf(
+            "$mainUrl/home8/" to "الرئيسية",
+            "$mainUrl/episode" to "أحدث الحلقات المضافة",
+            "$mainUrl/%d9%82%d8%a7%d8%a6%d9%85%d8%a9-%d8%a7%d9%84%d8%a7%d9%86%d9%85%d9%8a" to "قائمة الأنمي",
+            "$mainUrl/anime-category/%d8%a7%d9%84%d8%a3%d9%86%d9%85%d9%8a-%d8%a7%d9%84%d9%85%d8%aa%d8%b1%d8%ac%d9%85" to "الأنمي المترجم",
+            "$mainUrl/anime-category/%d8%a7%d9%84%d8%a7%d9%86%d9%85%d9%8a-%d8%a7%d9%84%d9%85%d8%af%d8%a8%d9%84%d8%ac" to "الأنمي المدبلج",
+            "$mainUrl/anime-type/movie-3" to "أفلام الأنمي",
+            "$mainUrl/anime-type/tv2" to "مسلسلات أنمي (TV)",
+            "$mainUrl/anime-type/ona1" to "أنميات ONA",
+            "$mainUrl/anime-type/ova1" to "حلقات خاصة وأوفا (OVA)"
+        )
 
     // =========================================================================
     // Helpers
@@ -180,13 +216,14 @@ class Anime4Up : MainAPI() {
     // =========================================================================
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
-        val base = request.data.trimEnd('/')
+        refreshMainUrl()
+        val base = currentSiteUrl(request.data.trimEnd('/')).trimEnd('/')
 
         // Multi-widget dashboard (/home8/) — single non-paginated landing view
         if (base.endsWith("/home8")) {
             if (page > 1) return newHomePageResponse(emptyList(), hasNext = false)
-            val doc = Anime4UpNetwork.fetchDocument("$base/", referer = "$mainUrl/")
-                ?: Anime4UpNetwork.fetchDocument("$mainUrl/", referer = "$mainUrl/")
+            val doc = fetchSiteDocument("$base/", referer = "$mainUrl/")
+                ?: fetchSiteDocument("$mainUrl/", referer = "$mainUrl/")
                 ?: return newHomePageResponse(emptyList(), hasNext = false)
 
             val homeLists = ArrayList<HomePageList>()
@@ -210,7 +247,7 @@ class Anime4Up : MainAPI() {
 
         // Standard paginated listing (/episode, /قائمة-الانمي, /anime-category/..., /anime-type/...)
         val pageUrl = if (page <= 1) "$base/" else "$base/page/$page/"
-        val doc = Anime4UpNetwork.fetchDocument(pageUrl, referer = "$mainUrl/")
+        val doc = fetchSiteDocument(pageUrl, referer = "$mainUrl/")
             ?: return newHomePageResponse(request.name, emptyList(), hasNext = false)
 
         val cards = doc.select(
@@ -242,6 +279,7 @@ class Anime4Up : MainAPI() {
     override suspend fun search(query: String): List<SearchResponse> {
         val trimmed = query.trim()
         if (trimmed.isEmpty()) return emptyList()
+        refreshMainUrl()
         val encoded = URLEncoder.encode(trimmed, "UTF-8")
 
         val searchUrls = listOf(
@@ -253,7 +291,7 @@ class Anime4Up : MainAPI() {
         val results = ArrayList<SearchResponse>()
 
         for (sUrl in searchUrls) {
-            val doc = Anime4UpNetwork.fetchDocument(sUrl, referer = "$mainUrl/") ?: continue
+            val doc = fetchSiteDocument(sUrl, referer = "$mainUrl/") ?: continue
             val cards = doc.select(
                 "div.anime-grid div.anime-card-container, " +
                     "div.page-content-container div.anime-card-container, " +
@@ -276,9 +314,11 @@ class Anime4Up : MainAPI() {
     // =========================================================================
 
     override suspend fun load(url: String): LoadResponse? {
-        var targetUrl = url.trim()
+        refreshMainUrl()
+        val fetchedPage = fetchSiteDocumentWithUrl(currentSiteUrl(url.trim()), referer = "$mainUrl/") ?: return null
+        var targetUrl = fetchedPage.url
         var initialEpisodeDoc: Document? = null
-        var doc = Anime4UpNetwork.fetchDocument(targetUrl, referer = "$mainUrl/") ?: return null
+        var doc = fetchedPage.document
 
         // If user opened an /episode/.../ URL directly, follow parent link to the full /anime/.../ page
         if (targetUrl.contains("/episode/")) {
@@ -288,10 +328,9 @@ class Anime4Up : MainAPI() {
             )?.attr("href")?.let { fixUrlNull(it) }
 
             if (!parentAnimeUrl.isNullOrBlank()) {
-                val animeDoc = Anime4UpNetwork.fetchDocument(parentAnimeUrl, referer = targetUrl)
-                if (animeDoc != null) {
-                    targetUrl = parentAnimeUrl
-                    doc = animeDoc
+                fetchSiteDocumentWithUrl(parentAnimeUrl, referer = targetUrl)?.let { animePage ->
+                    targetUrl = animePage.url
+                    doc = animePage.document
                 }
             }
         }
@@ -440,7 +479,7 @@ class Anime4Up : MainAPI() {
             val epDoc = if (initialEpisodeDoc != null && canonicalEpisodeKey(url) == canonicalEpisodeKey(firstEpUrl)) {
                 initialEpisodeDoc
             } else {
-                Anime4UpNetwork.fetchDocument(firstEpUrl, referer = targetUrl)
+                fetchSiteDocument(firstEpUrl, referer = targetUrl)
             }
 
             if (epDoc != null) {
@@ -469,7 +508,7 @@ class Anime4Up : MainAPI() {
                 (2..safeMaxPage).map { p ->
                     async {
                         sem.withPermit {
-                            Anime4UpNetwork.fetchDocument("$baseAnimeUrl/page/$p/", referer = targetUrl)
+                            fetchSiteDocument("$baseAnimeUrl/page/$p/", referer = targetUrl)
                         }
                     }
                 }.awaitAll()
@@ -537,7 +576,15 @@ class Anime4Up : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
-        val doc = Anime4UpNetwork.fetchDocument(data, referer = "$mainUrl/") ?: return false
+        refreshMainUrl()
+        // Episode links are served from the site's current host after following the official landing-page link.
+        // Require a known Anime4Up origin so the same-origin A4SL POST cannot be sent elsewhere.
+        var episodeUrl = currentSiteUrl(data)
+        val episodeOrigin = Anime4UpSiteUrls.originOf(episodeUrl) ?: return false
+        val fetchedEpisode = fetchSiteDocumentWithUrl(episodeUrl, referer = "$episodeOrigin/") ?: return false
+        episodeUrl = fetchedEpisode.url
+        if (Anime4UpSiteUrls.originOf(episodeUrl) == null) return false
+        val doc = fetchedEpisode.document
 
         val candidateMap = LinkedHashMap<String, CandidateServer>()
 
@@ -568,9 +615,63 @@ class Anime4Up : MainAPI() {
             }
         }
 
-        // 1. Watch Servers (`ul#episode-servers li[data-watch]`)
+        // Parse both legacy URL-based markup and current server/player containers.
+        Anime4UpWatchParser.extract(doc, episodeUrl).forEach { candidate ->
+            registerCandidate(
+                candidate.url,
+                candidate.serverName,
+                candidate.qualityHint,
+                candidate.priority
+            )
+        }
+
+        // The current theme stores SHA-256-looking opaque IDs in data-watch and
+        // data-a4sl-download. Resolve each one through the page's same-origin A4SL API.
+        val mediaEndpoint = Anime4UpWatchParser.mediaEndpoint(episodeUrl)
+        val mediaRequests = Anime4UpWatchParser.extractMediaRequests(doc)
+        if (mediaEndpoint != null && mediaRequests.isNotEmpty()) {
+            val requestSemaphore = Semaphore(3)
+            val resolvedMedia = coroutineScope {
+                mediaRequests.map { mediaRequest ->
+                    async {
+                        requestSemaphore.withPermit {
+                            val response = Anime4UpNetwork.postForm(
+                                url = mediaEndpoint,
+                                referer = episodeUrl,
+                                fields = mapOf(
+                                    "ep" to mediaRequest.episodeId,
+                                    "kind" to mediaRequest.kind,
+                                    "id" to mediaRequest.mediaId,
+                                )
+                            ) ?: return@withPermit null
+
+                            val rawPlayUrl = runCatching {
+                                JSONObject(response).optString("play").takeIf { it.isNotBlank() && it != "null" }
+                            }.getOrNull() ?: return@withPermit null
+                            val playUrl = Anime4UpWatchParser.normalizeMediaTarget(rawPlayUrl, episodeUrl)
+                                ?: return@withPermit null
+                            mediaRequest to playUrl
+                        }
+                    }
+                }.awaitAll().filterNotNull()
+            }
+
+            resolvedMedia.forEach { (request, playUrl) ->
+                registerCandidate(
+                    rawUrl = playUrl,
+                    serverName = request.serverName,
+                    qualityHint = request.qualityHint,
+                    priority = request.priority
+                )
+            }
+        }
+
+        // 1. Legacy watch servers may store a literal URL in data-watch. The current A4SL value
+        // is an opaque ID and has already been resolved above; never treat it as an episode URL.
+        // (`ul#episode-servers li[data-watch]`)
         doc.select("ul#episode-servers li[data-watch], ul#watch-servers li[data-watch], li[data-watch]").forEach { li ->
             val watchUrl = li.attr("data-watch")
+            if (Anime4UpWatchParser.isOpaqueMediaId(watchUrl)) return@forEach
             val sName = li.selectFirst(".watch-server-name, span.server")?.text() ?: li.text()
             val qHint = li.selectFirst("span.quality")?.text()
             val prio = if (
@@ -661,7 +762,7 @@ class Anime4Up : MainAPI() {
                     sem.withPermit {
                         Anime4UpExtractorSuite.resolve(
                             rawUrl = item.url,
-                            referer = data,
+                            referer = episodeUrl,
                             qualityHint = item.qualityHint,
                             serverHint = item.serverName,
                             subtitleCallback = dedupSubCallback,

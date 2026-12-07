@@ -567,7 +567,11 @@ class Shahid4u : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Boolean = coroutineScope {
-        val (watchUrl, downloadUrl) = buildWatchAndDownloadUrls(data) ?: return@coroutineScope false
+        // Playback/download sources are often absolute URLs saved from an older site domain.
+        // Refresh the host first, then normalize every internal source URL to the active domain.
+        Shahid4uNetwork.discoverCurrentDomain(force = true, bypassFailureCooldown = true)
+        val activeData = Shahid4uNetwork.resolveUrl(data, mainUrl) ?: data
+        val (watchUrl, downloadUrl) = buildWatchAndDownloadUrls(activeData) ?: return@coroutineScope false
         val jobsByKey = LinkedHashMap<String, ResolvedProviderJob>()
 
         fun registerExternalUrl(extUrl: String, referer: String, qualityHint: Int?) {

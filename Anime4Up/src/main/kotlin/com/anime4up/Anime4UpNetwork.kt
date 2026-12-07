@@ -8,6 +8,7 @@ import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
 import android.view.MotionEvent
+import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.WebSettings
@@ -23,13 +24,22 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONObject
+import org.json.JSONTokener
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import java.net.InetSocketAddress
 import java.net.Proxy
+import java.net.URI
+import java.net.URLEncoder
+import java.nio.charset.StandardCharsets
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
@@ -45,10 +55,24 @@ import kotlin.coroutines.suspendCoroutine
  */
 object Anime4UpNetwork {
     private const val TAG = "Anime4UpNet"
-    private const val PREFS_NAME = "anime4up_net_prefs_v2"
+    private const val PREFS_NAME = "anime4up_net_prefs_v3"
     private const val KEY_CF_COOKIES = "cf_cookies"
     private const val KEY_CF_UA = "cf_ua"
     private const val KEY_WORKING_PROXIES = "working_proxies_pool"
+    private const val KEY_MAIN_ORIGIN = "main_origin"
+    private const val REDIRECT_PORTAL_URL = "https://anime4up.bond/"
+    private const val REDIRECT_PORTAL_ORIGIN = "https://anime4up.bond"
+    private const val REDIRECT_CHECK_INTERVAL_MS = 30 * 60 * 1000L
+    private const val REDIRECT_TIMEOUT_MS = 20_000L
+
+    private data class PostFormResponse(
+        val code: Int,
+        val body: String,
+        val finalUrl: String,
+    )
+
+    private fun safeHostForLog(url: String): String =
+        runCatching { URI(url).host?.takeIf { it.isNotBlank() } }.getOrNull() ?: "<unknown-host>"
 
     const val DEFAULT_UA =
         "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
@@ -78,10 +102,17 @@ object Anime4UpNetwork {
     @Volatile
     private var cachedUa: String = DEFAULT_UA
 
+    @Volatile
+    private var cachedMainOrigin: String? = null
+
+    @Volatile
+    private var lastRedirectCheckAt = 0L
+
     private val workingProxies = CopyOnWriteArrayList<String>()
     private val proxyFailCounts = ConcurrentHashMap<String, Int>()
     private val proxyMutex = Mutex()
     private val cfMutex = Mutex()
+    private val redirectMutex = Mutex()
     private val deadProxies = ConcurrentHashMap.newKeySet<String>()
 
     fun init(context: Context) {
@@ -90,6 +121,10 @@ object Anime4UpNetwork {
             val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             cachedCookies = prefs.getString(KEY_CF_COOKIES, null)
             cachedUa = prefs.getString(KEY_CF_UA, DEFAULT_UA) ?: DEFAULT_UA
+            cachedMainOrigin = Anime4UpSiteUrls.rememberDiscoveredMainOrigin(
+                prefs.getString(KEY_MAIN_ORIGIN, null)
+            )
+            lastRedirectCheckAt = 0L
             val savedPool = prefs.getString(KEY_WORKING_PROXIES, null).orEmpty()
                 .split("|")
                 .map { it.trim() }
@@ -106,7 +141,41 @@ object Anime4UpNetwork {
                 .putString(KEY_CF_COOKIES, cachedCookies)
                 .putString(KEY_CF_UA, cachedUa)
                 .putString(KEY_WORKING_PROXIES, workingProxies.take(6).joinToString("|"))
+                .putString(KEY_MAIN_ORIGIN, cachedMainOrigin)
                 .apply()
+        }
+    }
+
+    /** Resolves the site's current host through its official landing-page link in a hidden WebView. */
+    suspend fun resolveCurrentMainOrigin(force: Boolean = false): String? {
+        val now = SystemClock.elapsedRealtime()
+        if (!force && lastRedirectCheckAt > 0L && now - lastRedirectCheckAt < REDIRECT_CHECK_INTERVAL_MS) {
+            return cachedMainOrigin
+        }
+
+        return redirectMutex.withLock {
+            val checkedAt = SystemClock.elapsedRealtime()
+            if (!force && lastRedirectCheckAt > 0L && checkedAt - lastRedirectCheckAt < REDIRECT_CHECK_INTERVAL_MS) {
+                return@withLock cachedMainOrigin
+            }
+
+            val activity = findActiveActivity() ?: return@withLock cachedMainOrigin
+            val discovered = try {
+                discoverMainOriginWithWebView(activity, cachedUa)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                null
+            }
+            lastRedirectCheckAt = SystemClock.elapsedRealtime()
+
+            val verifiedOrigin = Anime4UpSiteUrls.rememberDiscoveredMainOrigin(discovered)
+            if (verifiedOrigin != null) {
+                cachedMainOrigin = verifiedOrigin
+                savePrefs()
+                Log.i(TAG, "Resolved current Anime4Up host: ${safeHostForLog(verifiedOrigin)}")
+            }
+            cachedMainOrigin
         }
     }
 
@@ -161,6 +230,92 @@ object Anime4UpNetwork {
         val html = fetchHtml(url, referer) ?: return@withContext null
         Jsoup.parse(html, url)
     }
+
+    /**
+     * Submits the site's same-origin A4SL form requests (watch and download server resolution).
+     * The endpoint is restricted to an approved Anime4Up origin, and request fields are never
+     * included in logs because the per-episode media IDs are opaque access handles.
+     */
+    suspend fun postForm(url: String, referer: String, fields: Map<String, String>): String? =
+        withContext(Dispatchers.IO) {
+            val targetOrigin = Anime4UpSiteUrls.originOf(url) ?: return@withContext null
+            if (Anime4UpSiteUrls.originOf(referer) != targetOrigin || fields.isEmpty() || fields.size > 8) {
+                return@withContext null
+            }
+
+            val requestHeaders = mapOf(
+                "Accept" to "application/json",
+                "Content-Type" to "application/x-www-form-urlencoded;charset=UTF-8",
+                "Origin" to targetOrigin,
+                "Sec-Fetch-Dest" to "empty",
+                "Sec-Fetch-Mode" to "cors",
+                "Sec-Fetch-Site" to "same-origin",
+                "Cache-Control" to "no-store",
+            )
+            val encodedBody = fields.entries.joinToString("&") { (name, value) ->
+                "${URLEncoder.encode(name, StandardCharsets.UTF_8.name())}=" +
+                    URLEncoder.encode(value, StandardCharsets.UTF_8.name())
+            }
+            val body = encodedBody.toRequestBody(
+                "application/x-www-form-urlencoded;charset=UTF-8".toMediaType()
+            )
+
+            fun accepted(response: PostFormResponse?): String? {
+                if (response == null || response.code !in 200..299) return null
+                if (isCloudflareChallenge(response.code, response.body)) return null
+                if (response.body.isBlank()) return null
+
+                // Some A4SL download IDs redirect straight to the provider (for example Mega)
+                // instead of returning JSON. Preserve that final URL as the same `play` result
+                // consumed by loadLinks; never log it because providers may include signed tokens.
+                val finalUri = runCatching { URI(response.finalUrl) }.getOrNull()
+                val finalIsAnime4Up = Anime4UpSiteUrls.originOf(response.finalUrl) != null
+                val finalIsHttp = finalUri?.scheme?.let { it in setOf("http", "https") } == true
+                if (!finalIsAnime4Up && finalIsHttp && !finalUri?.host.isNullOrBlank() &&
+                    finalUri?.rawUserInfo == null
+                ) {
+                    val hasPlayField = runCatching {
+                        JSONObject(response.body).optString("play")
+                            .let { it.isNotBlank() && it != "null" }
+                    }.getOrDefault(false)
+                    if (!hasPlayField) {
+                        return runCatching { JSONObject().put("play", response.finalUrl).toString() }.getOrNull()
+                    }
+                }
+                return response.body
+            }
+
+            val direct = directPost(url, body, referer, requestHeaders)
+            accepted(direct)?.let { return@withContext it }
+
+            // Reuse already-verified proxies if the episode page had to be loaded through one.
+            for (proxySpec in workingProxies.toList().take(12)) {
+                val response = proxyPost(url, body, proxySpec, referer, requestHeaders, timeoutSec = 14)
+                accepted(response)?.let {
+                    proxyFailCounts.remove(proxySpec)
+                    return@withContext it
+                }
+            }
+
+            // If the direct POST hit a Cloudflare challenge, let the existing WebView flow refresh
+            // the site's clearance cookie, then repeat the same same-origin request once.
+            if (direct?.code?.let { it in setOf(401, 403, 429, 503) } == true) {
+                cfMutex.withLock {
+                    val activity = findActiveActivity()
+                    if (activity != null) {
+                        val solved = solveCloudflareWithWebView(activity, referer, cachedUa)
+                        if (!solved?.cookies.isNullOrBlank()) {
+                            cachedCookies = solved!!.cookies
+                            if (!solved.userAgent.isNullOrBlank()) cachedUa = solved.userAgent
+                            savePrefs()
+                            accepted(directPost(url, body, referer, requestHeaders))
+                                ?.let { return@withContext it }
+                        }
+                    }
+                }
+            }
+            null
+        }
 
     suspend fun fetchHtml(
         url: String,
@@ -274,7 +429,69 @@ object Anime4UpNetwork {
             }
         } catch (e: Throwable) {
             if (e is CancellationException) throw e
-            Log.d(TAG, "directGet failed for $url: ${e.message}")
+            Log.d(TAG, "directGet failed for ${safeHostForLog(url)} (${e.javaClass.simpleName})")
+            null
+        }
+    }
+
+    private fun directPost(
+        url: String,
+        body: okhttp3.RequestBody,
+        referer: String,
+        extraHeaders: Map<String, String>
+    ): PostFormResponse? {
+        return try {
+            val reqBuilder = Request.Builder().url(url).post(body)
+            buildHeaders(referer, extraHeaders).forEach { (k, v) -> reqBuilder.header(k, v) }
+            val client = app.baseClient.newBuilder()
+                .connectTimeout(12, TimeUnit.SECONDS)
+                .readTimeout(15, TimeUnit.SECONDS)
+                .followRedirects(true)
+                .followSslRedirects(true)
+                .build()
+            client.newCall(reqBuilder.build()).execute().use { res ->
+                PostFormResponse(
+                    code = res.code,
+                    body = res.body?.string().orEmpty(),
+                    finalUrl = res.request.url.toString(),
+                )
+            }
+        } catch (e: Throwable) {
+            if (e is CancellationException) throw e
+            Log.d(TAG, "directPost failed (${e.javaClass.simpleName})")
+            null
+        }
+    }
+
+    private fun proxyPost(
+        url: String,
+        body: okhttp3.RequestBody,
+        proxySpec: String,
+        referer: String,
+        extraHeaders: Map<String, String>,
+        timeoutSec: Long = 10
+    ): PostFormResponse? {
+        val javaProxy = parseProxySpec(proxySpec) ?: return null
+        return try {
+            val client = app.baseClient.newBuilder()
+                .proxy(javaProxy)
+                .connectTimeout(timeoutSec, TimeUnit.SECONDS)
+                .readTimeout(timeoutSec, TimeUnit.SECONDS)
+                .callTimeout(timeoutSec + 4, TimeUnit.SECONDS)
+                .followRedirects(true)
+                .followSslRedirects(true)
+                .build()
+            val reqBuilder = Request.Builder().url(url).post(body)
+            buildHeaders(referer, extraHeaders).forEach { (k, v) -> reqBuilder.header(k, v) }
+            client.newCall(reqBuilder.build()).execute().use { res ->
+                PostFormResponse(
+                    code = res.code,
+                    body = res.body?.string().orEmpty(),
+                    finalUrl = res.request.url.toString(),
+                )
+            }
+        } catch (e: Throwable) {
+            if (e is CancellationException) throw e
             null
         }
     }
@@ -378,7 +595,7 @@ object Anime4UpNetwork {
         val candidates = harvestCandidateProxies()
         if (candidates.isEmpty()) return null
 
-        Log.i(TAG, "Testing ${candidates.size} multi-source proxies for $url")
+        Log.i(TAG, "Testing ${candidates.size} multi-source proxies for ${safeHostForLog(url)}")
         val firstWinner = CompletableDeferred<Pair<String, String>?>()
         val sem = Semaphore(36)
         var resolvedHtml: String? = null
@@ -454,6 +671,171 @@ object Anime4UpNetwork {
             null
         } catch (_: Throwable) {
             null
+        }
+    }
+
+    private fun javascriptString(value: String?): String? {
+        if (value.isNullOrBlank()) return null
+        return runCatching { JSONTokener(value).nextValue() as? String }.getOrNull()
+    }
+
+    private suspend fun discoverMainOriginWithWebView(
+        activity: Activity,
+        initialUa: String
+    ): String? = suspendCancellableCoroutine { continuation ->
+        val mainHandler = Handler(Looper.getMainLooper())
+        mainHandler.post {
+            if (!continuation.isActive) return@post
+            val rootView = runCatching {
+                activity.findViewById<ViewGroup>(android.R.id.content)
+            }.getOrNull()
+            if (rootView == null || activity.isFinishing || activity.isDestroyed) {
+                continuation.resume(null)
+                return@post
+            }
+
+            var finished = false
+            var targetRequested = false
+            var lookupInProgress = false
+            var webView: WebView? = null
+            val handler = Handler(Looper.getMainLooper())
+            val startedAt = SystemClock.elapsedRealtime()
+
+            fun finish(origin: String?) {
+                if (finished) return
+                finished = true
+                handler.removeCallbacksAndMessages(null)
+                webView?.let { view ->
+                    runCatching { view.stopLoading() }
+                    runCatching { rootView.removeView(view) }
+                    runCatching { view.destroy() }
+                }
+                webView = null
+                if (continuation.isActive) continuation.resume(origin)
+            }
+
+            continuation.invokeOnCancellation {
+                mainHandler.post { finish(null) }
+            }
+
+            val view = try {
+                WebView(activity)
+            } catch (_: Throwable) {
+                finish(null)
+                return@post
+            }
+            webView = view
+            view.layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            view.alpha = 0f
+            view.translationX = 10_000f
+            view.translationY = 10_000f
+            view.isFocusable = false
+            view.isFocusableInTouchMode = false
+            view.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+
+            val webViewReady = runCatching {
+                view.settings.apply {
+                    javaScriptEnabled = true
+                    domStorageEnabled = true
+                    useWideViewPort = true
+                    loadWithOverviewMode = true
+                    mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+                    javaScriptCanOpenWindowsAutomatically = false
+                    setSupportMultipleWindows(false)
+                    allowFileAccess = false
+                    allowContentAccess = false
+                    userAgentString = initialUa
+                }
+                val cookieManager = CookieManager.getInstance()
+                cookieManager.setAcceptCookie(true)
+                cookieManager.setAcceptThirdPartyCookies(view, true)
+            }.isSuccess
+            if (!webViewReady) {
+                finish(null)
+                return@post
+            }
+
+            var inspectPortal: ((WebView) -> Unit)? = null
+
+            fun inspectSiteTitle(page: WebView, origin: String) {
+                if (finished) return
+                runCatching {
+                    page.evaluateJavascript("document.title || ''") { result ->
+                        if (finished) return@evaluateJavascript
+                        val title = javascriptString(result).orEmpty().lowercase(Locale.ROOT)
+                        if (title.contains("anime4up") || title.contains("انمي فور اب")) {
+                            finish(origin)
+                        } else if (SystemClock.elapsedRealtime() - startedAt >= REDIRECT_TIMEOUT_MS) {
+                            finish(null)
+                        } else {
+                            handler.postDelayed({ inspectSiteTitle(page, origin) }, 500L)
+                        }
+                    }
+                }.onFailure {
+                    finish(null)
+                }
+            }
+
+            inspectPortal = portal@{ page ->
+                if (finished || targetRequested || lookupInProgress) return@portal
+                lookupInProgress = true
+                runCatching {
+                    page.evaluateJavascript(Anime4UpRedirectResolver.MAIN_LINK_SCRIPT) { result ->
+                        lookupInProgress = false
+                        if (finished) return@evaluateJavascript
+                        val candidate = Anime4UpSiteUrls.mainOriginOf(javascriptString(result))
+                        if (candidate == null || candidate == REDIRECT_PORTAL_ORIGIN) {
+                            if (SystemClock.elapsedRealtime() - startedAt >= REDIRECT_TIMEOUT_MS) {
+                                finish(null)
+                            } else {
+                                handler.postDelayed({ inspectPortal?.invoke(page) }, 500L)
+                            }
+                            return@evaluateJavascript
+                        }
+
+                        targetRequested = true
+                        runCatching { page.loadUrl("$candidate/") }.onFailure { finish(null) }
+                    }
+                }.onFailure {
+                    lookupInProgress = false
+                    finish(null)
+                }
+            }
+
+            val inspectPage: (WebView, String?) -> Unit = pageCheck@{ page, reportedUrl ->
+                if (finished) return@pageCheck
+                val activeUrl = page.url?.takeIf { it.isNotBlank() } ?: reportedUrl
+                val origin = Anime4UpSiteUrls.mainOriginOf(activeUrl)
+                if (origin == null) {
+                    finish(null)
+                } else if (origin == REDIRECT_PORTAL_ORIGIN) {
+                    inspectPortal?.invoke(page)
+                } else {
+                    inspectSiteTitle(page, origin)
+                }
+            }
+
+            view.webViewClient = object : WebViewClient() {
+                override fun onPageStarted(page: WebView?, url: String?, favicon: Bitmap?) {
+                    super.onPageStarted(page, url, favicon)
+                }
+
+                override fun onPageFinished(page: WebView?, url: String?) {
+                    super.onPageFinished(page, url)
+                    if (page != null) inspectPage(page, url)
+                }
+            }
+
+            handler.postDelayed({ finish(null) }, REDIRECT_TIMEOUT_MS)
+            runCatching {
+                rootView.addView(view)
+                view.loadUrl(REDIRECT_PORTAL_URL)
+            }.onFailure {
+                finish(null)
+            }
         }
     }
 
