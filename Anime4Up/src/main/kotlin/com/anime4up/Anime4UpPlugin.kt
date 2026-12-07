@@ -13,6 +13,7 @@ class Anime4UpPlugin : Plugin() {
         // Register custom extractors so CloudStream can also invoke them directly
         registerExtractorAPI(Anime4UpMegaExtractor())
         registerExtractorAPI(Anime4UpMegaMaxExtractor())
+        registerExtractorAPI(Anime4UpFileServeExtractor())
         registerExtractorAPI(Anime4UpShare4MaxExtractor())
         registerExtractorAPI(Anime4UpMediaFireExtractor())
         registerExtractorAPI(Anime4UpVoeExtractor())
