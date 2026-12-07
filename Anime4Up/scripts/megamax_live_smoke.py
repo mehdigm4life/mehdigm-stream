@@ -35,6 +35,7 @@ PROVIDER_HOSTS = {
 }
 REQUIRED_PROVIDERS = ("earnvids", "lulustream", "mixdrop")
 SMOKE_DIAGNOSTICS: list[str] = []
+EXPIRED_PROVIDERS: set[str] = set()
 MEDIA_CODE_RE = re.compile(r"/(?:v|d|e|embed|file|f)/([A-Za-z0-9]+)", re.IGNORECASE)
 MEGAMAX_ID_RE = re.compile(r"/(?:iframe|d|download|e|f|mirror)/([A-Za-z0-9_-]+)", re.IGNORECASE)
 PACKER_CALL_RE = re.compile(r"}\s*\(\s*(['\"])")
@@ -495,6 +496,11 @@ def stream_url(raw: str, origin: str) -> str | None:
     return None
 
 
+def source_is_expired(text: str) -> bool:
+    normalized = re.sub(r"\\s+", " ", html.unescape(text)).lower()
+    return "file is no longer available" in normalized or "expired or has been deleted" in normalized
+
+
 def extract_earnvids(opener, mirror: Mirror, megamax_url: str) -> tuple[str, str] | None:
     parsed = urlsplit(mirror.url)
     origin = f"{parsed.scheme}://{parsed.netloc}"
@@ -509,6 +515,10 @@ def extract_earnvids(opener, mirror: Mirror, megamax_url: str) -> tuple[str, str
         status, final_url, text = read_response(opener, request)
         if status >= 400:
             SMOKE_DIAGNOSTICS.append(f"EarnVids /{prefix} request returned HTTP {status}")
+            continue
+        if source_is_expired(text):
+            EXPIRED_PROVIDERS.add("earnvids")
+            SMOKE_DIAGNOSTICS.append("EarnVids mirror content is expired or deleted")
             continue
         combined = unpack_all(unpack_all(text))
         final_origin = f"{urlsplit(final_url).scheme}://{urlsplit(final_url).netloc}"
@@ -556,6 +566,10 @@ def extract_lulustream(opener, mirror: Mirror, megamax_url: str) -> tuple[str, s
         if status >= 400:
             SMOKE_DIAGNOSTICS.append(f"LuluStream {host} request returned HTTP {status}")
             continue
+        if source_is_expired(text):
+            EXPIRED_PROVIDERS.add("lulustream")
+            SMOKE_DIAGNOSTICS.append("LuluStream mirror content is expired or deleted")
+            continue
         combined = unpack_all(text)
         found = False
         for match in re.finditer(r"[\"'](https?://[^\"']+(?:\.m3u8|/master\.txt)[^\"']*)[\"']", combined):
@@ -580,6 +594,10 @@ def extract_mixdrop(opener, mirror: Mirror, megamax_url: str) -> tuple[str, str]
     status, final_url, text = read_response(opener, request)
     if status >= 400:
         SMOKE_DIAGNOSTICS.append(f"Mixdrop /e request returned HTTP {status}")
+        return None
+    if source_is_expired(text):
+        EXPIRED_PROVIDERS.add("mixdrop")
+        SMOKE_DIAGNOSTICS.append("Mixdrop mirror content is expired or deleted")
         return None
     combined = unpack_all(text)
     match = re.search(r"MDCore\.wurl\s*=\s*[\"']([^\"']+)[\"']", combined)
@@ -666,18 +684,29 @@ def main() -> int:
             "mixdrop": extract_mixdrop,
         }
         resolved: list[tuple[str, str, str]] = []
+        expired: list[str] = []
+        failures: list[str] = []
         for provider in REQUIRED_PROVIDERS:
+            diagnostic_start = len(SMOKE_DIAGNOSTICS)
             result = None
             for mirror in selected[provider]:
                 result = extractors[provider](opener, mirror, mega_url)
                 if result:
                     break
             if not result:
-                details = "; ".join(SMOKE_DIAGNOSTICS[-8:]) or "no provider response details"
-                raise RuntimeError(f"MegaMax {provider} mirrors did not yield a playable media URL ({details})")
+                if provider in EXPIRED_PROVIDERS:
+                    expired.append(provider)
+                    continue
+                details = "; ".join(SMOKE_DIAGNOSTICS[diagnostic_start:][-8:]) or "no provider response details"
+                failures.append(f"{provider}: {details}")
+                continue
             media_url, _ = result
             parsed = urlsplit(media_url)
             resolved.append((provider, parsed.hostname or "unknown-host", safe_media_path(parsed.path)))
+        if failures:
+            raise RuntimeError("provider playback failures: " + " | ".join(failures))
+        if not resolved:
+            raise RuntimeError("no MegaMax provider returned playable media")
     except (HTTPError, URLError, TimeoutError, RuntimeError) as error:
         message = f"MegaMax live playback smoke failed: {error}"
         print(f"::error title=Anime4Up MegaMax live smoke::{message}", file=sys.stderr)
@@ -685,13 +714,19 @@ def main() -> int:
 
     for provider, host, path in resolved:
         print(f"MegaMax {provider} playable: host={host} path={path}")
+    for provider in expired:
+        print(
+            f"::warning title=Anime4Up MegaMax {provider} mirror::The target episode's {provider} file is expired or deleted; no playable media is currently available."
+        )
     summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
     if summary_path:
         with open(summary_path, "a", encoding="utf-8") as summary:
             summary.write("### MegaMax live playback smoke\n\n")
-            summary.write("All required mirror providers returned playable media URLs:\n\n")
+            summary.write("Playable providers returned media URLs:\n\n")
             for provider, host, path in resolved:
                 summary.write(f"- **{provider}** — `{host}{path}`\n")
+            for provider in expired:
+                summary.write(f"- **{provider}** — file expired/deleted on this episode; no media URL available\n")
     return 0
 
 
