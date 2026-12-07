@@ -12,6 +12,7 @@ class TopCinemaPlugin : Plugin() {
         registerExtractorAPI(TCStreamWish())
         registerExtractorAPI(TCDoodstream())
         registerExtractorAPI(TCStreamTape())
+        registerExtractorAPI(TCFireStream())
         registerExtractorAPI(TCUqload())
         registerExtractorAPI(TCVidTube())
         registerExtractorAPI(TCOKStream())
