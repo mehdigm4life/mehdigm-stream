@@ -1,32 +1,133 @@
 package com.anime4up
 
+import android.content.Context
+import android.content.SharedPreferences
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 import java.net.URI
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 
-/** Resolves the site's current and legacy canonical hosts without trusting arbitrary referers. */
+/**
+ * Tracks the current Anime4Up origin from verified site redirects. Fixed bootstrap hosts allow
+ * previously saved episode URLs to keep working; newly discovered hosts are persisted only after
+ * a request anchored to a trusted site origin returns recognizable Anime4Up HTML over HTTPS.
+ */
 internal object Anime4UpSiteUrls {
-    private val siteHosts = setOf(
-        "4j.qmeh2db.shop",
-        "anime4up.com",
-        "animee4up.com",
-        // Older plugin releases stored episode URLs on these Anime4Up mirrors.
-        "w1.anime4up.rest",
-        "ww.anime4up.rest",
-        "www.anime4up.rest",
-        "anime4up.rest",
-    )
+    const val DEFAULT_ORIGIN = "https://4k.qqv2tio.shop"
+    private const val PREFS_NAME = "anime4up_site_origin_v1"
+    private const val KEY_CURRENT_ORIGIN = "current_origin"
 
+    private val validHostname = Regex("""(?i)^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$""")
+    private val bootstrapOrigins = listOf(
+        DEFAULT_ORIGIN,
+        "https://4j.qmeh2db.shop",
+        "https://animee4up.com",
+        "https://anime4up.com",
+        // Older plugin releases stored episode URLs on these Anime4Up mirrors.
+        "https://w1.anime4up.rest",
+        "https://ww.anime4up.rest",
+        "https://www.anime4up.rest",
+        "https://anime4up.rest",
+    )
+    private val bootstrapHosts = bootstrapOrigins.mapNotNull { parseOrigin(it)?.host }.toSet()
+    private val discoveredHosts = ConcurrentHashMap.newKeySet<String>()
+
+    @Volatile
+    private var currentOrigin = DEFAULT_ORIGIN
+
+    @Volatile
+    private var preferences: SharedPreferences? = null
+
+    private data class ParsedOrigin(val scheme: String, val host: String, val origin: String)
+
+    @Synchronized
+    fun init(context: Context) {
+        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        preferences = prefs
+        currentOrigin = DEFAULT_ORIGIN
+        discoveredHosts.clear()
+        val savedOrigin = prefs.getString(KEY_CURRENT_ORIGIN, null) ?: return
+        val parsed = parseOrigin(savedOrigin) ?: return
+        if (parsed.scheme == "https" && parsed.host !in bootstrapHosts) {
+            discoveredHosts.add(parsed.host)
+            currentOrigin = parsed.origin
+        } else if (parsed.scheme == "https") {
+            currentOrigin = parsed.origin
+        }
+    }
+
+    fun currentBaseUrl(): String = currentOrigin
+
+    /** Re-tries known entry points with the same path so any working alias can redirect forward. */
+    fun redirectCandidates(url: String?): List<String> {
+        if (url.isNullOrBlank()) return emptyList()
+        val parsed = parseOrigin(url) ?: return emptyList()
+        if (!isKnownHost(parsed.host)) return emptyList()
+        val uri = runCatching { URI(url) }.getOrNull() ?: return emptyList()
+        val path = uri.rawPath?.takeIf { it.isNotBlank() } ?: "/"
+        val query = uri.rawQuery?.let { "?$it" }.orEmpty()
+        val origins = (listOf(currentOrigin, parsed.origin) + bootstrapOrigins).distinct()
+        return origins.mapNotNull { origin ->
+            val candidate = "$origin$path$query"
+            candidate.takeIf { originOf(it) != null }
+        }
+    }
+
+    /** Returns only secure, trusted Anime4Up origins. */
     fun originOf(url: String?): String? {
+        val parsed = parseOrigin(url) ?: return null
+        if (parsed.scheme != "https") return null
+        return parsed.origin.takeIf { isKnownHost(parsed.host) }
+    }
+
+    /** Rewrites old known Anime4Up links to the latest persisted HTTPS origin. */
+    fun rebaseToCurrent(url: String?): String? {
+        if (url.isNullOrBlank()) return null
+        val uri = runCatching { URI(url) }.getOrNull() ?: return null
+        val parsed = parseOrigin(url) ?: return null
+        if (!isKnownHost(parsed.host)) return null
+        val path = uri.rawPath?.takeIf { it.isNotBlank() } ?: "/"
+        val query = uri.rawQuery?.let { "?$it" }.orEmpty()
+        return "$currentOrigin$path$query"
+    }
+
+    /**
+     * Learns a rotating domain only from an HTTPS request to an already trusted origin whose
+     * final HTTPS response has recognizable Anime4Up page markup.
+     */
+    fun rememberVerifiedPage(requestUrl: String, finalUrl: String, body: String): String? {
+        if (!canTrustVerifiedPage(requestUrl, finalUrl, body)) return null
+        val final = parseOrigin(finalUrl) ?: return null
+        discoveredHosts.add(final.host)
+        currentOrigin = final.origin
+        preferences?.edit()?.putString(KEY_CURRENT_ORIGIN, final.origin)?.apply()
+        return final.origin
+    }
+
+    /** Pure predicate kept separate so redirect trust can be covered by unit tests. */
+    fun canTrustVerifiedPage(requestUrl: String, finalUrl: String, body: String): Boolean {
+        if (!Anime4UpNetwork.hasVerifiedAnime4UpPageSignature(body)) return false
+        val request = parseOrigin(requestUrl) ?: return false
+        val final = parseOrigin(finalUrl) ?: return false
+        if (request.scheme != "https" || final.scheme != "https") return false
+        // The request must begin at a trusted site origin; a trusted referer or an arbitrary
+        // response host alone must never be enough to enroll a new domain.
+        return isKnownHost(request.host)
+    }
+
+    private fun isKnownHost(host: String): Boolean =
+        host in bootstrapHosts || discoveredHosts.contains(host)
+
+    private fun parseOrigin(url: String?): ParsedOrigin? {
         if (url.isNullOrBlank()) return null
         val uri = runCatching { URI(url) }.getOrNull() ?: return null
         val host = uri.host?.lowercase(Locale.ROOT) ?: return null
-        if (host !in siteHosts || uri.rawUserInfo != null) return null
+        if (!validHostname.matches(host) || uri.rawUserInfo != null) return null
         val scheme = uri.scheme?.lowercase(Locale.ROOT)?.takeIf { it == "http" || it == "https" } ?: return null
         val expectedPort = if (scheme == "https") 443 else 80
         if (uri.port != -1 && uri.port != expectedPort) return null
-        return "$scheme://$host"
+        return ParsedOrigin(scheme, host, "$scheme://$host")
     }
 }
 

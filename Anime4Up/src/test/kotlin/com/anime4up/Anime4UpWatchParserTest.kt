@@ -2,6 +2,7 @@ package com.anime4up
 
 import org.jsoup.Jsoup
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -137,14 +138,70 @@ class Anime4UpWatchParserTest {
     }
 
     @Test
-    fun recognizesOnlyKnownAnime4UpOrigins() {
+    fun recognizesCurrentAndLegacyAnime4UpOrigins() {
         assertEquals("https://animee4up.com", Anime4UpSiteUrls.originOf(episodeUrl))
         assertEquals("https://4j.qmeh2db.shop", Anime4UpSiteUrls.originOf("https://4j.qmeh2db.shop/episode/example/"))
         assertEquals("https://w1.anime4up.rest", Anime4UpSiteUrls.originOf("https://w1.anime4up.rest/episode/example/"))
+        assertEquals("https://4k.qqv2tio.shop", Anime4UpSiteUrls.originOf("https://4k.qqv2tio.shop/episode/example/"))
+        assertEquals(
+            "https://4k.qqv2tio.shop/episode/example/?watch=1",
+            Anime4UpSiteUrls.rebaseToCurrent("https://animee4up.com/episode/example/?watch=1")
+        )
+        assertEquals(
+            "https://4k.qqv2tio.shop/episode/example/",
+            Anime4UpSiteUrls.rebaseToCurrent("http://animee4up.com/episode/example/")
+        )
+        val redirectCandidates = Anime4UpSiteUrls.redirectCandidates("https://animee4up.com/episode/example/")
+        assertTrue(redirectCandidates.isNotEmpty())
+        assertTrue(redirectCandidates.all { it.startsWith("https://") })
+        assertTrue(redirectCandidates.any { it.startsWith("https://4k.qqv2tio.shop/") })
+        assertTrue(Anime4UpSiteUrls.redirectCandidates("https://unrelated.example/episode/").isEmpty())
+        assertNull(Anime4UpSiteUrls.originOf("http://4k.qqv2tio.shop/episode/example/"))
         assertNull(Anime4UpSiteUrls.originOf("https://unrelated.example/episode/example/"))
         assertNull(Anime4UpSiteUrls.originOf("https://4j.qmeh2db.shop.attacker.example/episode/example/"))
         assertNull(Anime4UpSiteUrls.originOf("https://4j.qmeh2db.shop:8443/episode/example/"))
         assertNull(Anime4UpSiteUrls.originOf("https://user@4j.qmeh2db.shop/episode/example/"))
+    }
+
+    @Test
+    fun acceptsAFutureHostOnlyWhenItIsReachedFromAVerifiedAnime4UpOrigin() {
+        val siteHtml = "<html><title>Anime4Up</title><body>${"x".repeat(900)}</body></html>"
+
+        assertTrue(
+            Anime4UpSiteUrls.canTrustVerifiedPage(
+                "https://4k.qqv2tio.shop/episode/example/",
+                "https://4x.future-anime-domain.shop/episode/example/",
+                siteHtml,
+            )
+        )
+        assertFalse(
+            Anime4UpSiteUrls.canTrustVerifiedPage(
+                "https://attacker.example/episode/example/",
+                "https://unrelated.example/episode/example/",
+                siteHtml,
+            )
+        )
+        assertFalse(
+            Anime4UpSiteUrls.canTrustVerifiedPage(
+                "https://attacker.example/episode/example/",
+                "https://4k.qqv2tio.shop/episode/example/",
+                siteHtml,
+            )
+        )
+        assertFalse(
+            Anime4UpSiteUrls.canTrustVerifiedPage(
+                "https://4k.qqv2tio.shop/episode/example/",
+                "http://4x.future-anime-domain.shop/episode/example/",
+                siteHtml,
+            )
+        )
+        assertFalse(
+            Anime4UpSiteUrls.canTrustVerifiedPage(
+                "https://4k.qqv2tio.shop/episode/example/",
+                "https://4x.future-anime-domain.shop/episode/example/",
+                "<html><title>unrelated</title>${"x".repeat(900)}</html>",
+            )
+        )
     }
 
     @Test

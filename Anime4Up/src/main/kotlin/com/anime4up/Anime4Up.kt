@@ -9,6 +9,7 @@ import com.lagradost.cloudstream3.LoadResponse
 import com.lagradost.cloudstream3.LoadResponse.Companion.addMalId
 import com.lagradost.cloudstream3.LoadResponse.Companion.addTrailer
 import com.lagradost.cloudstream3.MainAPI
+import com.lagradost.cloudstream3.MainPageData
 import com.lagradost.cloudstream3.MainPageRequest
 import com.lagradost.cloudstream3.SearchResponse
 import com.lagradost.cloudstream3.ShowStatus
@@ -36,7 +37,7 @@ import java.net.URLEncoder
 import java.util.concurrent.ConcurrentHashMap
 
 class Anime4Up : MainAPI() {
-    override var mainUrl = "https://animee4up.com"
+    override var mainUrl = Anime4UpSiteUrls.currentBaseUrl()
     override var name = "انمي فور اب (Anime4Up)"
     override val hasMainPage = true
     override var lang = "ar"
@@ -72,17 +73,39 @@ class Anime4Up : MainAPI() {
             runCatching { URLDecoder.decode(url, "UTF-8") }.getOrDefault(url)
     }
 
-    override val mainPage = mainPageOf(
-        "$mainUrl/home8/" to "الرئيسية",
-        "$mainUrl/episode" to "أحدث الحلقات المضافة",
-        "$mainUrl/%d9%82%d8%a7%d8%a6%d9%85%d8%a9-%d8%a7%d9%84%d8%a7%d9%86%d9%85%d9%8a" to "قائمة الأنمي",
-        "$mainUrl/anime-category/%d8%a7%d9%84%d8%a3%d9%86%d9%85%d9%8a-%d8%a7%d9%84%d9%85%d8%aa%d8%b1%d8%ac%d9%85" to "الأنمي المترجم",
-        "$mainUrl/anime-category/%d8%a7%d9%84%d8%a7%d9%86%d9%85%d9%8a-%d8%a7%d9%84%d9%85%d8%af%d8%a8%d9%84%d8%ac" to "الأنمي المدبلج",
-        "$mainUrl/anime-type/movie-3" to "أفلام الأنمي",
-        "$mainUrl/anime-type/tv2" to "مسلسلات أنمي (TV)",
-        "$mainUrl/anime-type/ona1" to "أنميات ONA",
-        "$mainUrl/anime-type/ova1" to "حلقات خاصة وأوفا (OVA)"
-    )
+    private fun refreshMainUrl() {
+        mainUrl = Anime4UpSiteUrls.currentBaseUrl()
+    }
+
+    private suspend fun fetchSiteDocument(url: String, referer: String? = null): Document? {
+        val candidates = Anime4UpSiteUrls.redirectCandidates(url)
+        if (candidates.isEmpty()) return null
+        for (candidate in candidates) {
+            val candidateOrigin = Anime4UpSiteUrls.originOf(candidate)
+            val candidateReferer = referer?.takeIf { Anime4UpSiteUrls.originOf(it) == candidateOrigin }
+                ?: "${candidateOrigin ?: mainUrl}/"
+            val document = Anime4UpNetwork.fetchDocument(candidate, referer = candidateReferer) ?: continue
+            refreshMainUrl()
+            return document
+        }
+        return null
+    }
+
+    override val mainPage: List<MainPageData>
+        get() {
+            mainUrl = Anime4UpSiteUrls.currentBaseUrl()
+            return mainPageOf(
+                "$mainUrl/home8/" to "الرئيسية",
+                "$mainUrl/episode" to "أحدث الحلقات المضافة",
+                "$mainUrl/%d9%82%d8%a7%d8%a6%d9%85%d8%a9-%d8%a7%d9%84%d8%A7%d9%86%d9%85%d9%8a" to "قائمة الأنمي",
+                "$mainUrl/anime-category/%d8%a7%d9%84%d8%A7%d9%86%d9%85%d9%8a-%d8%A7%d9%84%D9%85%d8%aa%d8%B1%d8%ac%d9%85" to "الأنمي المترجم",
+                "$mainUrl/anime-category/%d8%a7%d9%84%D8%A7%d9%86%d9%85%d9%8a-%d8%A7%d9%84%D9%85%D8%AF%d8%A8%d9%84%d8%AC" to "الأنمي المدبلج",
+                "$mainUrl/anime-type/movie-3" to "أفلام الأنمي",
+                "$mainUrl/anime-type/tv2" to "مسلسلات أنمي (TV)",
+                "$mainUrl/anime-type/ona1" to "أنميات ONA",
+                "$mainUrl/anime-type/ova1" to "حلقات خاصة وأوفا (OVA)"
+            )
+        }
 
     // =========================================================================
     // Helpers
@@ -180,14 +203,16 @@ class Anime4Up : MainAPI() {
     // =========================================================================
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
-        val base = request.data.trimEnd('/')
+        refreshMainUrl()
+        val requestedUrl = Anime4UpSiteUrls.rebaseToCurrent(request.data) ?: request.data
+        val base = requestedUrl.trimEnd('/')
 
         // Multi-widget dashboard (/home8/) — single non-paginated landing view
         if (base.endsWith("/home8")) {
             if (page > 1) return newHomePageResponse(emptyList(), hasNext = false)
-            val doc = Anime4UpNetwork.fetchDocument("$base/", referer = "$mainUrl/")
-                ?: Anime4UpNetwork.fetchDocument("$mainUrl/", referer = "$mainUrl/")
+            val doc = fetchSiteDocument("$base/", referer = "$mainUrl/")
                 ?: return newHomePageResponse(emptyList(), hasNext = false)
+            refreshMainUrl()
 
             val homeLists = ArrayList<HomePageList>()
             for (widget in doc.select("div.main-widget")) {
@@ -210,7 +235,7 @@ class Anime4Up : MainAPI() {
 
         // Standard paginated listing (/episode, /قائمة-الانمي, /anime-category/..., /anime-type/...)
         val pageUrl = if (page <= 1) "$base/" else "$base/page/$page/"
-        val doc = Anime4UpNetwork.fetchDocument(pageUrl, referer = "$mainUrl/")
+        val doc = fetchSiteDocument(pageUrl, referer = "$mainUrl/")
             ?: return newHomePageResponse(request.name, emptyList(), hasNext = false)
 
         val cards = doc.select(
@@ -243,17 +268,21 @@ class Anime4Up : MainAPI() {
         val trimmed = query.trim()
         if (trimmed.isEmpty()) return emptyList()
         val encoded = URLEncoder.encode(trimmed, "UTF-8")
+        refreshMainUrl()
 
-        val searchUrls = listOf(
-            "$mainUrl/?search_param=animes&s=$encoded",
-            "$mainUrl/?s=$encoded"
+        val searchPaths = listOf(
+            "/?search_param=animes&s=$encoded",
+            "/?s=$encoded"
         )
 
         val seen = LinkedHashSet<String>()
         val results = ArrayList<SearchResponse>()
 
-        for (sUrl in searchUrls) {
-            val doc = Anime4UpNetwork.fetchDocument(sUrl, referer = "$mainUrl/") ?: continue
+        for (searchPath in searchPaths) {
+            refreshMainUrl()
+            val base = mainUrl.trimEnd('/')
+            val sUrl = "$base$searchPath"
+            val doc = fetchSiteDocument(sUrl, referer = "$base/") ?: continue
             val cards = doc.select(
                 "div.anime-grid div.anime-card-container, " +
                     "div.page-content-container div.anime-card-container, " +
@@ -276,9 +305,11 @@ class Anime4Up : MainAPI() {
     // =========================================================================
 
     override suspend fun load(url: String): LoadResponse? {
-        var targetUrl = url.trim()
+        refreshMainUrl()
+        var targetUrl = Anime4UpSiteUrls.rebaseToCurrent(url.trim()) ?: url.trim()
         var initialEpisodeDoc: Document? = null
-        var doc = Anime4UpNetwork.fetchDocument(targetUrl, referer = "$mainUrl/") ?: return null
+        var doc = fetchSiteDocument(targetUrl, referer = "$mainUrl/") ?: return null
+        targetUrl = doc.location().takeIf { it.isNotBlank() } ?: targetUrl
 
         // If user opened an /episode/.../ URL directly, follow parent link to the full /anime/.../ page
         if (targetUrl.contains("/episode/")) {
@@ -288,9 +319,9 @@ class Anime4Up : MainAPI() {
             )?.attr("href")?.let { fixUrlNull(it) }
 
             if (!parentAnimeUrl.isNullOrBlank()) {
-                val animeDoc = Anime4UpNetwork.fetchDocument(parentAnimeUrl, referer = targetUrl)
+                val animeDoc = fetchSiteDocument(parentAnimeUrl, referer = targetUrl)
                 if (animeDoc != null) {
-                    targetUrl = parentAnimeUrl
+                    targetUrl = animeDoc.location().takeIf { it.isNotBlank() } ?: parentAnimeUrl
                     doc = animeDoc
                 }
             }
@@ -440,7 +471,7 @@ class Anime4Up : MainAPI() {
             val epDoc = if (initialEpisodeDoc != null && canonicalEpisodeKey(url) == canonicalEpisodeKey(firstEpUrl)) {
                 initialEpisodeDoc
             } else {
-                Anime4UpNetwork.fetchDocument(firstEpUrl, referer = targetUrl)
+                fetchSiteDocument(firstEpUrl, referer = targetUrl)
             }
 
             if (epDoc != null) {
@@ -469,7 +500,7 @@ class Anime4Up : MainAPI() {
                 (2..safeMaxPage).map { p ->
                     async {
                         sem.withPermit {
-                            Anime4UpNetwork.fetchDocument("$baseAnimeUrl/page/$p/", referer = targetUrl)
+                            fetchSiteDocument("$baseAnimeUrl/page/$p/", referer = targetUrl)
                         }
                     }
                 }.awaitAll()
@@ -537,10 +568,13 @@ class Anime4Up : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
-        // Episode links are served from the site's canonical host after the new mirror redirects.
-        // Require a known Anime4Up origin so the same-origin A4SL POST cannot be sent elsewhere.
-        val episodeOrigin = Anime4UpSiteUrls.originOf(data) ?: return false
-        val doc = Anime4UpNetwork.fetchDocument(data, referer = "$episodeOrigin/") ?: return false
+        // Rebase saved episode URLs to the latest verified domain. The response URL may change
+        // again through an HTTP redirect; fetchDocument validates and remembers that final origin.
+        refreshMainUrl()
+        val requestedEpisodeUrl = Anime4UpSiteUrls.rebaseToCurrent(data) ?: data
+        val doc = fetchSiteDocument(requestedEpisodeUrl, referer = "$mainUrl/") ?: return false
+        val episodeUrl = doc.location().takeIf { it.isNotBlank() } ?: requestedEpisodeUrl
+        if (Anime4UpSiteUrls.originOf(episodeUrl) == null) return false
 
         val candidateMap = LinkedHashMap<String, CandidateServer>()
 
@@ -572,7 +606,7 @@ class Anime4Up : MainAPI() {
         }
 
         // Parse both legacy URL-based markup and current server/player containers.
-        Anime4UpWatchParser.extract(doc, data).forEach { candidate ->
+        Anime4UpWatchParser.extract(doc, episodeUrl).forEach { candidate ->
             registerCandidate(
                 candidate.url,
                 candidate.serverName,
@@ -583,7 +617,7 @@ class Anime4Up : MainAPI() {
 
         // The current theme stores SHA-256-looking opaque IDs in data-watch and
         // data-a4sl-download. Resolve each one through the page's same-origin A4SL API.
-        val mediaEndpoint = Anime4UpWatchParser.mediaEndpoint(data)
+        val mediaEndpoint = Anime4UpWatchParser.mediaEndpoint(episodeUrl)
         val mediaRequests = Anime4UpWatchParser.extractMediaRequests(doc)
         if (mediaEndpoint != null && mediaRequests.isNotEmpty()) {
             val requestSemaphore = Semaphore(3)
@@ -593,7 +627,7 @@ class Anime4Up : MainAPI() {
                         requestSemaphore.withPermit {
                             val response = Anime4UpNetwork.postForm(
                                 url = mediaEndpoint,
-                                referer = data,
+                                referer = episodeUrl,
                                 fields = mapOf(
                                     "ep" to mediaRequest.episodeId,
                                     "kind" to mediaRequest.kind,
@@ -604,7 +638,7 @@ class Anime4Up : MainAPI() {
                             val rawPlayUrl = runCatching {
                                 JSONObject(response).optString("play").takeIf { it.isNotBlank() && it != "null" }
                             }.getOrNull() ?: return@withPermit null
-                            val playUrl = Anime4UpWatchParser.normalizeMediaTarget(rawPlayUrl, data)
+                            val playUrl = Anime4UpWatchParser.normalizeMediaTarget(rawPlayUrl, episodeUrl)
                                 ?: return@withPermit null
                             mediaRequest to playUrl
                         }
@@ -718,7 +752,7 @@ class Anime4Up : MainAPI() {
                     sem.withPermit {
                         Anime4UpExtractorSuite.resolve(
                             rawUrl = item.url,
-                            referer = data,
+                            referer = episodeUrl,
                             qualityHint = item.qualityHint,
                             serverHint = item.serverName,
                             subtitleCallback = dedupSubCallback,

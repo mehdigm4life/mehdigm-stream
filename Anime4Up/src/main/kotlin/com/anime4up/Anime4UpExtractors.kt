@@ -2218,9 +2218,9 @@ open class Anime4UpVnxPlayerExtractor : ExtractorApi() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ) {
-        // The supplied mirror currently redirects to `animee4up.com`; retain that exact host
-        // for the player path, Origin, and Referer instead of falling back to the mirror.
-        val siteOrigin = Anime4UpSiteUrls.originOf(referer) ?: "https://animee4up.com"
+        // Use the episode's verified final origin after redirects; fall back to the persisted
+        // canonical origin when the extractor is called without an Anime4Up referer.
+        val siteOrigin = Anime4UpSiteUrls.originOf(referer) ?: Anime4UpSiteUrls.currentBaseUrl()
         val episodeReferer = referer?.takeIf { it.startsWith("http") } ?: "$siteOrigin/"
 
         // Rewrite `4x.c1oiijc.shop/Anime4up-S1/...` or `Anime4up-S2/...` directly onto
@@ -2576,7 +2576,8 @@ open class Anime4UpVnxPlayerExtractor : ExtractorApi() {
 
 class Anime4UpVnxDirectExtractor : Anime4UpVnxPlayerExtractor() {
     override val name = "Anime4Up Direct"
-    override val mainUrl = "https://animee4up.com"
+    override val mainUrl: String
+        get() = Anime4UpSiteUrls.currentBaseUrl()
 }
 
 class Anime4UpFourSharedExtractor : ExtractorApi() {
