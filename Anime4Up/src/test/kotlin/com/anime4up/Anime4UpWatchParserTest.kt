@@ -151,11 +151,17 @@ class Anime4UpWatchParserTest {
             "https://4k.qqv2tio.shop/episode/example/",
             Anime4UpSiteUrls.rebaseToCurrent("http://animee4up.com/episode/example/")
         )
-        val redirectCandidates = Anime4UpSiteUrls.redirectCandidates("https://animee4up.com/episode/example/")
-        assertTrue(redirectCandidates.isNotEmpty())
-        assertTrue(redirectCandidates.all { it.startsWith("https://") })
-        assertTrue(redirectCandidates.any { it.startsWith("https://4k.qqv2tio.shop/") })
-        assertTrue(Anime4UpSiteUrls.redirectCandidates("https://unrelated.example/episode/").isEmpty())
+        assertEquals(
+            "https://4k.qqv2tio.shop/episode/example/",
+            Anime4UpSiteUrls.rebaseToCurrent("https://4j.qmeh2db.shop/episode/example/")
+        )
+        assertEquals(
+            "https://4k.qqv2tio.shop/episode/example/",
+            Anime4UpSiteUrls.rebaseToCurrent("https://anime4up.bond/episode/example/")
+        )
+        assertEquals("https://anime4up.bond", Anime4UpSiteUrls.originOf("https://anime4up.bond/"))
+        assertNull(Anime4UpSiteUrls.rebaseToCurrent("https://4d.olu6ivg.shop/wp-content/uploads/image.png"))
+        assertNull(Anime4UpSiteUrls.originOf("https://4d.olu6ivg.shop/wp-content/uploads/image.png"))
         assertNull(Anime4UpSiteUrls.originOf("http://4k.qqv2tio.shop/episode/example/"))
         assertNull(Anime4UpSiteUrls.originOf("https://unrelated.example/episode/example/"))
         assertNull(Anime4UpSiteUrls.originOf("https://4j.qmeh2db.shop.attacker.example/episode/example/"))
@@ -167,6 +173,15 @@ class Anime4UpWatchParserTest {
     fun acceptsAFutureHostOnlyWhenItIsReachedFromAVerifiedAnime4UpOrigin() {
         val siteHtml = "<html><title>Anime4Up</title><body>${"x".repeat(900)}</body></html>"
 
+        // The HAR's second asset redirect hop is animee4up.com -> 4k; a page response
+        // may enroll the same final origin only when its HTTPS HTML is valid Anime4Up markup.
+        assertTrue(
+            Anime4UpSiteUrls.canTrustVerifiedPage(
+                "https://animee4up.com/episode/example/",
+                "https://4k.qqv2tio.shop/episode/example/",
+                siteHtml,
+            )
+        )
         assertTrue(
             Anime4UpSiteUrls.canTrustVerifiedPage(
                 "https://4k.qqv2tio.shop/episode/example/",
