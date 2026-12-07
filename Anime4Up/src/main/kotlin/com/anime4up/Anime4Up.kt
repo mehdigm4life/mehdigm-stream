@@ -537,7 +537,10 @@ class Anime4Up : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
-        val doc = Anime4UpNetwork.fetchDocument(data, referer = "$mainUrl/") ?: return false
+        // Episode links are served from the site's canonical host after the new mirror redirects.
+        // Use the episode's own trusted site origin rather than always sending the old mirror as Referer.
+        val episodeOrigin = Anime4UpSiteUrls.originOf(data) ?: mainUrl
+        val doc = Anime4UpNetwork.fetchDocument(data, referer = "$episodeOrigin/") ?: return false
 
         val candidateMap = LinkedHashMap<String, CandidateServer>()
 
@@ -566,6 +569,16 @@ class Anime4Up : MainAPI() {
                     priority = minOf(existing.priority, priority)
                 )
             }
+        }
+
+        // Parse both legacy data-watch entries and the site's current server/player markup.
+        Anime4UpWatchParser.extract(doc, data).forEach { candidate ->
+            registerCandidate(
+                candidate.url,
+                candidate.serverName,
+                candidate.qualityHint,
+                candidate.priority
+            )
         }
 
         // 1. Watch Servers (`ul#episode-servers li[data-watch]`)

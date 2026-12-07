@@ -2112,12 +2112,9 @@ open class Anime4UpVnxPlayerExtractor : ExtractorApi() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ) {
-        val siteOrigin = referer?.let { Anime4UpExtractorUtils.originOf(it) }
-            ?.takeIf {
-                it.contains("anime4up", ignoreCase = true) ||
-                    it.substringAfter("://", "").equals("4j.qmeh2db.shop", ignoreCase = true)
-            }
-            ?: "https://4j.qmeh2db.shop"
+        // The supplied mirror currently redirects to `animee4up.com`; retain that exact host
+        // for the player path, Origin, and Referer instead of falling back to the mirror.
+        val siteOrigin = Anime4UpSiteUrls.originOf(referer) ?: "https://4j.qmeh2db.shop"
         val episodeReferer = referer?.takeIf { it.startsWith("http") } ?: "$siteOrigin/"
 
         // Rewrite `4x.c1oiijc.shop/Anime4up-S1/...` or `Anime4up-S2/...` directly onto
