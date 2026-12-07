@@ -30,6 +30,34 @@ class Shahid4uNetworkTest {
     }
 
     @Test
+    fun normalizesOnlyVerifiedShahid4uRedirectTargets() {
+        assertEquals(
+            "https://www.shaeed4u.net",
+            Shahid4uNetwork.normalizeShahid4uDomainUrl("http://www.shaeed4u.net/catalog")
+        )
+        assertNull(Shahid4uNetwork.normalizeShahid4uDomainUrl("https://shiid4u.info.attacker.example/"))
+        assertNull(Shahid4uNetwork.normalizeShahid4uDomainUrl("https://attacker.example/"))
+        assertNull(Shahid4uNetwork.normalizeShahid4uDomainUrl("javascript:alert(1)"))
+    }
+
+    @Test
+    fun rebasesSiteRoutesToTheNewDomainAndPreservesTheirPathAndQuery() {
+        assertEquals(
+            "https://shahied-4u.net/watch/a-title?season=2",
+            Shahid4uNetwork.rebaseShahid4uUrl(
+                "https://shiid4u.info/watch/a-title?season=2",
+                "https://shahied-4u.net/"
+            )
+        )
+        assertNull(
+            Shahid4uNetwork.rebaseShahid4uUrl(
+                "https://attacker.example/watch/a-title",
+                "https://shahied-4u.net/"
+            )
+        )
+    }
+
+    @Test
     fun extractsVisibleExternalIframeAndResolvesProtocolRelativeUrl() {
         val html = """
             <html><body><iframe src="//voe.sx/e/sample"></iframe></body></html>
