@@ -30,7 +30,7 @@ MEGAMAX_HOSTS = {"megamax.me", "www.megamax.me", "share4max.com", "www.share4max
 MEGAMAX_ORIGINS = ("https://megamax.me", "https://share4max.com")
 PROVIDER_HOSTS = {
     "earnvids": ("morencius.", "earnvids", "movearnpre.", "dintezuvio.", "dingtezuni.", "minochinos."),
-    "lulustream": ("lulustream", "luluvdo"),
+    "lulustream": ("lulustream", "luluvdo", "luluvido", "luluvids", "lulust."),
     "mixdrop": ("mixdrop.", "mxdrop.", "m1xdrop."),
 }
 REQUIRED_PROVIDERS = ("earnvids", "lulustream", "mixdrop")
@@ -124,6 +124,8 @@ def read_response(opener, request: Request, timeout: int = 30) -> tuple[int, str
     except HTTPError as error:
         body = error.read(1024 * 1024).decode("utf-8", errors="replace")
         return error.code, error.geturl(), body
+    except (URLError, TimeoutError):
+        return 0, request.full_url, ""
 
 
 def post_a4sl_play(opener, episode_url: str, episode_id: str, media_id: str) -> str | None:
@@ -513,6 +515,9 @@ def extract_earnvids(opener, mirror: Mirror, megamax_url: str) -> tuple[str, str
         embed_url = f"{origin}/{prefix}/{quote(code)}"
         request = Request(embed_url, headers={"User-Agent": USER_AGENT, "Referer": megamax_url})
         status, final_url, text = read_response(opener, request)
+        if status <= 0:
+            SMOKE_DIAGNOSTICS.append(f"EarnVids /{prefix} host was unreachable")
+            continue
         if status >= 400:
             SMOKE_DIAGNOSTICS.append(f"EarnVids /{prefix} request returned HTTP {status}")
             continue
@@ -559,10 +564,13 @@ def extract_lulustream(opener, mirror: Mirror, megamax_url: str) -> tuple[str, s
         SMOKE_DIAGNOSTICS.append("LuluStream mirror URL had no supported media code")
         return None
     _, code = code_info
-    for host in ("luluvdo.com", "lulustream.com"):
+    for host in ("luluvido.com", "luluvids.com", "luluvdo.com", "lulustream.com", "lulust.com"):
         embed_url = f"https://{host}/e/{quote(code)}"
         request = Request(embed_url, headers={"User-Agent": USER_AGENT, "Referer": megamax_url})
         status, final_url, text = read_response(opener, request)
+        if status <= 0:
+            SMOKE_DIAGNOSTICS.append(f"LuluStream {host} host was unreachable")
+            continue
         if status >= 400:
             SMOKE_DIAGNOSTICS.append(f"LuluStream {host} request returned HTTP {status}")
             continue
@@ -592,6 +600,9 @@ def extract_mixdrop(opener, mirror: Mirror, megamax_url: str) -> tuple[str, str]
     embed_url = f"{origin}/e/{quote(code)}"
     request = Request(embed_url, headers={"User-Agent": USER_AGENT, "Referer": megamax_url})
     status, final_url, text = read_response(opener, request)
+    if status <= 0:
+        SMOKE_DIAGNOSTICS.append("Mixdrop host was unreachable")
+        return None
     if status >= 400:
         SMOKE_DIAGNOSTICS.append(f"Mixdrop /e request returned HTTP {status}")
         return None

@@ -100,6 +100,8 @@ class Anime4UpMegaServerTest {
         assertTrue(Anime4UpExtractorSuite.isEarnVidsProvider("morencius.com", null))
         assertTrue(Anime4UpExtractorSuite.isLuluStreamProvider("mirror.example", "LuluStream"))
         assertTrue(Anime4UpExtractorSuite.isLuluStreamProvider("luluvdo.com", null))
+        assertTrue(Anime4UpExtractorSuite.isLuluStreamProvider("luluvido.com", null))
+        assertTrue(Anime4UpExtractorSuite.isLuluStreamProvider("lulust.com", null))
         assertTrue(Anime4UpExtractorSuite.isMixdropProvider("mirror.example", "Mixdrop"))
         assertTrue(Anime4UpExtractorSuite.isMixdropProvider("mxdrop.click", null))
         assertFalse(Anime4UpExtractorSuite.SKIP_HOSTS.any { "morencius.com".contains(it) })

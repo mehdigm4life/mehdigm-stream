@@ -216,7 +216,9 @@ object Anime4UpExtractorSuite {
     internal fun isLuluStreamProvider(host: String, serverHint: String?): Boolean {
         val normalizedHost = host.lowercase()
         val hint = serverHint?.lowercase()?.trim().orEmpty()
-        return normalizedHost.contains("lulustream") || normalizedHost.contains("luluvdo") || hint.contains("lulu")
+        return normalizedHost.contains("lulustream") || normalizedHost.contains("luluvdo") ||
+            normalizedHost.contains("luluvido") || normalizedHost.contains("luluvids") ||
+            normalizedHost.contains("lulust.") || hint.contains("lulu")
     }
 
     internal fun isMixdropProvider(host: String, serverHint: String?): Boolean {
@@ -1921,7 +1923,7 @@ open class Anime4UpByseExtractor : ExtractorApi() {
 
 class Anime4UpLuluStreamExtractor : ExtractorApi() {
     override val name = "LuluStream"
-    override val mainUrl = "https://lulustream.com"
+    override val mainUrl = "https://luluvido.com"
     override val requiresReferer = true
 
     override suspend fun getUrl(
@@ -1945,7 +1947,7 @@ class Anime4UpLuluStreamExtractor : ExtractorApi() {
             .removeSuffix(".html")
         if (code.isBlank()) return
         val qVal = Anime4UpExtractorUtils.parseQualityValue(qualityHint)
-        for (host in listOf("luluvdo.com", "lulustream.com")) {
+        for (host in listOf("luluvido.com", "luluvids.com", "luluvdo.com", "lulustream.com", "lulust.com")) {
             val embedUrl = "https://$host/e/$code"
             val html = runCatching {
                 app.get(
