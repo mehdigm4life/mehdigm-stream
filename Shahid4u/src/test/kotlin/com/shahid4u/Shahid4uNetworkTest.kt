@@ -58,6 +58,40 @@ class Shahid4uNetworkTest {
     }
 
     @Test
+    fun canonicalizesOldAbsoluteWatchAndDownloadSourcesToTheActiveDomain() {
+        val activeDomain = "https://shahied-4u.net"
+        assertEquals(
+            "https://shahied-4u.net/watch/episode-1",
+            Shahid4uNetwork.canonicalizeInternalUrl("https://shiid4u.info/watch/episode-1", activeDomain)
+        )
+        assertEquals(
+            "https://shahied-4u.net/m/resolve-hash?quality=1080",
+            Shahid4uNetwork.canonicalizeInternalUrl(
+                "https://shaeed4u.net/m/resolve-hash?quality=1080",
+                activeDomain
+            )
+        )
+        assertEquals(
+            "https://shahied-4u.net/ajax/watch/resolve",
+            Shahid4uNetwork.canonicalizeInternalUrl(
+                "https://shiid4u.info/ajax/watch/resolve",
+                activeDomain
+            )
+        )
+        assertEquals(
+            "https://cdn.example/video.m3u8",
+            Shahid4uNetwork.canonicalizeInternalUrl("https://cdn.example/video.m3u8", activeDomain)
+        )
+        assertEquals(
+            "https://cdn.shiid4u.info/images/poster.jpg",
+            Shahid4uNetwork.canonicalizeInternalUrl(
+                "https://cdn.shiid4u.info/images/poster.jpg",
+                activeDomain
+            )
+        )
+    }
+
+    @Test
     fun extractsVisibleExternalIframeAndResolvesProtocolRelativeUrl() {
         val html = """
             <html><body><iframe src="//voe.sx/e/sample"></iframe></body></html>
