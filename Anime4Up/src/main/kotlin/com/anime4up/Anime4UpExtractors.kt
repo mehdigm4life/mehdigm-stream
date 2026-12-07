@@ -216,7 +216,7 @@ object Anime4UpExtractorSuite {
         // Deduplicate VOE /e/ID and /ID
         Regex("""voe\.sx/(?:e/)?([A-Za-z0-9]{8,})""", RegexOption.IGNORE_CASE)
             .find(clean)?.groupValues?.get(1)?.let { return "voe:$it" }
-        // Deduplicate Anime4up-S1 & Anime4up-S2 across 4x.c1oiijc.shop and w1.anime4up.rest mirrors
+        // Deduplicate Anime4up-S1 & Anime4up-S2 across 4x.c1oiijc.shop and 4j.qmeh2db.shop mirrors
         Regex("""/(anime4up-s\d+/[^?#]+?)/?(?:[?#].*)?$""", RegexOption.IGNORE_CASE)
             .find(clean)?.groupValues?.get(1)?.lowercase()?.let { return "vnx:$it" }
 
@@ -1969,13 +1969,13 @@ class Anime4UpSaveFilesExtractor : ExtractorApi() {
 
 // =========================================================================
 // 10. Anime4Up Native Players: anime4up1 (Anime4up-S1) & anime4up2 (Anime4up-S2)
-//     (4x.c1oiijc.shop -> w1.anime4up.rest VnxPlayer + cdn1/cdn2 HLS + VTT)
+//     (4x.c1oiijc.shop -> 4j.qmeh2db.shop VnxPlayer + cdn1/cdn2 HLS + VTT)
 // =========================================================================
 
 /**
  * Lightweight loopback HTTP subtitle bridge (`127.0.0.1:<ephemeralPort>`) so Arabic `.vtt`
  * tracks fetched through [Anime4UpNetwork] (bypassing Cloudflare 403 challenges on
- * `w1.anime4up.rest/vnx-subtitle/...` and `/wp-content/uploads/...`) load reliably inside
+ * `4j.qmeh2db.shop/vnx-subtitle/...` and `/wp-content/uploads/...`) load reliably inside
  * ExoPlayer regardless of the viewer's IP/VPN state.
  */
 internal object Anime4UpSubtitleServer {
@@ -2113,8 +2113,11 @@ open class Anime4UpVnxPlayerExtractor : ExtractorApi() {
         callback: (ExtractorLink) -> Unit
     ) {
         val siteOrigin = referer?.let { Anime4UpExtractorUtils.originOf(it) }
-            ?.takeIf { it.contains("anime4up", ignoreCase = true) }
-            ?: "https://w1.anime4up.rest"
+            ?.takeIf {
+                it.contains("anime4up", ignoreCase = true) ||
+                    it.substringAfter("://", "").equals("4j.qmeh2db.shop", ignoreCase = true)
+            }
+            ?: "https://4j.qmeh2db.shop"
         val episodeReferer = referer?.takeIf { it.startsWith("http") } ?: "$siteOrigin/"
 
         // Rewrite `4x.c1oiijc.shop/Anime4up-S1/...` or `Anime4up-S2/...` directly onto
@@ -2470,7 +2473,7 @@ open class Anime4UpVnxPlayerExtractor : ExtractorApi() {
 
 class Anime4UpVnxDirectExtractor : Anime4UpVnxPlayerExtractor() {
     override val name = "Anime4Up Direct"
-    override val mainUrl = "https://w1.anime4up.rest"
+    override val mainUrl = "https://4j.qmeh2db.shop"
 }
 
 class Anime4UpFourSharedExtractor : ExtractorApi() {

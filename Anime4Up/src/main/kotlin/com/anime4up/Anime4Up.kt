@@ -36,7 +36,7 @@ import java.net.URLEncoder
 import java.util.concurrent.ConcurrentHashMap
 
 class Anime4Up : MainAPI() {
-    override var mainUrl = "https://w1.anime4up.rest"
+    override var mainUrl = "https://4j.qmeh2db.shop"
     override var name = "انمي فور اب (Anime4Up)"
     override val hasMainPage = true
     override var lang = "ar"
