@@ -27,7 +27,19 @@ jobs:
       - name: Run TopCinema tests and build plugin
         run: |
           chmod +x gradlew
-          ./gradlew :TopCinema:testDebugUnitTest :TopCinema:make --no-daemon --stacktrace
+          set +e
+          ./gradlew :TopCinema:testDebugUnitTest :TopCinema:make --no-daemon --stacktrace 2>&1 | tee /tmp/topcinema-gradle.log
+          status=${PIPESTATUS[0]}
+          if [ "$status" -ne 0 ]; then
+            python3 - <<'PY'
+          from pathlib import Path
+          lines = Path("/tmp/topcinema-gradle.log").read_text(errors="replace").splitlines()
+          for line in lines[-35:]:
+              line = line.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+              print(f"::error title=TopCinema Gradle output::{line[:1000]}")
+          PY
+            exit "$status"
+          fi
           test -s TopCinema/build/TopCinema.cs3
 
       - name: Copy artifact and sync TopCinema manifest size
