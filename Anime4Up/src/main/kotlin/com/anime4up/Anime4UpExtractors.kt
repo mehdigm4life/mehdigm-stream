@@ -1,7 +1,6 @@
 package com.anime4up
 
 import android.util.Base64
-import android.util.Log
 import com.lagradost.cloudstream3.SubtitleFile
 import com.lagradost.cloudstream3.app
 import com.lagradost.cloudstream3.newSubtitleFile
@@ -198,6 +197,7 @@ object Anime4UpExtractorSuite {
         "file-upload.org",
         "nitroflare.",      // premium/captcha-only filelocker
         "rapidgator.",      // premium/captcha-only filelocker
+        "fileserve.com",    // video mod disabled + countdown captcha
         "clicknupload."     // multi-step captcha filelocker
     )
 
@@ -228,37 +228,6 @@ object Anime4UpExtractorSuite {
             normalizedHost.contains("m1xdrop.") || hint.contains("mixdrop")
     }
 
-    internal fun isUqloadProvider(host: String, serverHint: String?): Boolean {
-        val normalizedHost = host.lowercase().trimEnd('.')
-        val hint = serverHint?.lowercase()?.trim().orEmpty()
-        return Regex("""(?:^|\.)uqload\.[a-z]{2,}$""").containsMatchIn(normalizedHost) || hint == "uqload"
-    }
-
-    internal fun isByseProvider(host: String, serverHint: String?): Boolean {
-        val normalizedHost = host.lowercase().trimEnd('.')
-        val hint = serverHint?.lowercase()?.trim().orEmpty()
-        return normalizedHost == "byseraguci.com" || normalizedHost.endsWith(".byseraguci.com") || hint == "byse"
-    }
-
-    internal fun isSaveFilesProvider(host: String, serverHint: String?): Boolean {
-        val normalizedHost = host.lowercase().trimEnd('.')
-        val hint = serverHint?.lowercase()?.trim().orEmpty()
-        val knownHosts = listOf("savefiles.com", "streamhls.to")
-        return knownHosts.any { normalizedHost == it || normalizedHost.endsWith(".$it") } || hint == "savefiles"
-    }
-
-    internal fun isFileServeProvider(host: String, serverHint: String?): Boolean {
-        val normalizedHost = host.lowercase().trimEnd('.')
-        val hint = serverHint?.lowercase()?.trim().orEmpty()
-        return normalizedHost == "fileserve.com" || normalizedHost.endsWith(".fileserve.com") || hint == "fileserve"
-    }
-
-    internal fun isMegaMaxProvider(host: String): Boolean {
-        val normalizedHost = host.lowercase().trimEnd('.')
-        return normalizedHost == "megamax.me" || normalizedHost.endsWith(".megamax.me") ||
-            normalizedHost == "share4max.com" || normalizedHost.endsWith(".share4max.com")
-    }
-
     fun canonicalDedupKey(rawUrl: String): String {
         val clean = rawUrl.trim()
         val low = clean.lowercase()
@@ -277,7 +246,7 @@ object Anime4UpExtractorSuite {
         // Deduplicate VOE /e/ID and /ID
         Regex("""voe\.sx/(?:e/)?([A-Za-z0-9]{8,})""", RegexOption.IGNORE_CASE)
             .find(clean)?.groupValues?.get(1)?.let { return "voe:$it" }
-        // Deduplicate Anime4up-S paths across legacy and rotating 4x/4j/4k host mirrors
+        // Deduplicate Anime4up-S1 & Anime4up-S2 across 4x.c1oiijc.shop and 4j.qmeh2db.shop mirrors
         Regex("""/(anime4up-s\d+/[^?#]+?)/?(?:[?#].*)?$""", RegexOption.IGNORE_CASE)
             .find(clean)?.groupValues?.get(1)?.lowercase()?.let { return "vnx:$it" }
 
@@ -320,11 +289,8 @@ object Anime4UpExtractorSuite {
                 isMegaHost(host) -> {
                     Anime4UpMegaExtractor().extractWithHint(url, referer, qualityHint, effectiveCallback)
                 }
-                isMegaMaxProvider(host) -> {
+                host.contains("megamax.me") || host.contains("share4max.com") -> {
                     Anime4UpMegaMaxExtractor().extractWithHint(url, referer, qualityHint, subtitleCallback, effectiveCallback)
-                }
-                isFileServeProvider(host, hintLow) -> {
-                    Anime4UpFileServeExtractor().extractWithHint(url, referer, qualityHint, effectiveCallback)
                 }
                 host.contains("uns.bio") || host.contains("upns.") || host.contains("upnshare") || hintLow == "upnshare" -> {
                     Anime4UpUpnShareExtractor().extractWithHint(url, referer, qualityHint, effectiveCallback)
@@ -363,7 +329,7 @@ object Anime4UpExtractorSuite {
                 host.contains("mp4upload.com") || hintLow == "mp4upload" -> {
                     Anime4UpMp4UploadExtractor().extractWithHint(url, referer, qualityHint, effectiveCallback)
                 }
-                isUqloadProvider(host, hintLow) -> {
+                host.contains("uqload.") -> {
                     Anime4UpUqloadExtractor().extractWithHint(url, referer, qualityHint, effectiveCallback)
                 }
                 host.contains("playmogo.") || host.contains("dsvplay.") || host.contains("dood") ||
@@ -376,13 +342,13 @@ object Anime4UpExtractorSuite {
                     hintLow.contains("anime4up") -> {
                     Anime4UpVnxPlayerExtractor().extractWithHint(url, referer, serverHint, qualityHint, subtitleCallback, effectiveCallback)
                 }
-                isByseProvider(host, hintLow) -> {
+                host.contains("byse") || hintLow == "byse" -> {
                     Anime4UpByseExtractor().extractWithHint(url, referer, qualityHint, effectiveCallback)
                 }
                 isLuluStreamProvider(host, hintLow) -> {
                     Anime4UpLuluStreamExtractor().extractWithHint(url, referer, qualityHint, effectiveCallback)
                 }
-                isSaveFilesProvider(host, hintLow) -> {
+                host.contains("savefiles.") || host.contains("streamhls.") || hintLow == "savefiles" -> {
                     Anime4UpSaveFilesExtractor().extractWithHint(url, referer, qualityHint, effectiveCallback)
                 }
                 host.contains("4shared.com") -> {
@@ -2192,10 +2158,6 @@ internal object Anime4UpSubtitleServer {
 }
 
 open class Anime4UpVnxPlayerExtractor : ExtractorApi() {
-    private companion object {
-        const val TAG = "Anime4UpVNX"
-    }
-
     override val name = "Anime4Up"
     override val mainUrl = "https://4x.c1oiijc.shop"
     override val requiresReferer = true
@@ -2205,9 +2167,6 @@ open class Anime4UpVnxPlayerExtractor : ExtractorApi() {
         val quality: Int,
         val bandwidth: Long
     )
-
-    private fun safeHostForLog(url: String): String =
-        runCatching { URI(url).host?.takeIf { it.isNotBlank() } }.getOrNull() ?: "<unknown-host>"
 
     override suspend fun getUrl(
         url: String,
@@ -2226,15 +2185,14 @@ open class Anime4UpVnxPlayerExtractor : ExtractorApi() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ) {
-        // A4SL HAR captures show valid VNX players on both 4j and 4k. Keep the trusted host
-        // from the resolved player URL; the episode page may use a different rotating alias.
-        // Only relative player paths should inherit the episode origin.
-        val episodeOrigin = Anime4UpSiteUrls.originOf(referer) ?: Anime4UpSiteUrls.currentBaseUrl()
-        val episodeReferer = referer?.takeIf { it.startsWith("http") } ?: "$episodeOrigin/"
-        val siteOrigin = Anime4UpVnxRouting.playerOrigin(url, episodeReferer)
+        // Keep the current Anime4Up host for the player path, Origin, and Referer;
+        // use the configured 4k mirror when no trusted episode origin is available.
+        val siteOrigin = Anime4UpSiteUrls.originOf(referer) ?: "https://4k.qqv2tio.shop"
+        val episodeReferer = referer?.takeIf { it.startsWith("http") } ?: "$siteOrigin/"
 
-        // Keep the selected trusted player origin when rebuilding its path, then add a cache-buster
-        // so W3 Total Cache does not serve stale player markup.
+        // Rewrite `4x.c1oiijc.shop/Anime4up-S1/...` or `Anime4up-S2/...` directly onto
+        // `$siteOrigin/Anime4up-S1|S2/...` with `vnx_no_cache` so W3 Total Cache never
+        // serves stale unauthorized pages or expired CDN stream tokens.
         val vnxPathMatch = Regex("""/(Anime4up-S(\d+)/[^?#]+)""", RegexOption.IGNORE_CASE).find(url)
         val serverIndex = vnxPathMatch?.groupValues?.get(2)
         val canonicalPlayerUrl = if (vnxPathMatch != null) {
@@ -2253,9 +2211,8 @@ open class Anime4UpVnxPlayerExtractor : ExtractorApi() {
         val iframeHeaders = mapOf(
             "Sec-Fetch-Dest" to "iframe",
             "Sec-Fetch-Mode" to "navigate",
-            "Sec-Fetch-Site" to if (Anime4UpSiteUrls.originOf(episodeReferer) == siteOrigin) "same-origin" else "cross-site"
+            "Sec-Fetch-Site" to "same-origin"
         )
-        Log.i(TAG, "Fetching player from $siteOrigin (episode origin=${Anime4UpSiteUrls.originOf(episodeReferer) ?: "unknown"})")
 
         val html = Anime4UpNetwork.fetchHtml(
             url = fetchTargetUrl,
@@ -2268,10 +2225,7 @@ open class Anime4UpVnxPlayerExtractor : ExtractorApi() {
                     !body.contains("Domain Restricted", ignoreCase = true) &&
                     (body.contains("streamUrl") || body.contains("VnxPlayer") || body.contains(".m3u8"))
             }
-        ) ?: run {
-            Log.w(TAG, "Player HTML unavailable from $siteOrigin")
-            return
-        }
+        ) ?: return
 
         val combined = Anime4UpExtractorUtils.unpackAllScripts(html)
 
@@ -2290,7 +2244,6 @@ open class Anime4UpVnxPlayerExtractor : ExtractorApi() {
         Regex("""["'](https?://[^"'\s]+\.m3u8[^"'\s]*)["']""").findAll(combined).forEach { m ->
             streamCandidates.add(unescapeJsUrl(m.groupValues[1]))
         }
-        Log.i(TAG, "Found ${streamCandidates.size} VNX stream candidate(s)")
 
         val cdnHeaders = mapOf(
             "User-Agent" to Anime4UpExtractorUtils.UA,
@@ -2326,7 +2279,6 @@ open class Anime4UpVnxPlayerExtractor : ExtractorApi() {
 
         // 4. Nested iframe fallback if `iframeOnly` mode is ever enabled on an episode
         if (!emittedAny) {
-            Log.w(TAG, "No direct VNX stream emitted; checking nested iframe fallback")
             Regex("""<iframe[^>]+src=["'](https?://[^"']+)["']""", RegexOption.IGNORE_CASE).findAll(combined)
                 .map { unescapeJsUrl(it.groupValues[1]) }
                 .filterNot { it.equals(url, ignoreCase = true) || it.equals(canonicalPlayerUrl, ignoreCase = true) }
@@ -2359,7 +2311,7 @@ open class Anime4UpVnxPlayerExtractor : ExtractorApi() {
 
     private suspend fun fetchDirectText(url: String, headers: Map<String, String>): Pair<Int, String>? =
         withContext(Dispatchers.IO) {
-            try {
+            runCatching {
                 val reqBuilder = Request.Builder().url(url)
                 headers.forEach { (k, v) -> reqBuilder.header(k, v) }
                 val client = app.baseClient.newBuilder()
@@ -2371,11 +2323,7 @@ open class Anime4UpVnxPlayerExtractor : ExtractorApi() {
                 client.newCall(reqBuilder.build()).execute().use { res ->
                     res.code to res.body?.string().orEmpty()
                 }
-            } catch (e: Throwable) {
-                if (e is kotlinx.coroutines.CancellationException) throw e
-                Log.w(TAG, "VNX HLS fetch failed for host=${safeHostForLog(url)} (${e.javaClass.simpleName})")
-                null
-            }
+            }.getOrNull()
         }
 
     /**
@@ -2397,31 +2345,18 @@ open class Anime4UpVnxPlayerExtractor : ExtractorApi() {
         callback: (ExtractorLink) -> Unit
     ): Boolean {
         var playlistBody: String? = null
-        var lastFailure = "transport-unavailable"
         for (attempt in 0 until 2) {
             val res = fetchDirectText(streamUrl, cdnHeaders)
-            if (res == null) {
-                lastFailure = "transport-unavailable"
-            } else {
+            if (res != null && res.first in 200..299) {
                 val normalized = res.second.removePrefix("\uFEFF").trim()
-                if (res.first in 200..299 && normalized.startsWith("#EXTM3U", ignoreCase = true)) {
+                if (normalized.startsWith("#EXTM3U", ignoreCase = true)) {
                     playlistBody = normalized
                     break
-                }
-                val low = normalized.take(5000).lowercase()
-                lastFailure = when {
-                    listOf("just a moment", "attention required", "cf-browser-verification", "_cf_chl_opt")
-                        .any { marker -> low.contains(marker) } -> "cloudflare-challenge-http-${res.first}"
-                    res.first !in 200..299 -> "http-${res.first}"
-                    else -> "non-m3u8-http-${res.first}-chars-${normalized.length}"
                 }
             }
             if (attempt == 0) delay(450)
         }
-        val body = playlistBody ?: run {
-            Log.w(TAG, "VNX HLS playlist unavailable host=${safeHostForLog(streamUrl)} reason=$lastFailure")
-            return false
-        }
+        val body = playlistBody ?: return false
 
         val hasSeparateAudioTrack = Regex(
             """#EXT-X-MEDIA:[^\r\n]*TYPE=AUDIO[^\r\n]*URI=["'][^"']+["']""",
@@ -2608,8 +2543,7 @@ open class Anime4UpVnxPlayerExtractor : ExtractorApi() {
 
 class Anime4UpVnxDirectExtractor : Anime4UpVnxPlayerExtractor() {
     override val name = "Anime4Up Direct"
-    override val mainUrl: String
-        get() = Anime4UpSiteUrls.currentBaseUrl()
+    override val mainUrl = "https://4k.qqv2tio.shop"
 }
 
 class Anime4UpFourSharedExtractor : ExtractorApi() {

@@ -3,7 +3,7 @@
         "iconUrl": "https://raw.githubusercontent.com/mehdigm4life/mehdigm-stream/main/build/Anime4Up.png",
         "apiVersion": 1,
         "repositoryUrl": "https://github.com/mehdigm4life/mehdigm-stream",
-        "fileSize": 229848,
+        "fileSize": 208155,
         "status": 1,
         "language": "ar",
         "authors": [
@@ -17,7 +17,7 @@
             "Movie",
             "OVA"
         ],
-        "version": 17,
+        "version": 18,
         "internalName": "Anime4Up",
         "url": "https://github.com/mehdigm4life/mehdigm-stream/raw/refs/heads/main/build/Anime4Up.cs3",
         "name": "انمي فور اب (Anime4Up)",
