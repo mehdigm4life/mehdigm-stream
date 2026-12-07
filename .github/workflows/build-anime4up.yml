@@ -45,6 +45,10 @@ jobs:
         if: ${{ inputs.live_smoke }}
         run: python3 Anime4Up/scripts/a4sl_live_smoke.py
 
+      - name: Verify live MegaMax EarnVids, LuluStream, and Mixdrop playback
+        if: ${{ inputs.live_smoke }}
+        run: python3 Anime4Up/scripts/megamax_live_smoke.py
+
       - name: Report Gradle failure details
         if: failure()
         run: |
