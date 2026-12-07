@@ -197,7 +197,6 @@ object Anime4UpExtractorSuite {
         "file-upload.org",
         "nitroflare.",      // premium/captcha-only filelocker
         "rapidgator.",      // premium/captcha-only filelocker
-        "fileserve.com",    // video mod disabled + countdown captcha
         "clicknupload."     // multi-step captcha filelocker
     )
 
@@ -226,6 +225,37 @@ object Anime4UpExtractorSuite {
         val hint = serverHint?.lowercase()?.trim().orEmpty()
         return normalizedHost.contains("mixdrop.") || normalizedHost.contains("mxdrop.") ||
             normalizedHost.contains("m1xdrop.") || hint.contains("mixdrop")
+    }
+
+    internal fun isUqloadProvider(host: String, serverHint: String?): Boolean {
+        val normalizedHost = host.lowercase().trimEnd('.')
+        val hint = serverHint?.lowercase()?.trim().orEmpty()
+        return Regex("""(?:^|\.)uqload\.[a-z]{2,}$""").containsMatchIn(normalizedHost) || hint == "uqload"
+    }
+
+    internal fun isByseProvider(host: String, serverHint: String?): Boolean {
+        val normalizedHost = host.lowercase().trimEnd('.')
+        val hint = serverHint?.lowercase()?.trim().orEmpty()
+        return normalizedHost == "byseraguci.com" || normalizedHost.endsWith(".byseraguci.com") || hint == "byse"
+    }
+
+    internal fun isSaveFilesProvider(host: String, serverHint: String?): Boolean {
+        val normalizedHost = host.lowercase().trimEnd('.')
+        val hint = serverHint?.lowercase()?.trim().orEmpty()
+        val knownHosts = listOf("savefiles.com", "streamhls.to")
+        return knownHosts.any { normalizedHost == it || normalizedHost.endsWith(".$it") } || hint == "savefiles"
+    }
+
+    internal fun isFileServeProvider(host: String, serverHint: String?): Boolean {
+        val normalizedHost = host.lowercase().trimEnd('.')
+        val hint = serverHint?.lowercase()?.trim().orEmpty()
+        return normalizedHost == "fileserve.com" || normalizedHost.endsWith(".fileserve.com") || hint == "fileserve"
+    }
+
+    internal fun isMegaMaxProvider(host: String): Boolean {
+        val normalizedHost = host.lowercase().trimEnd('.')
+        return normalizedHost == "megamax.me" || normalizedHost.endsWith(".megamax.me") ||
+            normalizedHost == "share4max.com" || normalizedHost.endsWith(".share4max.com")
     }
 
     fun canonicalDedupKey(rawUrl: String): String {
@@ -289,8 +319,11 @@ object Anime4UpExtractorSuite {
                 isMegaHost(host) -> {
                     Anime4UpMegaExtractor().extractWithHint(url, referer, qualityHint, effectiveCallback)
                 }
-                host.contains("megamax.me") || host.contains("share4max.com") -> {
+                isMegaMaxProvider(host) -> {
                     Anime4UpMegaMaxExtractor().extractWithHint(url, referer, qualityHint, subtitleCallback, effectiveCallback)
+                }
+                isFileServeProvider(host, hintLow) -> {
+                    Anime4UpFileServeExtractor().extractWithHint(url, referer, qualityHint, effectiveCallback)
                 }
                 host.contains("uns.bio") || host.contains("upns.") || host.contains("upnshare") || hintLow == "upnshare" -> {
                     Anime4UpUpnShareExtractor().extractWithHint(url, referer, qualityHint, effectiveCallback)
@@ -329,7 +362,7 @@ object Anime4UpExtractorSuite {
                 host.contains("mp4upload.com") || hintLow == "mp4upload" -> {
                     Anime4UpMp4UploadExtractor().extractWithHint(url, referer, qualityHint, effectiveCallback)
                 }
-                host.contains("uqload.") -> {
+                isUqloadProvider(host, hintLow) -> {
                     Anime4UpUqloadExtractor().extractWithHint(url, referer, qualityHint, effectiveCallback)
                 }
                 host.contains("playmogo.") || host.contains("dsvplay.") || host.contains("dood") ||
@@ -342,13 +375,13 @@ object Anime4UpExtractorSuite {
                     hintLow.contains("anime4up") -> {
                     Anime4UpVnxPlayerExtractor().extractWithHint(url, referer, serverHint, qualityHint, subtitleCallback, effectiveCallback)
                 }
-                host.contains("byse") || hintLow == "byse" -> {
+                isByseProvider(host, hintLow) -> {
                     Anime4UpByseExtractor().extractWithHint(url, referer, qualityHint, effectiveCallback)
                 }
                 isLuluStreamProvider(host, hintLow) -> {
                     Anime4UpLuluStreamExtractor().extractWithHint(url, referer, qualityHint, effectiveCallback)
                 }
-                host.contains("savefiles.") || host.contains("streamhls.") || hintLow == "savefiles" -> {
+                isSaveFilesProvider(host, hintLow) -> {
                     Anime4UpSaveFilesExtractor().extractWithHint(url, referer, qualityHint, effectiveCallback)
                 }
                 host.contains("4shared.com") -> {
