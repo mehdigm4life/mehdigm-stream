@@ -46,7 +46,7 @@ UNSUPPORTED_MEDIA_HOSTS = (
 MEDIA_ID_RE = re.compile(r"^[a-f0-9]{64}$", re.IGNORECASE)
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+    "(KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36"
 )
 
 
@@ -129,7 +129,7 @@ def a4sl_endpoint(page_url: str) -> str:
         for part in parsed.query.split("&")
         if part and part.split("=", 1)[0].lower() != "a4sl_media"
     ]
-    query = "&".join(query_parts + ["a4sl_media"])
+    query = "&".join(query_parts + ["a4sl_media=1"])
     return urlunsplit((parsed.scheme, parsed.netloc, parsed.path, query, ""))
 
 
@@ -225,6 +225,7 @@ def resolve_one(opener, page_url: str, episode_id: str, kind: str, media_ids: li
                 "Accept": "application/json",
                 "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
                 "Origin": origin,
+                "X-Requested-With": "XMLHttpRequest",
                 "Referer": page_url,
                 "Sec-Fetch-Dest": "empty",
                 "Sec-Fetch-Mode": "cors",

@@ -11,9 +11,18 @@ from a4sl_live_diagnostic import (
     normalize_play_url,
     target_kind,
 )
+from a4sl_live_smoke import a4sl_endpoint
 
 
 class A4slDiagnosticHelperTest(unittest.TestCase):
+    def test_a4sl_endpoint_uses_exact_value_one_switch_and_replaces_old_value(self):
+        self.assertEqual(
+            "https://4k.qqv2tio.shop/episode/example/?foo=bar&a4sl_media=1",
+            a4sl_endpoint(
+                "https://4k.qqv2tio.shop/episode/example/?foo=bar&a4sl_media=0#autoplay"
+            ),
+        )
+
     def test_vnx_target_summary_keeps_server_number_but_not_episode_path(self):
         host, kind = target_kind(
             "https://4k.qqv2tio.shop/Anime4up-S4/mal/64459/12/sub/?token=private-value"

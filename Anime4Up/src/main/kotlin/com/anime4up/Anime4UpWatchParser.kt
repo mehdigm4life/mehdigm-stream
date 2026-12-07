@@ -128,7 +128,7 @@ internal data class Anime4UpWatchCandidate(
 
 /**
  * A4SL does not expose server URLs in the episode HTML. It exposes opaque, per-episode IDs
- * which the page submits to `?a4sl_media`; the endpoint returns the actual provider URL.
+ * which the page submits to `?a4sl_media=1`; the endpoint returns the actual provider URL.
  */
 internal data class Anime4UpMediaRequest(
     val episodeId: String,
@@ -177,7 +177,7 @@ internal object Anime4UpWatchParser {
         val existingQuery = withoutFragment.substringAfter('?', missingDelimiterValue = "")
             .split('&')
             .filter { it.isNotBlank() && !it.substringBefore('=').equals("a4sl_media", ignoreCase = true) }
-        return "$base?${(existingQuery + "a4sl_media").joinToString("&")}"
+        return "$base?${(existingQuery + "a4sl_media=1").joinToString("&")}"
     }
 
     /** Reads the WordPress episode ID and hash-backed watch/download buttons from page HTML. */

@@ -140,6 +140,7 @@ def post_a4sl_play(opener, episode_url: str, episode_id: str, media_id: str) -> 
             "Accept": "application/json",
             "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
             "Origin": origin,
+            "X-Requested-With": "XMLHttpRequest",
             "Referer": episode_url,
             "Sec-Fetch-Dest": "empty",
             "Sec-Fetch-Mode": "cors",

@@ -119,10 +119,10 @@ object Anime4UpNetwork {
             .ifBlank { "unknown" }
 
     const val DEFAULT_UA =
-        "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
+        "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Mobile Safari/537.36"
 
     const val DESKTOP_UA =
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36"
 
     private val PROXY_SOURCES = listOf(
         "http" to "https://raw.githubusercontent.com/vakhov/fresh-proxy-list/master/https.txt",
@@ -186,7 +186,7 @@ object Anime4UpNetwork {
         headers["User-Agent"] = cachedUa
         headers["Accept"] = "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8"
         headers["Accept-Language"] = "ar,en-US;q=0.9,en;q=0.8"
-        headers["Sec-Ch-Ua"] = "\"Chromium\";v=\"124\", \"Google Chrome\";v=\"124\", \"Not-A.Brand\";v=\"99\""
+        headers["Sec-Ch-Ua"] = "\"Chromium\";v=\"137\", \"Google Chrome\";v=\"137\", \"Not-A.Brand\";v=\"24\""
         headers["Sec-Ch-Ua-Mobile"] = "?1"
         headers["Sec-Ch-Ua-Platform"] = "\"Android\""
         headers["Sec-Fetch-Dest"] = "document"
@@ -255,6 +255,7 @@ object Anime4UpNetwork {
                 "Accept" to "application/json",
                 "Content-Type" to "application/x-www-form-urlencoded;charset=UTF-8",
                 "Origin" to targetOrigin,
+                "X-Requested-With" to "XMLHttpRequest",
                 "Sec-Fetch-Dest" to "empty",
                 "Sec-Fetch-Mode" to "cors",
                 "Sec-Fetch-Site" to "same-origin",
