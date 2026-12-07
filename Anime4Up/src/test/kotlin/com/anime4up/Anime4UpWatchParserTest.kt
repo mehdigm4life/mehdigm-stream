@@ -149,6 +149,60 @@ class Anime4UpWatchParserTest {
     }
 
     @Test
+    fun extractsTheOfficialCurrentHostFromTheRedirectPortalHomeLink() {
+        val html = """
+            <div class="home-site-btn-container">
+              <a href="https://4k.qqv2tio.shop/" title="انمي فور اب"><img src="/assets/img/EYT.png"></a>
+            </div>
+            <div class="main-categories-list">
+              <a href="https://w1.anime4up.rest/" class="home">الرئيسية</a>
+              <a href="https://4k.qqv2tio.shop/" title="الصفحة الرئيسية">الصفحة الرئيسية</a>
+            </div>
+        """.trimIndent()
+
+        val currentOrigin = Anime4UpRedirectResolver.mainOriginFrom(
+            Jsoup.parse(html, "https://anime4up.bond/")
+        )
+
+        assertEquals("https://4k.qqv2tio.shop", currentOrigin)
+    }
+
+    @Test
+    fun acceptsAndRewritesOnlyAValidatedDiscoveredHttpsOrigin() {
+        val newOrigin = Anime4UpSiteUrls.rememberDiscoveredMainOrigin("https://fresh-anime-host.example/")
+
+        assertEquals("https://fresh-anime-host.example", newOrigin)
+        assertEquals(
+            "https://fresh-anime-host.example/episode/example/?q=one#part",
+            Anime4UpSiteUrls.rewriteToMainOrigin(
+                "https://4k.qqv2tio.shop/episode/example/?q=one#part",
+                newOrigin
+            )
+        )
+        assertNull(
+            Anime4UpSiteUrls.rewriteToMainOrigin(
+                "https://w1.anime4up.rest/episode/example/",
+                newOrigin
+            )
+        )
+        assertEquals(
+            "https://fresh-anime-host.example/episode/example/",
+            Anime4UpSiteUrls.rewriteKnownSiteUrl(
+                "https://w1.anime4up.rest/episode/example/",
+                newOrigin
+            )
+        )
+        assertEquals(
+            "https://fresh-anime-host.example",
+            Anime4UpSiteUrls.originOf("https://fresh-anime-host.example/episode/example/")
+        )
+        assertNull(Anime4UpSiteUrls.originOf("http://fresh-anime-host.example/episode/example/"))
+        assertNull(Anime4UpSiteUrls.rememberDiscoveredMainOrigin("https://user@untrusted.example/"))
+        assertNull(Anime4UpSiteUrls.rememberDiscoveredMainOrigin("https://fresh-anime-host.example:8443/"))
+        assertNull(Anime4UpSiteUrls.rememberDiscoveredMainOrigin("http://fresh-anime-host.example/"))
+    }
+
+    @Test
     fun ignoresUnrelatedLinksOutsidePlayerContainers() {
         val html = """
             <a href="https://example.invalid/social">share</a>

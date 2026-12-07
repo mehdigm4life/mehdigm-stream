@@ -4,20 +4,78 @@ import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 import java.net.URI
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 
 /** Resolves the site's current and legacy canonical hosts without trusting arbitrary referers. */
 internal object Anime4UpSiteUrls {
-    private val siteHosts = setOf(
-        "4k.qqv2tio.shop",
-        "4j.qmeh2db.shop",
-        "anime4up.com",
-        "animee4up.com",
-        // Older plugin releases stored episode URLs on these Anime4Up mirrors.
-        "w1.anime4up.rest",
-        "ww.anime4up.rest",
-        "www.anime4up.rest",
-        "anime4up.rest",
-    )
+    private val siteHosts = ConcurrentHashMap.newKeySet<String>().apply {
+        addAll(
+            setOf(
+                "4k.qqv2tio.shop",
+                "4j.qmeh2db.shop",
+                "anime4up.com",
+                "animee4up.com",
+                // Older plugin releases stored episode URLs on these Anime4Up mirrors.
+                "w1.anime4up.rest",
+                "ww.anime4up.rest",
+                "www.anime4up.rest",
+                "anime4up.rest",
+            )
+        )
+    }
+    private val discoveredMainHosts = ConcurrentHashMap.newKeySet<String>()
+    private val mainHosts = ConcurrentHashMap.newKeySet<String>().apply { add("4k.qqv2tio.shop") }
+
+    /** A strict HTTPS origin parser for the active-site link supplied by the redirect portal. */
+    fun mainOriginOf(url: String?): String? {
+        if (url.isNullOrBlank()) return null
+        val uri = runCatching { URI(url) }.getOrNull() ?: return null
+        if (uri.scheme?.lowercase(Locale.ROOT) != "https" || uri.rawUserInfo != null) return null
+        if (uri.port != -1 && uri.port != 443) return null
+
+        val host = uri.host?.lowercase(Locale.ROOT) ?: return null
+        if (host.length > 253 || !host.contains('.')) return null
+        val labels = host.split('.')
+        val labelPattern = Regex("[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+        if (labels.any { it.isEmpty() || !labelPattern.matches(it) }) return null
+        if (labels.all { label -> label.all { it in '0'..'9' } }) return null
+        return "https://$host"
+    }
+
+    /** Adds an origin only after the redirect portal has supplied it and its page was verified. */
+    fun rememberDiscoveredMainOrigin(url: String?): String? {
+        val origin = mainOriginOf(url) ?: return null
+        val host = runCatching { URI(origin).host?.lowercase(Locale.ROOT) }.getOrNull() ?: return null
+        siteHosts.add(host)
+        discoveredMainHosts.add(host)
+        mainHosts.add(host)
+        return origin
+    }
+
+    /** Rewrites URLs from current or previously discovered main hosts to the active origin. */
+    fun rewriteToMainOrigin(url: String?, targetOrigin: String?): String? =
+        rewriteApprovedSiteUrl(url, targetOrigin, mainHostOnly = true)
+
+    /** Fallback for an old episode URL, used only after its original Anime4Up host has failed. */
+    fun rewriteKnownSiteUrl(url: String?, targetOrigin: String?): String? =
+        rewriteApprovedSiteUrl(url, targetOrigin, mainHostOnly = false)
+
+    private fun rewriteApprovedSiteUrl(url: String?, targetOrigin: String?, mainHostOnly: Boolean): String? {
+        if (url.isNullOrBlank()) return null
+        val sourceOrigin = originOf(url) ?: return null
+        val normalizedTarget = mainOriginOf(targetOrigin) ?: return null
+        val uri = runCatching { URI(url) }.getOrNull() ?: return null
+        val sourceHost = runCatching { URI(sourceOrigin).host?.lowercase(Locale.ROOT) }.getOrNull() ?: return null
+        if (mainHostOnly && sourceHost !in mainHosts) return null
+        if (uri.host?.equals(sourceHost, ignoreCase = true) != true) return null
+
+        val schemeSeparator = url.indexOf("://")
+        if (schemeSeparator < 0) return null
+        val authorityStart = schemeSeparator + 3
+        val suffixStart = url.indexOfAny(charArrayOf('/', '?', '#'), authorityStart)
+            .takeIf { it >= 0 } ?: url.length
+        return normalizedTarget + url.substring(suffixStart)
+    }
 
     fun originOf(url: String?): String? {
         if (url.isNullOrBlank()) return null
@@ -25,9 +83,45 @@ internal object Anime4UpSiteUrls {
         val host = uri.host?.lowercase(Locale.ROOT) ?: return null
         if (host !in siteHosts || uri.rawUserInfo != null) return null
         val scheme = uri.scheme?.lowercase(Locale.ROOT)?.takeIf { it == "http" || it == "https" } ?: return null
+        if (host in discoveredMainHosts && scheme != "https") return null
         val expectedPort = if (scheme == "https") 443 else 80
         if (uri.port != -1 && uri.port != expectedPort) return null
         return "$scheme://$host"
+    }
+}
+
+/** Extracts only the official home link exposed by the Anime4Up redirect/landing page. */
+internal object Anime4UpRedirectResolver {
+    const val MAIN_LINK_SCRIPT = """
+        (function() {
+            var selectors = [
+                ".home-site-btn-container a[href]",
+                ".main-categories-list a[title='الصفحة الرئيسية'][href]",
+                "a[title='انمي فور اب'][href]",
+                "a[title='Anime4up'][href]"
+            ];
+            for (var i = 0; i < selectors.length; i++) {
+                var link = document.querySelector(selectors[i]);
+                if (link && link.href) return link.href;
+            }
+            return "";
+        })();
+    """
+
+    private val homeLinkSelectors = listOf(
+        ".home-site-btn-container a[href]",
+        ".main-categories-list a[title='الصفحة الرئيسية'][href]",
+        "a[title='انمي فور اب'][href]",
+        "a[title='Anime4up'][href]",
+    )
+
+    fun mainOriginFrom(document: Document): String? {
+        for (selector in homeLinkSelectors) {
+            val link = document.selectFirst(selector) ?: continue
+            val origin = Anime4UpSiteUrls.mainOriginOf(link.absUrl("href")) ?: continue
+            return origin
+        }
+        return null
     }
 }
 
