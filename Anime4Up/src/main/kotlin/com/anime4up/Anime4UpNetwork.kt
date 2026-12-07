@@ -36,6 +36,7 @@ import java.net.Proxy
 import java.net.URI
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
@@ -57,6 +58,12 @@ object Anime4UpNetwork {
     private const val KEY_WORKING_PROXIES = "working_proxies_pool"
 
     private data class PostFormResponse(
+        val code: Int,
+        val body: String,
+        val finalUrl: String,
+    )
+
+    private data class HtmlFetchResponse(
         val code: Int,
         val body: String,
         val finalUrl: String,
@@ -101,6 +108,7 @@ object Anime4UpNetwork {
 
     fun init(context: Context) {
         appContext = context.applicationContext
+        Anime4UpSiteUrls.init(context.applicationContext)
         runCatching {
             val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             cachedCookies = prefs.getString(KEY_CF_COOKIES, null)
@@ -161,20 +169,21 @@ object Anime4UpNetwork {
             (low.contains("_cf_chl_opt") && !low.contains("anime-card-container") && !low.contains("episode-servers") && !low.contains("anime-details"))
     }
 
-    fun isValidAnime4UpHtml(body: String): Boolean {
-        if (body.length < 800) return false
-        val low = body.lowercase()
-        if (low.contains("<title>just a moment") || low.contains("<title>attention required")) return false
-        return low.contains("anime4up") ||
-            low.contains("anime-card-container") ||
-            low.contains("anime-details") ||
-            low.contains("episode-servers") ||
-            body.contains("الحلقة")
-    }
+    fun isValidAnime4UpHtml(body: String): Boolean = hasVerifiedAnime4UpPageSignature(body)
 
     suspend fun fetchDocument(url: String, referer: String? = null): Document? = withContext(Dispatchers.IO) {
-        val html = fetchHtml(url, referer) ?: return@withContext null
-        Jsoup.parse(html, url)
+        val response = fetchHtmlResponse(url, referer) ?: return@withContext null
+        val finalUrl = Anime4UpSiteUrls.rememberVerifiedPage(url, response.finalUrl, response.body)
+            ?: return@withContext null
+        Jsoup.parse(response.body, finalUrl)
+    }
+
+    internal fun hasVerifiedAnime4UpPageSignature(body: String): Boolean {
+        if (body.length < 800) return false
+        val low = body.lowercase(Locale.ROOT)
+        if (low.contains("<title>just a moment") || low.contains("<title>attention required")) return false
+        return low.contains("anime4up") || low.contains("anime-card-container") ||
+            low.contains("anime-details") || low.contains("episode-servers") || body.contains("الحلقة")
     }
 
     /**
@@ -269,7 +278,15 @@ object Anime4UpNetwork {
         extraHeaders: Map<String, String> = emptyMap(),
         requireSiteSignature: Boolean = true,
         validator: ((String) -> Boolean)? = null
-    ): String? = withContext(Dispatchers.IO) {
+    ): String? = fetchHtmlResponse(url, referer, extraHeaders, requireSiteSignature, validator)?.body
+
+    private suspend fun fetchHtmlResponse(
+        url: String,
+        referer: String? = null,
+        extraHeaders: Map<String, String> = emptyMap(),
+        requireSiteSignature: Boolean = true,
+        validator: ((String) -> Boolean)? = null
+    ): HtmlFetchResponse? = withContext(Dispatchers.IO) {
         fun isAcceptable(code: Int, body: String): Boolean {
             if (code !in 200..399) return false
             if (isCloudflareChallenge(code, body)) return false
@@ -278,14 +295,12 @@ object Anime4UpNetwork {
             return true
         }
 
-        // 1. Try direct connection first (fastest path for residential/mobile connections)
-        directGet(url, referer, extraHeaders)?.let { (code, body) ->
-            if (isAcceptable(code, body)) {
-                return@withContext body
-            }
+        // 1. Try direct connection first (fastest path for residential/mobile connections).
+        directGet(url, referer, extraHeaders)?.let { response ->
+            if (isAcceptable(response.code, response.body)) return@withContext response
         }
 
-        // 2. Try verified working proxies from pool (tolerate transient hiccups up to 3 strikes)
+        // 2. Try verified working proxies from pool (tolerate transient hiccups up to 3 strikes).
         for (proxySpec in workingProxies.toList()) {
             if (deadProxies.contains(proxySpec)) {
                 workingProxies.remove(proxySpec)
@@ -293,12 +308,9 @@ object Anime4UpNetwork {
             }
             val attempt = proxyGet(url, proxySpec, referer, extraHeaders, timeoutSec = 14)
                 ?: proxyGet(url, proxySpec, referer, extraHeaders, timeoutSec = 14)
-            if (attempt != null) {
-                val (code, body) = attempt
-                if (isAcceptable(code, body)) {
-                    proxyFailCounts.remove(proxySpec)
-                    return@withContext body
-                }
+            if (attempt != null && isAcceptable(attempt.code, attempt.body)) {
+                proxyFailCounts.remove(proxySpec)
+                return@withContext attempt
             }
             val strikes = (proxyFailCounts[proxySpec] ?: 0) + 1
             proxyFailCounts[proxySpec] = strikes
@@ -310,12 +322,10 @@ object Anime4UpNetwork {
             }
         }
 
-        // 3. Try silent Android WebView Cloudflare Cookie Solver if an Activity is available
+        // 3. Try silent Android WebView Cloudflare Cookie Solver if an Activity is available.
         cfMutex.withLock {
-            directGet(url, referer, extraHeaders)?.let { (code, body) ->
-                if (isAcceptable(code, body)) {
-                    return@withContext body
-                }
+            directGet(url, referer, extraHeaders)?.let { response ->
+                if (isAcceptable(response.code, response.body)) return@withContext response
             }
 
             val activity = findActiveActivity()
@@ -326,31 +336,25 @@ object Anime4UpNetwork {
                     if (!solved.userAgent.isNullOrBlank()) cachedUa = solved.userAgent
                     savePrefs()
 
-                    directGet(url, referer, extraHeaders)?.let { (code, body) ->
-                        if (isAcceptable(code, body)) {
-                            return@withContext body
-                        }
+                    directGet(url, referer, extraHeaders)?.let { response ->
+                        if (isAcceptable(response.code, response.body)) return@withContext response
                     }
                 }
             }
         }
 
-        // 4. Multi-source Proxy Harvester & Concurrent Failover
+        // 4. Multi-source Proxy Harvester & Concurrent Failover.
         proxyMutex.withLock {
             for (proxySpec in workingProxies.toList()) {
                 if (deadProxies.contains(proxySpec)) continue
-                proxyGet(url, proxySpec, referer, extraHeaders, timeoutSec = 14)?.let { (code, body) ->
-                    if (isAcceptable(code, body)) {
-                        proxyFailCounts.remove(proxySpec)
-                        return@withContext body
-                    }
+                val response = proxyGet(url, proxySpec, referer, extraHeaders, timeoutSec = 14) ?: continue
+                if (isAcceptable(response.code, response.body)) {
+                    proxyFailCounts.remove(proxySpec)
+                    return@withContext response
                 }
             }
 
-            if (deadProxies.size > 600) {
-                deadProxies.clear()
-            }
-
+            if (deadProxies.size > 600) deadProxies.clear()
             discoverWorkingProxyAndFetch(url, referer, extraHeaders, requireSiteSignature, validator)
         }
     }
@@ -359,7 +363,7 @@ object Anime4UpNetwork {
         url: String,
         referer: String?,
         extraHeaders: Map<String, String>
-    ): Pair<Int, String>? {
+    ): HtmlFetchResponse? {
         return try {
             val reqBuilder = Request.Builder().url(url)
             buildHeaders(referer, extraHeaders).forEach { (k, v) -> reqBuilder.header(k, v) }
@@ -370,8 +374,11 @@ object Anime4UpNetwork {
                 .followSslRedirects(true)
                 .build()
             client.newCall(reqBuilder.build()).execute().use { res ->
-                val body = res.body?.string().orEmpty()
-                res.code to body
+                HtmlFetchResponse(
+                    code = res.code,
+                    body = res.body?.string().orEmpty(),
+                    finalUrl = res.request.url.toString(),
+                )
             }
         } catch (e: Throwable) {
             if (e is CancellationException) throw e
@@ -462,7 +469,7 @@ object Anime4UpNetwork {
         referer: String?,
         extraHeaders: Map<String, String>,
         timeoutSec: Long = 10
-    ): Pair<Int, String>? {
+    ): HtmlFetchResponse? {
         val javaProxy = parseProxySpec(proxySpec) ?: return null
         return try {
             val client: OkHttpClient = app.baseClient.newBuilder()
@@ -477,8 +484,11 @@ object Anime4UpNetwork {
             val reqBuilder = Request.Builder().url(url)
             buildHeaders(referer, extraHeaders).forEach { (k, v) -> reqBuilder.header(k, v) }
             client.newCall(reqBuilder.build()).execute().use { res ->
-                val body = res.body?.string().orEmpty()
-                res.code to body
+                HtmlFetchResponse(
+                    code = res.code,
+                    body = res.body?.string().orEmpty(),
+                    finalUrl = res.request.url.toString(),
+                )
             }
         } catch (e: Throwable) {
             if (e is CancellationException) throw e
@@ -537,14 +547,14 @@ object Anime4UpNetwork {
         extraHeaders: Map<String, String>,
         requireSiteSignature: Boolean,
         validator: ((String) -> Boolean)? = null
-    ): String? {
+    ): HtmlFetchResponse? {
         val candidates = harvestCandidateProxies()
         if (candidates.isEmpty()) return null
 
         Log.i(TAG, "Testing ${candidates.size} multi-source proxies for ${safeHostForLog(url)}")
-        val firstWinner = CompletableDeferred<Pair<String, String>?>()
+        val firstWinner = CompletableDeferred<Pair<String, HtmlFetchResponse>?>()
         val sem = Semaphore(36)
-        var resolvedHtml: String? = null
+        var resolvedHtml: HtmlFetchResponse? = null
 
         try {
             coroutineScope {
@@ -555,16 +565,15 @@ object Anime4UpNetwork {
                             if (firstWinner.isCompleted && workingProxies.size >= 4) return@withPermit
                             val res = proxyGet(url, spec, referer, extraHeaders, timeoutSec = 9)
                             if (res != null) {
-                                val (code, body) = res
-                                val valid = code in 200..399 &&
-                                    !isCloudflareChallenge(code, body) &&
-                                    (!requireSiteSignature || isValidAnime4UpHtml(body)) &&
-                                    (validator == null || validator(body))
+                                val valid = res.code in 200..399 &&
+                                    !isCloudflareChallenge(res.code, res.body) &&
+                                    (!requireSiteSignature || isValidAnime4UpHtml(res.body)) &&
+                                    (validator == null || validator(res.body))
                                 if (valid) {
                                     if (!workingProxies.contains(spec)) {
                                         workingProxies.add(0, spec)
                                     }
-                                    firstWinner.complete(spec to body)
+                                    firstWinner.complete(spec to res)
                                 } else {
                                     deadProxies.add(spec)
                                 }

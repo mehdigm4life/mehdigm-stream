@@ -18,11 +18,12 @@ from urllib.parse import urlencode, urljoin, urlsplit, urlunsplit
 from urllib.request import HTTPCookieProcessor, Request, build_opener
 
 DEFAULT_EPISODE_URL = (
-    "https://animee4up.com/episode/"
+    "https://4k.qqv2tio.shop/episode/"
     "%d8%a7%d9%86%d9%85%d9%8a-black-clover-2nd-season-%d8%a7%d9%84%d8%ad%d9%84%d9%82%d8%a9-10-"
     "%d9%85%d8%aa%d8%b1%d8%ac%d9%85%d8%a9/"
 )
 TRUSTED_HOSTS = {
+    "4k.qqv2tio.shop",
     "animee4up.com",
     "anime4up.com",
     "4j.qmeh2db.shop",
@@ -83,14 +84,41 @@ def trusted_url(url: str) -> bool:
         port = parsed.port
     except ValueError:
         return False
-    expected_port = 443 if parsed.scheme == "https" else 80
     return (
-        parsed.scheme in {"http", "https"}
+        parsed.scheme == "https"
         and parsed.hostname is not None
         and parsed.hostname.lower() in TRUSTED_HOSTS
         and parsed.username is None
         and parsed.password is None
-        and port in {None, expected_port}
+        and port in {None, 443}
+    )
+
+
+def has_verified_site_signature(html: str) -> bool:
+    if len(html) < 800:
+        return False
+    lowered = html.lower()
+    if "<title>just a moment" in lowered or "<title>attention required" in lowered:
+        return False
+    return any(
+        marker in lowered
+        for marker in ("anime4up", "anime-card-container", "anime-details", "episode-servers")
+    ) or "الحلقة" in html
+
+
+def is_secure_hostname(url: str) -> bool:
+    parsed = urlsplit(url)
+    try:
+        port = parsed.port
+    except ValueError:
+        return False
+    host = parsed.hostname or ""
+    return (
+        parsed.scheme == "https"
+        and bool(re.fullmatch(r"(?i)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}", host))
+        and parsed.username is None
+        and parsed.password is None
+        and port in {None, 443}
     )
 
 
@@ -154,8 +182,14 @@ def fetch_episode(opener, page_url: str) -> tuple[str, EpisodeControls]:
     with opener.open(request, timeout=30) as response:
         final_url = response.geturl()
         html = response.read().decode("utf-8", errors="replace")
+    if not has_verified_site_signature(html):
+        raise RuntimeError("episode response did not contain recognizable Anime4Up HTML")
     if not trusted_url(final_url):
-        raise RuntimeError("episode page redirected outside approved Anime4Up origins")
+        if not is_secure_hostname(final_url):
+            raise RuntimeError("episode page redirected to an invalid or insecure origin")
+        # A previously unknown domain is accepted only as the final URL of a request to an
+        # approved Anime4Up origin when its HTTPS response has recognizable site markup.
+        TRUSTED_HOSTS.add((urlsplit(final_url).hostname or "").lower())
 
     controls = EpisodeControls()
     controls.feed(html)
