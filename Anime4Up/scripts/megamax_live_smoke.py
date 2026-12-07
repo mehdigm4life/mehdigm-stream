@@ -522,7 +522,11 @@ def extract_earnvids(opener, mirror: Mirror, megamax_url: str) -> tuple[str, str
             for match in re.finditer(r"file\s*:\s*[\"'](https?://[^\"']+\.m3u8[^\"']*)[\"']", combined):
                 found.append(match.group(1))
         if not found:
-            SMOKE_DIAGNOSTICS.append(f"EarnVids /{prefix} page exposed no recognized HLS URL")
+            markers = (
+                f"m3u8={'.m3u8' in combined}, hls4={'hls4' in combined}, "
+                f"packed={'eval(function' in text}, bytes={len(text)}"
+            )
+            SMOKE_DIAGNOSTICS.append(f"EarnVids /{prefix} page exposed no recognized HLS URL ({markers})")
         for candidate in dict.fromkeys(found):
             if probe_media(opener, candidate, final_url):
                 return candidate, final_url
@@ -638,12 +642,12 @@ def main() -> int:
         mirrors = discover_iframe_mirrors(opener, jar, mega_url, hash_id)
         mirrors.extend(discover_download_mirrors(opener, jar, mega_url, hash_id))
 
-        selected: dict[str, Mirror] = {}
+        selected: dict[str, list[Mirror]] = {provider: [] for provider in REQUIRED_PROVIDERS}
         for mirror in mirrors:
             provider = provider_for(mirror)
-            if provider and provider not in selected:
-                selected[provider] = mirror
-        missing = [provider for provider in REQUIRED_PROVIDERS if provider not in selected]
+            if provider and all(existing.url != mirror.url for existing in selected[provider]):
+                selected[provider].append(mirror)
+        missing = [provider for provider, provider_mirrors in selected.items() if not provider_mirrors]
         if missing:
             raise RuntimeError("MegaMax did not expose required mirror providers: " + ", ".join(missing))
 
@@ -654,10 +658,14 @@ def main() -> int:
         }
         resolved: list[tuple[str, str, str]] = []
         for provider in REQUIRED_PROVIDERS:
-            result = extractors[provider](opener, selected[provider], mega_url)
+            result = None
+            for mirror in selected[provider]:
+                result = extractors[provider](opener, mirror, mega_url)
+                if result:
+                    break
             if not result:
                 details = "; ".join(SMOKE_DIAGNOSTICS[-8:]) or "no provider response details"
-                raise RuntimeError(f"MegaMax {provider} mirror did not yield a playable media URL ({details})")
+                raise RuntimeError(f"MegaMax {provider} mirrors did not yield a playable media URL ({details})")
             media_url, _ = result
             parsed = urlsplit(media_url)
             resolved.append((provider, parsed.hostname or "unknown-host", safe_media_path(parsed.path)))
