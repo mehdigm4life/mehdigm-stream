@@ -31,6 +31,18 @@ TRUSTED_HOSTS = {
     "www.anime4up.rest",
     "anime4up.rest",
 }
+UNSUPPORTED_MEDIA_HOSTS = (
+    "mega.nz",
+    "vikingfile.",
+    "vik1ngfile.",
+    "vik1ngf1le.",
+    "file-upload.com",
+    "file-upload.org",
+    "nitroflare.",
+    "rapidgator.",
+    "fileserve.com",
+    "clicknupload.",
+)
 MEDIA_ID_RE = re.compile(r"^[a-f0-9]{64}$", re.IGNORECASE)
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -124,6 +136,11 @@ def normalize_play_target(raw_play: str, page_url: str) -> tuple[str, str] | Non
     return parsed.hostname.lower(), parsed.path or "/"
 
 
+def is_unsupported_media_host(host: str) -> bool:
+    normalized = host.lower()
+    return any(fragment in normalized for fragment in UNSUPPORTED_MEDIA_HOSTS)
+
+
 def fetch_episode(opener, page_url: str) -> tuple[str, EpisodeControls]:
     if not trusted_url(page_url):
         raise RuntimeError("episode URL host is not an approved Anime4Up origin")
@@ -163,9 +180,9 @@ def resolve_one(opener, page_url: str, episode_id: str, kind: str, media_ids: li
     endpoint = a4sl_endpoint(page_url)
     origin_parts = urlsplit(page_url)
     origin = f"{origin_parts.scheme}://{origin_parts.netloc}"
-    last_reason = "no response"
+    attempts: list[str] = []
 
-    for media_id in media_ids[:3]:
+    for index, media_id in enumerate(media_ids[:12], start=1):
         body = urlencode({"ep": episode_id, "kind": kind, "id": media_id}).encode("utf-8")
         request = Request(
             endpoint,
@@ -187,13 +204,14 @@ def resolve_one(opener, page_url: str, episode_id: str, kind: str, media_ids: li
             with opener.open(request, timeout=30) as response:
                 status = response.status
                 content_type = response.headers.get_content_type()
-                response_host = urlsplit(response.geturl()).hostname or "unknown-host"
+                final_response_url = response.geturl()
+                response_host = urlsplit(final_response_url).hostname or "unknown-host"
                 response_text = response.read().decode("utf-8", errors="replace")
         except HTTPError as error:
-            last_reason = f"HTTP {error.code}"
+            attempts.append(f"#{index}: HTTP {error.code}")
             continue
         except (URLError, TimeoutError) as error:
-            last_reason = type(error).__name__
+            attempts.append(f"#{index}: {type(error).__name__}")
             continue
 
         try:
@@ -201,25 +219,39 @@ def resolve_one(opener, page_url: str, episode_id: str, kind: str, media_ids: li
         except json.JSONDecodeError:
             sample = response_text[:3000].lower()
             if "just a moment" in sample or "_cf_chl_opt" in sample or "cf-browser-verification" in sample:
-                kind_hint = "Cloudflare challenge"
-            elif "<html" in sample or "<!doctype html" in sample:
+                attempts.append(f"#{index}: Cloudflare challenge (HTTP {status}, {response_host})")
+                continue
+            if not trusted_url(final_response_url):
+                redirected_target = normalize_play_target(final_response_url, page_url)
+                if redirected_target:
+                    host, _ = redirected_target
+                    if is_unsupported_media_host(host):
+                        attempts.append(f"#{index}: redirect to unsupported provider {host}")
+                        continue
+                    return redirected_target
+            if "<html" in sample or "<!doctype html" in sample:
                 kind_hint = "HTML response"
             else:
                 kind_hint = "plain-text response"
-            last_reason = f"non-JSON {kind_hint} (HTTP {status}, {content_type}, host={response_host})"
+            attempts.append(f"#{index}: non-JSON {kind_hint} (HTTP {status}, {content_type}, host={response_host})")
             continue
 
         raw_play = payload.get("play") if isinstance(payload, dict) else None
         if not isinstance(raw_play, str) or not raw_play.strip():
-            last_reason = "response had no play URL"
+            attempts.append(f"#{index}: response had no play URL")
             continue
         normalized_target = normalize_play_target(raw_play, page_url)
         if normalized_target is None:
-            last_reason = "play field was not an HTTP(S) URL"
+            attempts.append(f"#{index}: play field was not an HTTP(S) URL")
+            continue
+        host, _ = normalized_target
+        if is_unsupported_media_host(host):
+            attempts.append(f"#{index}: play URL points to unsupported provider {host}")
             continue
         return normalized_target
 
-    raise RuntimeError(f"live A4SL {kind} resolution failed ({last_reason})")
+    summary = "; ".join(attempts[-12:]) if attempts else "page exposed no media IDs"
+    raise RuntimeError(f"live A4SL {kind} resolution failed ({summary})")
 
 
 def main() -> int:

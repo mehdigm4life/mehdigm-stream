@@ -28,6 +28,7 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONObject
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import java.net.InetSocketAddress
@@ -54,6 +55,12 @@ object Anime4UpNetwork {
     private const val KEY_CF_COOKIES = "cf_cookies"
     private const val KEY_CF_UA = "cf_ua"
     private const val KEY_WORKING_PROXIES = "working_proxies_pool"
+
+    private data class PostFormResponse(
+        val code: Int,
+        val body: String,
+        val finalUrl: String,
+    )
 
     private fun safeHostForLog(url: String): String =
         runCatching { URI(url).host?.takeIf { it.isNotBlank() } }.getOrNull() ?: "<unknown-host>"
@@ -199,10 +206,29 @@ object Anime4UpNetwork {
                 "application/x-www-form-urlencoded;charset=UTF-8".toMediaType()
             )
 
-            fun accepted(response: Pair<Int, String>?): String? {
-                if (response == null || response.first !in 200..299) return null
-                if (isCloudflareChallenge(response.first, response.second)) return null
-                return response.second.takeIf { it.isNotBlank() }
+            fun accepted(response: PostFormResponse?): String? {
+                if (response == null || response.code !in 200..299) return null
+                if (isCloudflareChallenge(response.code, response.body)) return null
+                if (response.body.isBlank()) return null
+
+                // Some A4SL download IDs redirect straight to the provider (for example Mega)
+                // instead of returning JSON. Preserve that final URL as the same `play` result
+                // consumed by loadLinks; never log it because providers may include signed tokens.
+                val finalUri = runCatching { URI(response.finalUrl) }.getOrNull()
+                val finalIsAnime4Up = Anime4UpSiteUrls.originOf(response.finalUrl) != null
+                val finalIsHttp = finalUri?.scheme?.let { it in setOf("http", "https") } == true
+                if (!finalIsAnime4Up && finalIsHttp && !finalUri?.host.isNullOrBlank() &&
+                    finalUri?.rawUserInfo == null
+                ) {
+                    val hasPlayField = runCatching {
+                        JSONObject(response.body).optString("play")
+                            .let { it.isNotBlank() && it != "null" }
+                    }.getOrDefault(false)
+                    if (!hasPlayField) {
+                        return runCatching { JSONObject().put("play", response.finalUrl).toString() }.getOrNull()
+                    }
+                }
+                return response.body
             }
 
             val direct = directPost(url, body, referer, requestHeaders)
@@ -219,7 +245,7 @@ object Anime4UpNetwork {
 
             // If the direct POST hit a Cloudflare challenge, let the existing WebView flow refresh
             // the site's clearance cookie, then repeat the same same-origin request once.
-            if (direct?.first?.let { it in setOf(401, 403, 429, 503) } == true) {
+            if (direct?.code?.let { it in setOf(401, 403, 429, 503) } == true) {
                 cfMutex.withLock {
                     val activity = findActiveActivity()
                     if (activity != null) {
@@ -359,7 +385,7 @@ object Anime4UpNetwork {
         body: okhttp3.RequestBody,
         referer: String,
         extraHeaders: Map<String, String>
-    ): Pair<Int, String>? {
+    ): PostFormResponse? {
         return try {
             val reqBuilder = Request.Builder().url(url).post(body)
             buildHeaders(referer, extraHeaders).forEach { (k, v) -> reqBuilder.header(k, v) }
@@ -370,7 +396,11 @@ object Anime4UpNetwork {
                 .followSslRedirects(true)
                 .build()
             client.newCall(reqBuilder.build()).execute().use { res ->
-                res.code to res.body?.string().orEmpty()
+                PostFormResponse(
+                    code = res.code,
+                    body = res.body?.string().orEmpty(),
+                    finalUrl = res.request.url.toString(),
+                )
             }
         } catch (e: Throwable) {
             if (e is CancellationException) throw e
@@ -386,7 +416,7 @@ object Anime4UpNetwork {
         referer: String,
         extraHeaders: Map<String, String>,
         timeoutSec: Long = 10
-    ): Pair<Int, String>? {
+    ): PostFormResponse? {
         val javaProxy = parseProxySpec(proxySpec) ?: return null
         return try {
             val client = app.baseClient.newBuilder()
@@ -400,7 +430,11 @@ object Anime4UpNetwork {
             val reqBuilder = Request.Builder().url(url).post(body)
             buildHeaders(referer, extraHeaders).forEach { (k, v) -> reqBuilder.header(k, v) }
             client.newCall(reqBuilder.build()).execute().use { res ->
-                res.code to res.body?.string().orEmpty()
+                PostFormResponse(
+                    code = res.code,
+                    body = res.body?.string().orEmpty(),
+                    finalUrl = res.request.url.toString(),
+                )
             }
         } catch (e: Throwable) {
             if (e is CancellationException) throw e
