@@ -3,26 +3,25 @@ package com.anime4up
 import java.net.URI
 import java.util.Locale
 
-/** Selects the Anime4Up VNX player host independently from the site's episode-page alias. */
+/** Chooses the trusted VNX player host independently from the current episode-page alias. */
 internal object Anime4UpVnxRouting {
-    const val CANONICAL_PLAYER_ORIGIN = "https://4j.qmeh2db.shop"
+    const val LEGACY_VNX_PLAYER_ORIGIN = "https://4j.qmeh2db.shop"
     private const val LEGACY_PLAYER_HOST = "4x.c1oiijc.shop"
 
     fun playerOrigin(playerUrl: String, episodeUrl: String?): String {
-        val playerHost = runCatching { URI(playerUrl).host?.lowercase(Locale.ROOT) }.getOrNull()
-        if (playerHost == LEGACY_PLAYER_HOST) return CANONICAL_PLAYER_ORIGIN
+        val normalizedPlayerUrl = if (playerUrl.startsWith("//")) "https:$playerUrl" else playerUrl
+        val playerHost = runCatching { URI(normalizedPlayerUrl).host?.lowercase(Locale.ROOT) }.getOrNull()
 
-        val playerOrigin = Anime4UpSiteUrls.originOf(playerUrl)
-        val episodeOrigin = Anime4UpSiteUrls.originOf(episodeUrl)
+        // Older A4SL records use this retired player mirror. The HAR confirms its current VNX
+        // replacement, while newer records should keep whichever trusted origin A4SL returned.
+        if (playerHost == LEGACY_PLAYER_HOST) return LEGACY_VNX_PLAYER_ORIGIN
 
-        // A4SL can return the actual VNX host (4j) even when the episode is served through
-        // another rotating site alias. Preserve that explicit trusted player origin.
-        if (playerOrigin == CANONICAL_PLAYER_ORIGIN) return playerOrigin
-        if (playerOrigin != null && playerOrigin != episodeOrigin) return playerOrigin
+        // A4SL has returned working VNX pages on both 4j and 4k. Never overwrite an explicit
+        // trusted player origin just because it matches the episode page's rotating host.
+        Anime4UpSiteUrls.originOf(normalizedPlayerUrl)?.let { return it }
 
-        // The Dec 7 HAR shows same-origin / legacy VNX paths served from 4j. Route these paths
-        // to that observed player host rather than assuming the current episode alias also hosts
-        // VNX. The HAR alone does not establish whether alias rewriting caused the reported failure.
-        return CANONICAL_PLAYER_ORIGIN
+        // Relative VNX paths have no explicit origin, so use the verified episode origin.
+        return Anime4UpSiteUrls.originOf(episodeUrl)
+            ?: Anime4UpSiteUrls.currentBaseUrl()
     }
 }

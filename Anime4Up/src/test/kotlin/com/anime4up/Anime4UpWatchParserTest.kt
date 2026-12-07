@@ -111,6 +111,13 @@ class Anime4UpWatchParserTest {
             )
         )
         assertEquals(
+            "https://4k.qqv2tio.shop/Anime4up-S1/mal/64459/12/sub/",
+            Anime4UpWatchParser.normalizeMediaTarget(
+                "https://4k.qqv2tio.shop/Anime4up-S1/mal/64459/12/sub/",
+                "https://4k.qqv2tio.shop/episode/example/"
+            )
+        )
+        assertEquals(
             "https://uqload.vc/e/AbCd12345678",
             Anime4UpWatchParser.normalizeMediaTarget("//uqload.vc/e/AbCd12345678", episodeUrl)
         )
