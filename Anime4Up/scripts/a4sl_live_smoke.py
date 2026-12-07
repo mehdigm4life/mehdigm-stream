@@ -46,7 +46,7 @@ UNSUPPORTED_MEDIA_HOSTS = (
 MEDIA_ID_RE = re.compile(r"^[a-f0-9]{64}$", re.IGNORECASE)
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36"
+    "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 )
 
 
@@ -84,41 +84,14 @@ def trusted_url(url: str) -> bool:
         port = parsed.port
     except ValueError:
         return False
+    expected_port = 443 if parsed.scheme == "https" else 80
     return (
-        parsed.scheme == "https"
+        parsed.scheme in {"http", "https"}
         and parsed.hostname is not None
         and parsed.hostname.lower() in TRUSTED_HOSTS
         and parsed.username is None
         and parsed.password is None
-        and port in {None, 443}
-    )
-
-
-def has_verified_site_signature(html: str) -> bool:
-    if len(html) < 800:
-        return False
-    lowered = html.lower()
-    if "<title>just a moment" in lowered or "<title>attention required" in lowered:
-        return False
-    return any(
-        marker in lowered
-        for marker in ("anime4up", "anime-card-container", "anime-details", "episode-servers")
-    ) or "الحلقة" in html
-
-
-def is_secure_hostname(url: str) -> bool:
-    parsed = urlsplit(url)
-    try:
-        port = parsed.port
-    except ValueError:
-        return False
-    host = parsed.hostname or ""
-    return (
-        parsed.scheme == "https"
-        and bool(re.fullmatch(r"(?i)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}", host))
-        and parsed.username is None
-        and parsed.password is None
-        and port in {None, 443}
+        and port in {None, expected_port}
     )
 
 
@@ -129,7 +102,7 @@ def a4sl_endpoint(page_url: str) -> str:
         for part in parsed.query.split("&")
         if part and part.split("=", 1)[0].lower() != "a4sl_media"
     ]
-    query = "&".join(query_parts + ["a4sl_media=1"])
+    query = "&".join(query_parts + ["a4sl_media"])
     return urlunsplit((parsed.scheme, parsed.netloc, parsed.path, query, ""))
 
 
@@ -182,14 +155,8 @@ def fetch_episode(opener, page_url: str) -> tuple[str, EpisodeControls]:
     with opener.open(request, timeout=30) as response:
         final_url = response.geturl()
         html = response.read().decode("utf-8", errors="replace")
-    if not has_verified_site_signature(html):
-        raise RuntimeError("episode response did not contain recognizable Anime4Up HTML")
     if not trusted_url(final_url):
-        if not is_secure_hostname(final_url):
-            raise RuntimeError("episode page redirected to an invalid or insecure origin")
-        # A previously unknown domain is accepted only as the final URL of a request to an
-        # approved Anime4Up origin when its HTTPS response has recognizable site markup.
-        TRUSTED_HOSTS.add((urlsplit(final_url).hostname or "").lower())
+        raise RuntimeError("episode page redirected outside approved Anime4Up origins")
 
     controls = EpisodeControls()
     controls.feed(html)
@@ -225,7 +192,6 @@ def resolve_one(opener, page_url: str, episode_id: str, kind: str, media_ids: li
                 "Accept": "application/json",
                 "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
                 "Origin": origin,
-                "X-Requested-With": "XMLHttpRequest",
                 "Referer": page_url,
                 "Sec-Fetch-Dest": "empty",
                 "Sec-Fetch-Mode": "cors",
@@ -289,7 +255,7 @@ def resolve_one(opener, page_url: str, episode_id: str, kind: str, media_ids: li
 
 
 def main() -> int:
-    page_url = os.environ.get("ANIME4UP_EPISODE_URL", "").strip() or DEFAULT_EPISODE_URL
+    page_url = os.environ.get("ANIME4UP_EPISODE_URL", DEFAULT_EPISODE_URL).strip()
     opener = build_opener(HTTPCookieProcessor(http.cookiejar.CookieJar()))
     try:
         final_url, controls = fetch_episode(opener, page_url)

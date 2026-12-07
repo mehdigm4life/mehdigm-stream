@@ -1,121 +1,33 @@
 package com.anime4up
 
-import android.content.Context
-import android.content.SharedPreferences
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 import java.net.URI
 import java.util.Locale
-import java.util.concurrent.ConcurrentHashMap
 
-/**
- * Tracks the current Anime4Up origin from verified site redirects. Known legacy hosts are used
- * only to rebase saved links to the canonical origin; requests do not fan out across aliases.
- * Newly discovered hosts are persisted only after an HTTPS site request returns recognizable
- * Anime4Up HTML.
- */
+/** Resolves the site's current and legacy canonical hosts without trusting arbitrary referers. */
 internal object Anime4UpSiteUrls {
-    const val DEFAULT_ORIGIN = "https://4k.qqv2tio.shop"
-    private const val PREFS_NAME = "anime4up_site_origin_v1"
-    private const val KEY_CURRENT_ORIGIN = "current_origin"
-
-    private val validHostname = Regex("""(?i)^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$""")
-    private val bootstrapOrigins = listOf(
-        DEFAULT_ORIGIN,
-        "https://4j.qmeh2db.shop",
-        "https://animee4up.com",
-        "https://anime4up.com",
-        // The supplied HAR shows this branded landing mirror linking into the 4k site.
-        "https://anime4up.bond",
+    private val siteHosts = setOf(
+        "4k.qqv2tio.shop",
+        "4j.qmeh2db.shop",
+        "anime4up.com",
+        "animee4up.com",
         // Older plugin releases stored episode URLs on these Anime4Up mirrors.
-        "https://w1.anime4up.rest",
-        "https://ww.anime4up.rest",
-        "https://www.anime4up.rest",
-        "https://anime4up.rest",
+        "w1.anime4up.rest",
+        "ww.anime4up.rest",
+        "www.anime4up.rest",
+        "anime4up.rest",
     )
-    private val bootstrapHosts = bootstrapOrigins.mapNotNull { parseOrigin(it)?.host }.toSet()
-    private val discoveredHosts = ConcurrentHashMap.newKeySet<String>()
 
-    @Volatile
-    private var currentOrigin = DEFAULT_ORIGIN
-
-    @Volatile
-    private var preferences: SharedPreferences? = null
-
-    private data class ParsedOrigin(val scheme: String, val host: String, val origin: String)
-
-    @Synchronized
-    fun init(context: Context) {
-        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        preferences = prefs
-        currentOrigin = DEFAULT_ORIGIN
-        discoveredHosts.clear()
-        val savedOrigin = prefs.getString(KEY_CURRENT_ORIGIN, null) ?: return
-        val parsed = parseOrigin(savedOrigin) ?: return
-        // Older releases may have persisted an alias (for example animee4up.com). Start
-        // from the observed canonical host instead; the HTTP client follows any 3xx response.
-        if (parsed.scheme == "https" && parsed.host !in bootstrapHosts) {
-            discoveredHosts.add(parsed.host)
-            currentOrigin = parsed.origin
-        }
-    }
-
-    fun currentBaseUrl(): String = currentOrigin
-
-    /** Returns only secure, trusted Anime4Up origins. */
     fun originOf(url: String?): String? {
-        val parsed = parseOrigin(url) ?: return null
-        if (parsed.scheme != "https") return null
-        return parsed.origin.takeIf { isKnownHost(parsed.host) }
-    }
-
-    /** Rewrites old known Anime4Up links to the latest persisted HTTPS origin. */
-    fun rebaseToCurrent(url: String?): String? {
-        if (url.isNullOrBlank()) return null
-        val uri = runCatching { URI(url) }.getOrNull() ?: return null
-        val parsed = parseOrigin(url) ?: return null
-        if (!isKnownHost(parsed.host)) return null
-        val path = uri.rawPath?.takeIf { it.isNotBlank() } ?: "/"
-        val query = uri.rawQuery?.let { "?$it" }.orEmpty()
-        return "$currentOrigin$path$query"
-    }
-
-    /**
-     * Learns a rotating domain only from an HTTPS request to an already trusted origin whose
-     * final HTTPS response has recognizable Anime4Up page markup.
-     */
-    fun rememberVerifiedPage(requestUrl: String, finalUrl: String, body: String): String? {
-        if (!canTrustVerifiedPage(requestUrl, finalUrl, body)) return null
-        val final = parseOrigin(finalUrl) ?: return null
-        discoveredHosts.add(final.host)
-        currentOrigin = final.origin
-        preferences?.edit()?.putString(KEY_CURRENT_ORIGIN, final.origin)?.apply()
-        return final.origin
-    }
-
-    /** Pure predicate kept separate so redirect trust can be covered by unit tests. */
-    fun canTrustVerifiedPage(requestUrl: String, finalUrl: String, body: String): Boolean {
-        if (!Anime4UpNetwork.hasVerifiedAnime4UpPageSignature(body)) return false
-        val request = parseOrigin(requestUrl) ?: return false
-        val final = parseOrigin(finalUrl) ?: return false
-        if (request.scheme != "https" || final.scheme != "https") return false
-        // The request must begin at a trusted site origin; a trusted referer or an arbitrary
-        // response host alone must never be enough to enroll a new domain.
-        return isKnownHost(request.host)
-    }
-
-    private fun isKnownHost(host: String): Boolean =
-        host in bootstrapHosts || discoveredHosts.contains(host)
-
-    private fun parseOrigin(url: String?): ParsedOrigin? {
         if (url.isNullOrBlank()) return null
         val uri = runCatching { URI(url) }.getOrNull() ?: return null
         val host = uri.host?.lowercase(Locale.ROOT) ?: return null
-        if (!validHostname.matches(host) || uri.rawUserInfo != null) return null
+        if (host !in siteHosts || uri.rawUserInfo != null) return null
         val scheme = uri.scheme?.lowercase(Locale.ROOT)?.takeIf { it == "http" || it == "https" } ?: return null
         val expectedPort = if (scheme == "https") 443 else 80
         if (uri.port != -1 && uri.port != expectedPort) return null
-        return ParsedOrigin(scheme, host, "$scheme://$host")
+        return "$scheme://$host"
     }
 }
 
@@ -128,7 +40,7 @@ internal data class Anime4UpWatchCandidate(
 
 /**
  * A4SL does not expose server URLs in the episode HTML. It exposes opaque, per-episode IDs
- * which the page submits to `?a4sl_media=1`; the endpoint returns the actual provider URL.
+ * which the page submits to `?a4sl_media`; the endpoint returns the actual provider URL.
  */
 internal data class Anime4UpMediaRequest(
     val episodeId: String,
@@ -177,7 +89,7 @@ internal object Anime4UpWatchParser {
         val existingQuery = withoutFragment.substringAfter('?', missingDelimiterValue = "")
             .split('&')
             .filter { it.isNotBlank() && !it.substringBefore('=').equals("a4sl_media", ignoreCase = true) }
-        return "$base?${(existingQuery + "a4sl_media=1").joinToString("&")}"
+        return "$base?${(existingQuery + "a4sl_media").joinToString("&")}"
     }
 
     /** Reads the WordPress episode ID and hash-backed watch/download buttons from page HTML. */
