@@ -41,6 +41,33 @@ class Shahid4uNetworkTest {
     }
 
     @Test
+    fun acceptsAnyRedirectDomainOnlyAfterTheLoadedPageProvesTheSiteBrand() {
+        val brandedHtml = "<title>Shahid4u</title>" + "x".repeat(1500)
+        assertFalse(Shahid4uNetwork.isShahid4uHost("shhed4u.net"))
+        assertEquals(
+            "https://shhed4u.net",
+            Shahid4uNetwork.normalizeVerifiedRedirectDomain("https://shhed4u.net/episode/one", brandedHtml)
+        )
+        assertEquals(
+            "https://mirror-with-an-unlisted-name.example",
+            Shahid4uNetwork.normalizeVerifiedRedirectDomain(
+                "https://mirror-with-an-unlisted-name.example/watch/one",
+                "",
+                redirectedFromPrimary = true
+            )
+        )
+        assertNull(
+            Shahid4uNetwork.normalizeVerifiedRedirectDomain(
+                "https://unrelated.example/",
+                "<title>Unrelated</title>" + "x".repeat(1500)
+            )
+        )
+        assertNull(
+            Shahid4uNetwork.normalizeVerifiedRedirectDomain("ftp://shhed4u.net/", brandedHtml)
+        )
+    }
+
+    @Test
     fun rebasesSiteRoutesToTheNewDomainAndPreservesTheirPathAndQuery() {
         assertEquals(
             "https://shahied-4u.net/watch/a-title?season=2",

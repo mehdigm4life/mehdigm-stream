@@ -3,6 +3,7 @@ package com.shahid4u
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Context
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -85,6 +86,7 @@ object Shahid4uNetwork {
     private const val KEY_CF_COOKIES = "cf_cookies"
     private const val KEY_USER_AGENT = "user_agent"
     private const val KEY_ACTIVE_DOMAIN = "active_domain"
+    private const val KEY_VERIFIED_DYNAMIC_HOST = "verified_dynamic_host"
     private const val DOMAIN_DISCOVERY_INTERVAL_MS = 6 * 60 * 60 * 1000L
     private const val DOMAIN_DISCOVERY_RETRY_INTERVAL_MS = 5 * 60 * 1000L
     private const val DOMAIN_DISCOVERY_TIMEOUT_MS = 12_000L
@@ -98,17 +100,38 @@ object Shahid4uNetwork {
         "", "watch", "download", "m", "episode", "film", "movie", "post", "search", "category", "genre", "release-year", "api", "ajax", "server"
     )
 
-    internal fun isShahid4uHost(host: String): Boolean {
+    private fun isConfiguredShahid4uHost(host: String): Boolean {
         val labels = host.trim().lowercase().trimEnd('.').split('.')
         val registeredDomainLabel = labels.getOrNull(labels.lastIndex - 1) ?: return false
         return registeredDomainLabel in SHAHID4U_DOMAIN_LABELS
     }
 
-    internal fun normalizeShahid4uDomainUrl(candidate: String?): String? {
+    internal fun isShahid4uHost(host: String): Boolean {
+        val normalizedHost = host.trim().lowercase().trimEnd('.')
+        return isConfiguredShahid4uHost(normalizedHost) || normalizedHost == verifiedDynamicHost
+    }
+
+    private fun normalizeRedirectOrigin(candidate: String?): String? {
         val parsed = candidate?.trim()?.toHttpUrlOrNull() ?: return null
-        val host = parsed.host.lowercase()
-        if (!isShahid4uHost(host) || host.contains("google")) return null
-        return "https://$host"
+        if (parsed.username.isNotEmpty() || parsed.password.isNotEmpty()) return null
+        return "https://${parsed.host.lowercase()}"
+    }
+
+    internal fun normalizeShahid4uDomainUrl(candidate: String?): String? {
+        val origin = normalizeRedirectOrigin(candidate) ?: return null
+        val host = origin.toHttpUrlOrNull()?.host ?: return null
+        if (!isShahid4uHost(host)) return null
+        return origin
+    }
+
+    internal fun normalizeVerifiedRedirectDomain(
+        candidate: String?,
+        html: String,
+        redirectedFromPrimary: Boolean = false
+    ): String? {
+        val origin = normalizeRedirectOrigin(candidate) ?: return null
+        if (redirectedFromPrimary || isValidShahid4uHtml(200, html)) return origin
+        return null
     }
 
     internal fun rebaseShahid4uUrl(url: String, newBase: String): String? {
@@ -139,6 +162,9 @@ object Shahid4uNetwork {
     @Volatile
     var mainUrl: String = DEFAULT_MAIN_URL
         private set
+
+    @Volatile
+    private var verifiedDynamicHost: String? = null
 
     @Volatile
     var userAgent: String = DEFAULT_UA
@@ -473,13 +499,23 @@ object Shahid4uNetwork {
             runCatching {
                 val sp = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 sp.getString(KEY_USER_AGENT, null)?.takeIf { it.isNotBlank() }?.let { userAgent = it }
-                val savedDomain = sp.getString(KEY_ACTIVE_DOMAIN, null)?.takeIf { it.startsWith("http") }
-                val savedHost = savedDomain?.toHttpUrlOrNull()?.host
-                if (savedDomain != null && savedHost != null && isShahid4uHost(savedHost)) {
-                    mainUrl = savedDomain.trimEnd('/')
+                val savedDomain = sp.getString(KEY_ACTIVE_DOMAIN, null)
+                val savedBase = normalizeRedirectOrigin(savedDomain)
+                val savedHost = savedBase?.toHttpUrlOrNull()?.host
+                val savedDynamicHost = sp.getString(KEY_VERIFIED_DYNAMIC_HOST, null)
+                    ?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+                if (savedHost != null && savedDynamicHost == savedHost) {
+                    verifiedDynamicHost = savedDynamicHost
+                }
+                if (savedBase != null && savedHost != null &&
+                    (isConfiguredShahid4uHost(savedHost) || verifiedDynamicHost == savedHost)
+                ) {
+                    mainUrl = savedBase
                     sp.getString(KEY_CF_COOKIES, null)?.takeIf { it.isNotBlank() }?.let {
                         directCookies.importCookieHeader(mainUrl, it)
                     }
+                } else {
+                    verifiedDynamicHost = null
                 }
             }
         }
@@ -493,23 +529,30 @@ object Shahid4uNetwork {
             sp.edit()
                 .putString(KEY_USER_AGENT, userAgent)
                 .putString(KEY_ACTIVE_DOMAIN, mainUrl)
+                .putString(KEY_VERIFIED_DYNAMIC_HOST, verifiedDynamicHost)
                 .putString(KEY_CF_COOKIES, cookieHeader)
                 .apply()
         }
     }
 
     private fun updateDomainIfRedirected(finalUrl: String) {
-        val newBase = normalizeShahid4uDomainUrl(finalUrl) ?: return
-        if (newBase != mainUrl) {
-            mainUrl = newBase
-            lastDomainDiscoveryAt = SystemClock.elapsedRealtime()
-            lastDomainDiscoveryFailedAt = null
-            savePrefs()
+        val newBase = normalizeRedirectOrigin(finalUrl) ?: return
+        val host = newBase.toHttpUrlOrNull()?.host ?: return
+        val dynamicHost = host.takeUnless { isConfiguredShahid4uHost(it) }
+        synchronized(this) {
+            if (newBase != mainUrl || verifiedDynamicHost != dynamicHost) {
+                mainUrl = newBase
+                verifiedDynamicHost = dynamicHost
+                lastDomainDiscoveryAt = SystemClock.elapsedRealtime()
+                lastDomainDiscoveryFailedAt = null
+                savePrefs()
+            }
         }
     }
 
     /**
-     * Finds the site's current domain in an off-screen WebView, following its own redirects.
+     * Finds the site's current domain in an off-screen WebView, following cross-host redirects from
+     * the current root. Redirect destinations are trusted dynamically instead of requiring a host allowlist.
      * A verified active domain is cached for six hours; normal requests still refresh it as needed.
      */
     internal suspend fun discoverCurrentDomain(
@@ -535,7 +578,7 @@ object Shahid4uNetwork {
 
             val activity = findActiveActivity() ?: return@withLock null
             val discovered = discoverDomainInHiddenWebView(activity)
-            val targetBase = normalizeShahid4uDomainUrl(discovered)
+            val targetBase = normalizeRedirectOrigin(discovered)
             if (targetBase == null) {
                 lastDomainDiscoveryFailedAt = SystemClock.elapsedRealtime()
                 return@withLock lockedCurrent.takeIf { normalizeShahid4uDomainUrl(it) != null }
@@ -580,12 +623,17 @@ object Shahid4uNetwork {
                     return@post
                 }
                 var startUrlIndex = 0
+                var sawCrossHostRedirect = false
                 val webView = WebView(act)
                 webViewRef = webView
                 configureStealthWebView(webView, CookieManager.getInstance())
                 webView.webViewClient = object : WebViewClient() {
-                    private fun acceptCandidate(candidate: String?): Boolean {
-                        val domainUrl = normalizeShahid4uDomainUrl(candidate) ?: return false
+                    private fun acceptCandidate(candidate: String?, html: String): Boolean {
+                        val domainUrl = normalizeVerifiedRedirectDomain(
+                            candidate,
+                            html,
+                            redirectedFromPrimary = sawCrossHostRedirect
+                        ) ?: return false
                         if (!deferred.isCompleted) deferred.complete(domainUrl)
                         webView.stopLoading()
                         return true
@@ -595,6 +643,7 @@ object Shahid4uNetwork {
                         if (deferred.isCompleted) return
                         if (view != null && startUrlIndex + 1 < startUrls.size) {
                             startUrlIndex += 1
+                            sawCrossHostRedirect = false
                             view.loadUrl(startUrls[startUrlIndex])
                         } else {
                             deferred.complete(null)
@@ -602,18 +651,32 @@ object Shahid4uNetwork {
                     }
 
                     override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
-                        if (acceptCandidate(request?.url?.toString())) return true
+                        if (request?.isForMainFrame == true &&
+                            Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && request.isRedirect
+                        ) {
+                            val sourceHost = startUrls[startUrlIndex].toHttpUrlOrNull()?.host
+                            if (sourceHost != null && request.url.host != sourceHost) {
+                                sawCrossHostRedirect = true
+                            }
+                        }
                         return false
                     }
 
                     override fun onPageFinished(view: WebView?, url: String?) {
                         super.onPageFinished(view, url)
-                        if (acceptCandidate(url)) return
-                        view?.evaluateJavascript(
-                            "(function(){try{return location.href}catch(e){return ''}})()"
-                        ) { result ->
-                            if (!deferred.isCompleted) acceptCandidate(decodeJsJsonString(result))
-                        }
+                        if (deferred.isCompleted) return
+                        mainHandler.postDelayed({
+                            if (deferred.isCompleted) return@postDelayed
+                            view?.evaluateJavascript(
+                                "(function(){try{var d=document.documentElement,b=document.body;return JSON.stringify({url:location.href,html:((document.title||'')+' '+((b&&b.innerText)||'')+' '+((d&&d.outerHTML)||'')).slice(0,40000)})}catch(e){return ''}})()"
+                            ) { result ->
+                                if (deferred.isCompleted) return@evaluateJavascript
+                                val payload = decodeJsJsonString(result)
+                                    ?.let { runCatching { JSONObject(it) }.getOrNull() }
+                                    ?: return@evaluateJavascript
+                                acceptCandidate(payload.optString("url"), payload.optString("html"))
+                            }
+                        }, 900L)
                     }
 
                     override fun onReceivedError(
