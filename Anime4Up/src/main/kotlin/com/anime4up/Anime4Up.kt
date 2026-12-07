@@ -565,6 +565,12 @@ class Anime4Up : MainAPI() {
         val priority: Int
     )
 
+    private data class A4slResolutionAttempt(
+        val request: Anime4UpMediaRequest,
+        val playUrl: String?,
+        val failure: String? = null
+    )
+
     override suspend fun loadLinks(
         data: String,
         isCasting: Boolean,
@@ -625,10 +631,9 @@ class Anime4Up : MainAPI() {
         // data-a4sl-download. Resolve each one through the page's same-origin A4SL API.
         val mediaEndpoint = Anime4UpWatchParser.mediaEndpoint(episodeUrl)
         val mediaRequests = Anime4UpWatchParser.extractMediaRequests(doc)
-        var resolvedA4slCount = 0
-        if (mediaEndpoint != null && mediaRequests.isNotEmpty()) {
+        val a4slAttempts = if (mediaEndpoint != null && mediaRequests.isNotEmpty()) {
             val requestSemaphore = Semaphore(3)
-            val resolvedMedia = coroutineScope {
+            coroutineScope {
                 mediaRequests.map { mediaRequest ->
                     async {
                         requestSemaphore.withPermit {
@@ -640,29 +645,69 @@ class Anime4Up : MainAPI() {
                                     "kind" to mediaRequest.kind,
                                     "id" to mediaRequest.mediaId,
                                 )
-                            ) ?: return@withPermit null
+                            ) ?: return@withPermit A4slResolutionAttempt(
+                                request = mediaRequest,
+                                playUrl = null,
+                                failure = "network-or-http",
+                            )
 
-                            val rawPlayUrl = runCatching {
-                                JSONObject(response).optString("play").takeIf { it.isNotBlank() && it != "null" }
-                            }.getOrNull() ?: return@withPermit null
+                            val payload = runCatching { JSONObject(response) }.getOrNull()
+                                ?: return@withPermit A4slResolutionAttempt(
+                                    request = mediaRequest,
+                                    playUrl = null,
+                                    failure = "invalid-json",
+                                )
+                            val rawPlayUrl = payload.optString("play")
+                                .takeIf { it.isNotBlank() && it != "null" }
+                                ?: return@withPermit A4slResolutionAttempt(
+                                    request = mediaRequest,
+                                    playUrl = null,
+                                    failure = "json-missing-play",
+                                )
                             val playUrl = Anime4UpWatchParser.normalizeMediaTarget(rawPlayUrl, episodeUrl)
-                                ?: return@withPermit null
-                            mediaRequest to playUrl
+                                ?: return@withPermit A4slResolutionAttempt(
+                                    request = mediaRequest,
+                                    playUrl = null,
+                                    failure = "invalid-play-target",
+                                )
+                            A4slResolutionAttempt(mediaRequest, playUrl)
                         }
                     }
-                }.awaitAll().filterNotNull()
+                }.awaitAll()
             }
-            resolvedA4slCount = resolvedMedia.size
-            Log.i(TAG, "A4SL resolved $resolvedA4slCount/${mediaRequests.size} watch/download entries")
+        } else {
+            mediaRequests.map { request ->
+                A4slResolutionAttempt(request, playUrl = null, failure = "endpoint-unavailable")
+            }
+        }
+        val resolvedMedia = a4slAttempts.mapNotNull { attempt ->
+            attempt.playUrl?.let { attempt.request to it }
+        }
+        val resolvedA4slCount = resolvedMedia.size
+        if (mediaRequests.isNotEmpty()) {
+            val failures = a4slAttempts.mapNotNull { it.failure }
+                .groupingBy { it }
+                .eachCount()
+                .toSortedMap()
+                .entries
+                .joinToString(",") { (reason, count) -> "$reason=$count" }
+                .ifBlank { "none" }
+            Log.i(
+                TAG,
+                "A4SL resolved $resolvedA4slCount/${mediaRequests.size} watch/download entries; failures=$failures"
+            )
+            if (mediaEndpoint == null) {
+                Log.w(TAG, "A4SL endpoint unavailable: episode origin was not trusted")
+            }
+        }
 
-            resolvedMedia.forEach { (request, playUrl) ->
-                registerCandidate(
-                    rawUrl = playUrl,
-                    serverName = request.serverName,
-                    qualityHint = request.qualityHint,
-                    priority = request.priority
-                )
-            }
+        resolvedMedia.forEach { (request, playUrl) ->
+            registerCandidate(
+                rawUrl = playUrl,
+                serverName = request.serverName,
+                qualityHint = request.qualityHint,
+                priority = request.priority
+            )
         }
 
         // 1. Legacy watch servers may store a literal URL in data-watch. The current A4SL value

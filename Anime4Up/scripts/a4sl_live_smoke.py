@@ -288,7 +288,7 @@ def resolve_one(opener, page_url: str, episode_id: str, kind: str, media_ids: li
 
 
 def main() -> int:
-    page_url = os.environ.get("ANIME4UP_EPISODE_URL", DEFAULT_EPISODE_URL).strip()
+    page_url = os.environ.get("ANIME4UP_EPISODE_URL", "").strip() or DEFAULT_EPISODE_URL
     opener = build_opener(HTTPCookieProcessor(http.cookiejar.CookieJar()))
     try:
         final_url, controls = fetch_episode(opener, page_url)

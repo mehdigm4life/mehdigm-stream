@@ -98,16 +98,25 @@ object Anime4UpNetwork {
         val code: Int,
         val body: String,
         val finalUrl: String,
+        val contentType: String = "unknown",
     )
 
     private data class HtmlFetchResponse(
         val code: Int,
         val body: String,
         val finalUrl: String,
+        val contentType: String = "unknown",
     )
 
     private fun safeHostForLog(url: String): String =
         runCatching { URI(url).host?.takeIf { it.isNotBlank() } }.getOrNull() ?: "<unknown-host>"
+
+    private fun safeMimeForLog(value: String?): String =
+        value.orEmpty()
+            .substringBefore(';')
+            .filter { it.isLetterOrDigit() || it in "/.-+_" }
+            .take(80)
+            .ifBlank { "unknown" }
 
     const val DEFAULT_UA =
         "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
@@ -232,8 +241,13 @@ object Anime4UpNetwork {
      */
     suspend fun postForm(url: String, referer: String, fields: Map<String, String>): String? =
         withContext(Dispatchers.IO) {
-            val targetOrigin = Anime4UpSiteUrls.originOf(url) ?: return@withContext null
+            val targetOrigin = Anime4UpSiteUrls.originOf(url)
+            if (targetOrigin == null) {
+                Log.w(TAG, "A4SL POST rejected locally: untrusted endpoint host=${safeHostForLog(url)}")
+                return@withContext null
+            }
             if (Anime4UpSiteUrls.originOf(referer) != targetOrigin || fields.isEmpty() || fields.size > 8) {
+                Log.w(TAG, "A4SL POST rejected locally: referer/origin or form shape invalid for host=${safeHostForLog(url)}")
                 return@withContext null
             }
 
@@ -253,6 +267,14 @@ object Anime4UpNetwork {
             val body = encodedBody.toRequestBody(
                 "application/x-www-form-urlencoded;charset=UTF-8".toMediaType()
             )
+
+            fun failureCategory(response: PostFormResponse?): String {
+                if (response == null) return "transport"
+                if (isCloudflareChallenge(response.code, response.body)) return "cloudflare-${response.code}"
+                if (response.code !in 200..299) return "http-${response.code}"
+                if (response.body.isBlank()) return "empty-body"
+                return "unclassified"
+            }
 
             fun accepted(response: PostFormResponse?): String? {
                 if (response == null || response.code !in 200..299) return null
@@ -283,31 +305,57 @@ object Anime4UpNetwork {
             accepted(direct)?.let { return@withContext it }
 
             // Reuse already-verified proxies if the episode page had to be loaded through one.
+            val proxyFailures = LinkedHashMap<String, Int>()
+            var cachedProxyAttempts = 0
             for (proxySpec in workingProxies.toList().take(12)) {
+                cachedProxyAttempts++
                 val response = proxyPost(url, body, proxySpec, referer, requestHeaders, timeoutSec = 14)
                 accepted(response)?.let {
                     proxyFailCounts.remove(proxySpec)
                     return@withContext it
                 }
+                val category = failureCategory(response)
+                proxyFailures[category] = (proxyFailures[category] ?: 0) + 1
             }
 
             // If the direct POST hit a Cloudflare challenge, let the existing WebView flow refresh
             // the site's clearance cookie, then repeat the same same-origin request once.
+            var clearanceRetry = "not-needed"
             if (direct?.code?.let { it in setOf(401, 403, 429, 503) } == true) {
                 cfMutex.withLock {
                     val activity = findActiveActivity()
-                    if (activity != null) {
-                        val solved = solveCloudflareWithWebView(activity, referer, cachedUa)
-                        if (!solved?.cookies.isNullOrBlank()) {
-                            cachedCookies = solved!!.cookies
-                            if (!solved.userAgent.isNullOrBlank()) cachedUa = solved.userAgent
-                            savePrefs()
-                            accepted(directPost(url, body, referer, requestHeaders))
-                                ?.let { return@withContext it }
-                        }
+                    if (activity == null) {
+                        clearanceRetry = "no-active-activity"
+                        return@withLock
                     }
+                    val solved = solveCloudflareWithWebView(activity, referer, cachedUa)
+                    if (solved?.cookies.isNullOrBlank()) {
+                        clearanceRetry = "no-clearance-cookie"
+                        return@withLock
+                    }
+                    cachedCookies = solved!!.cookies
+                    if (!solved.userAgent.isNullOrBlank()) cachedUa = solved.userAgent
+                    savePrefs()
+                    val retry = directPost(url, body, referer, requestHeaders)
+                    accepted(retry)?.let {
+                        clearanceRetry = "accepted"
+                        return@withContext it
+                    }
+                    clearanceRetry = failureCategory(retry)
                 }
             }
+
+            val proxySummary = if (proxyFailures.isEmpty()) "none" else {
+                proxyFailures.entries.joinToString(",") { (reason, count) -> "$reason=$count" }
+            }
+            val directSummary = direct?.let {
+                "${failureCategory(it)}-http-${it.code}-mime-${it.contentType}-chars-${it.body.length}"
+            } ?: failureCategory(null)
+            Log.w(
+                TAG,
+                "A4SL POST exhausted for host=${safeHostForLog(url)}; direct=$directSummary; " +
+                    "cached_proxies=$cachedProxyAttempts($proxySummary); clearance_retry=$clearanceRetry"
+            )
             null
         }
 
@@ -326,18 +374,29 @@ object Anime4UpNetwork {
         requireSiteSignature: Boolean = true,
         validator: ((String) -> Boolean)? = null
     ): HtmlFetchResponse? = withContext(Dispatchers.IO) {
-        fun isAcceptable(code: Int, body: String): Boolean {
-            if (code !in 200..399) return false
-            if (isCloudflareChallenge(code, body)) return false
-            if (requireSiteSignature && !isValidAnime4UpHtml(body)) return false
-            if (validator != null && !validator(body)) return false
-            return true
+        fun rejectionReason(code: Int, body: String): String? {
+            if (isCloudflareChallenge(code, body)) return "cloudflare-challenge"
+            if (code !in 200..399) return "http-$code"
+            if (requireSiteSignature && !isValidAnime4UpHtml(body)) return "site-signature-missing"
+            if (validator != null && !validator(body)) return "custom-validator-rejected"
+            return null
         }
+
+        fun isAcceptable(code: Int, body: String): Boolean = rejectionReason(code, body) == null
 
         // 1. Try direct connection first (fastest path for residential/mobile connections).
         val directResponse = directGet(url, referer, extraHeaders)
-        if (directResponse != null && isAcceptable(directResponse.code, directResponse.body)) {
+        val directRejection = directResponse?.let { rejectionReason(it.code, it.body) }
+        if (directResponse != null && directRejection == null) {
             return@withContext directResponse
+        }
+        if (validator != null && directResponse != null) {
+            Log.w(
+                TAG,
+                "Direct HTML rejected host=${safeHostForLog(url)} final_host=${safeHostForLog(directResponse.finalUrl)} " +
+                    "http=${directResponse.code} mime=${directResponse.contentType} chars=${directResponse.body.length} " +
+                    "reason=${directRejection ?: "unknown"}"
+            )
         }
         val directWasCloudflareChallenge = directResponse?.let {
             isCloudflareChallenge(it.code, it.body)
@@ -380,7 +439,10 @@ object Anime4UpNetwork {
                     Anime4UpProxyPolicy.CLOUDFLARE_SOLVER_COOLDOWN_MS,
                 )
                 val hasClearance = cachedCookies?.contains("cf_clearance", ignoreCase = true) == true
-                if (coolingDown && !hasClearance) return@withLock null
+                if (coolingDown && !hasClearance) {
+                    if (validator != null) Log.w(TAG, "Cloudflare solver cooling down for host=$host without clearance cookie")
+                    return@withLock null
+                }
 
                 // Another concurrent page may have refreshed cookies while this request waited.
                 val retry = directGet(url, referer, extraHeaders)
@@ -390,7 +452,11 @@ object Anime4UpNetwork {
                 }
                 if (coolingDown) return@withLock null
 
-                val activity = findActiveActivity() ?: return@withLock null
+                val activity = findActiveActivity()
+                if (activity == null) {
+                    if (validator != null) Log.w(TAG, "Cloudflare challenge remains for host=$host; no active Activity for WebView solver")
+                    return@withLock null
+                }
                 cloudflareSolverAttempts[host] = now
                 val solved = solveCloudflareWithWebView(activity, url, cachedUa)
                 if (!solved?.cookies.isNullOrBlank()) {
@@ -401,15 +467,23 @@ object Anime4UpNetwork {
                     if (solved.cookies?.contains("cf_clearance", ignoreCase = true) == true) {
                         directGet(url, referer, extraHeaders)?.let { response ->
                             if (isAcceptable(response.code, response.body)) return@withContext response
+                            if (validator != null) {
+                                Log.w(TAG, "Cloudflare retry rejected for host=$host: http=${response.code} reason=${rejectionReason(response.code, response.body)}")
+                            }
                         }
+                    } else if (validator != null) {
+                        Log.w(TAG, "WebView solver returned no cf_clearance cookie for host=$host")
                     }
+                } else if (validator != null) {
+                    Log.w(TAG, "WebView solver returned no cookies for host=$host")
                 }
             }
         }
 
         // 4. Bounded proxy discovery. A failed discovery is memoized briefly so concurrent
         // homepage sections do not serially redownload feeds and test hundreds of dead proxies.
-        proxyMutex.withLock {
+        var proxyDiscoveryState = "not-run"
+        val discoveredResponse = proxyMutex.withLock {
             val host = safeHostForLog(url)
             val newlyAvailable = workingProxies.toList()
                 .filterNot { it in attemptedProxies || deadProxies.contains(it) }
@@ -432,19 +506,34 @@ object Anime4UpNetwork {
                     Anime4UpProxyPolicy.DISCOVERY_FAILURE_COOLDOWN_MS,
                 )
             ) {
+                proxyDiscoveryState = "cooldown"
                 return@withLock null
             }
 
+            proxyDiscoveryState = "running"
             val discovered = discoverWorkingProxyAndFetch(
                 url, referer, extraHeaders, requireSiteSignature, validator
             )
             if (discovered == null) {
                 proxyDiscoveryFailures[host] = SystemClock.elapsedRealtime()
+                proxyDiscoveryState = "no-working-proxy"
             } else {
                 proxyDiscoveryFailures.remove(host)
+                proxyDiscoveryState = "recovered"
             }
             discovered
         }
+        if (discoveredResponse == null && validator != null) {
+            val directSummary = directResponse?.let {
+                "http=${it.code},mime=${it.contentType},reason=${directRejection ?: "unknown"}"
+            } ?: "transport-unavailable"
+            Log.w(
+                TAG,
+                "HTML fetch exhausted for host=${safeHostForLog(url)}; direct=$directSummary; " +
+                    "cached_proxy_attempts=${attemptedProxies.size}; proxy_discovery=$proxyDiscoveryState"
+            )
+        }
+        discoveredResponse
     }
 
     private fun directGet(
@@ -466,11 +555,12 @@ object Anime4UpNetwork {
                     code = res.code,
                     body = res.body?.string().orEmpty(),
                     finalUrl = res.request.url.toString(),
+                    contentType = safeMimeForLog(res.header("Content-Type")),
                 )
             }
         } catch (e: Throwable) {
             if (e is CancellationException) throw e
-            Log.d(TAG, "directGet failed for ${safeHostForLog(url)} (${e.javaClass.simpleName})")
+            Log.w(TAG, "directGet failed for ${safeHostForLog(url)} (${e.javaClass.simpleName})")
             null
         }
     }
@@ -495,11 +585,12 @@ object Anime4UpNetwork {
                     code = res.code,
                     body = res.body?.string().orEmpty(),
                     finalUrl = res.request.url.toString(),
+                    contentType = safeMimeForLog(res.header("Content-Type")),
                 )
             }
         } catch (e: Throwable) {
             if (e is CancellationException) throw e
-            Log.d(TAG, "directPost failed (${e.javaClass.simpleName})")
+            Log.w(TAG, "directPost failed for ${safeHostForLog(url)} (${e.javaClass.simpleName})")
             null
         }
     }
@@ -529,6 +620,7 @@ object Anime4UpNetwork {
                     code = res.code,
                     body = res.body?.string().orEmpty(),
                     finalUrl = res.request.url.toString(),
+                    contentType = safeMimeForLog(res.header("Content-Type")),
                 )
             }
         } catch (e: Throwable) {
@@ -576,6 +668,7 @@ object Anime4UpNetwork {
                     code = res.code,
                     body = res.body?.string().orEmpty(),
                     finalUrl = res.request.url.toString(),
+                    contentType = safeMimeForLog(res.header("Content-Type")),
                 )
             }
         } catch (e: Throwable) {

@@ -4,9 +4,19 @@ on:
   workflow_dispatch:
     inputs:
       live_smoke:
-        description: Resolve one live watch and one download through A4SL
+        description: Probe live A4SL, VNX player HTML/HLS, watch, and download
         required: false
         default: false
+        type: boolean
+      episode_url:
+        description: Optional episode URL to probe (defaults to the checked-in smoke episode)
+        required: false
+        default: ""
+        type: string
+      publish_artifact:
+        description: Commit the generated plugin artifact and catalog size to this branch
+        required: false
+        default: true
         type: boolean
 
 permissions:
@@ -31,6 +41,9 @@ jobs:
       - name: Set up Android SDK
         uses: android-actions/setup-android@v4
 
+      - name: Run Anime4Up live-diagnostic helper tests
+        run: python3 -m unittest discover -s Anime4Up/scripts -p 'test_a4sl_live_diagnostic.py' -v
+
       - name: Grant execute permission for gradlew
         run: chmod +x gradlew
 
@@ -41,13 +54,27 @@ jobs:
           ./gradlew :Anime4Up:clean :Anime4Up:testDebugUnitTest :Anime4Up:make --no-daemon --console=plain --stacktrace 2>&1 | tee /tmp/anime4up-gradle.log
           test -s Anime4Up/build/Anime4Up.cs3
 
+      - name: Diagnose live A4SL and VNX response path
+        id: a4sl_vnx_diagnostic
+        if: ${{ inputs.live_smoke }}
+        continue-on-error: true
+        env:
+          ANIME4UP_EPISODE_URL: ${{ inputs.episode_url }}
+        run: python3 Anime4Up/scripts/a4sl_live_diagnostic.py
+
       - name: Verify live A4SL watch and download resolution
         if: ${{ inputs.live_smoke }}
+        env:
+          ANIME4UP_EPISODE_URL: ${{ inputs.episode_url }}
         run: python3 Anime4Up/scripts/a4sl_live_smoke.py
 
       - name: Verify live MegaMax EarnVids, LuluStream, and Mixdrop playback
         if: ${{ inputs.live_smoke }}
         run: python3 Anime4Up/scripts/megamax_live_smoke.py
+
+      - name: Fail the run when A4SL/VNX diagnosis found a broken path
+        if: ${{ always() && inputs.live_smoke && steps.a4sl_vnx_diagnostic.outcome == 'failure' }}
+        run: exit 1
 
       - name: Report Gradle failure details
         if: failure()
@@ -73,6 +100,7 @@ jobs:
           path: Anime4Up/build/Anime4Up.cs3
 
       - name: Copy plugin artifact and sync catalog size
+        if: ${{ inputs.publish_artifact }}
         run: |
           mkdir -p build
           cp -f Anime4Up/build/Anime4Up.cs3 build/Anime4Up.cs3
@@ -102,6 +130,7 @@ jobs:
           PY
 
       - name: Commit and push built Anime4Up plugin
+        if: ${{ inputs.publish_artifact }}
         run: |
           git config --local user.email "github-actions[bot]@users.noreply.github.com"
           git config --local user.name "github-actions[bot]"
