@@ -32,11 +32,16 @@ jobs:
           status=${PIPESTATUS[0]}
           if [ "$status" -ne 0 ]; then
             python3 - <<'PY'
+          import re
           from pathlib import Path
           lines = Path("/tmp/topcinema-gradle.log").read_text(errors="replace").splitlines()
-          for line in lines[-35:]:
+          markers = ("unresolved reference", "type mismatch", "overload resolution", "none of the following", "no value passed", "too many arguments", "expecting ", "cannot infer", "not enough information", "compilation error")
+          diagnostics = [line for line in lines if re.search(r"\be:\s+.*\.kt:", line) or any(marker in line.lower() for marker in markers)]
+          if not diagnostics:
+              diagnostics = lines[-12:]
+          for line in diagnostics[:8]:
               line = line.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
-              print(f"::error title=TopCinema Gradle output::{line[:1000]}")
+              print(f"::error title=TopCinema Gradle diagnostic::{line[:1000]}")
           PY
             exit "$status"
           fi
