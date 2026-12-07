@@ -45,7 +45,7 @@ import kotlin.coroutines.suspendCoroutine
  */
 object Anime4UpNetwork {
     private const val TAG = "Anime4UpNet"
-    private const val PREFS_NAME = "anime4up_net_prefs_v2"
+    private const val PREFS_NAME = "anime4up_net_prefs_v3"
     private const val KEY_CF_COOKIES = "cf_cookies"
     private const val KEY_CF_UA = "cf_ua"
     private const val KEY_WORKING_PROXIES = "working_proxies_pool"
