@@ -2223,10 +2223,10 @@ open class Anime4UpVnxPlayerExtractor : ExtractorApi() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ) {
-        // The VNX API can return a dedicated player origin (4j) even when the episode page
-        // was opened on another rotating alias such as 4k or animee4up.com. Keep those origins
-        // separate: the HAR records working VNX pages on 4j, while rewriting onto the episode
-        // alias yields an empty player page and ultimately CloudStream's "No Links Found".
+        // The HAR records the VNX player on 4j, which can differ from the episode page's
+        // rotating alias (such as 4k or animee4up.com). Keep the player origin separate from
+        // the episode origin. This is a routing hypothesis from the HAR, not proof of the
+        // reported failure's root cause; loadLinks/player diagnostics below help verify it.
         val episodeOrigin = Anime4UpSiteUrls.originOf(referer) ?: Anime4UpSiteUrls.currentBaseUrl()
         val episodeReferer = referer?.takeIf { it.startsWith("http") } ?: "$episodeOrigin/"
         val siteOrigin = Anime4UpVnxRouting.playerOrigin(url, episodeReferer)

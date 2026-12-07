@@ -20,9 +20,9 @@ internal object Anime4UpVnxRouting {
         if (playerOrigin == CANONICAL_PLAYER_ORIGIN) return playerOrigin
         if (playerOrigin != null && playerOrigin != episodeOrigin) return playerOrigin
 
-        // Same-origin / legacy VNX paths were served from 4j in the Dec 7 HAR. Do not rewrite
-        // them onto a different landing alias such as animee4up.com, where the player route
-        // returns no playable page.
+        // The Dec 7 HAR shows same-origin / legacy VNX paths served from 4j. Route these paths
+        // to that observed player host rather than assuming the current episode alias also hosts
+        // VNX. The HAR alone does not establish whether alias rewriting caused the reported failure.
         return CANONICAL_PLAYER_ORIGIN
     }
 }
