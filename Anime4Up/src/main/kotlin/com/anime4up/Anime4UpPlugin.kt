@@ -33,6 +33,7 @@ class Anime4UpPlugin : Plugin() {
         registerExtractorAPI(Anime4UpVnxDirectExtractor())
         registerExtractorAPI(Anime4UpFourSharedExtractor())
         registerExtractorAPI(Anime4UpGoFileExtractor())
+        registerExtractorAPI(Anime4UpWorkUploadExtractor())
         registerExtractorAPI(Anime4UpMoshahdaExtractor())
         registerExtractorAPI(Anime4UpUpnShareExtractor())
         registerExtractorAPI(Anime4UpStreamP2PExtractor())

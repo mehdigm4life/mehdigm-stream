@@ -17,7 +17,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
@@ -26,12 +28,14 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
+import org.jsoup.Jsoup
 import org.jsoup.parser.Parser
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.URI
 import java.net.URLDecoder
+import java.nio.charset.StandardCharsets
 import java.security.KeyPairGenerator
 import java.security.MessageDigest
 import java.security.Signature
@@ -189,7 +193,7 @@ object Anime4UpExtractorSuite {
         "mega.nz",          // client-side AES-CTR browser-only decryption without SDK
         "vikingfile.",      // interactive Cloudflare Turnstile gate
         "vik1ngfile.",
-        "workupload.com",   // interactive bot captcha on API
+        "vik1ngf1le.",     // redirect host observed in Anime4Up.har
         "file-upload.com",  // multi-step countdown captcha
         "file-upload.org",
         "nitroflare.",      // premium/captcha-only filelocker
@@ -286,6 +290,9 @@ object Anime4UpExtractorSuite {
                 }
                 host.contains("mediafire.com") -> {
                     Anime4UpMediaFireExtractor().extractWithHint(url, referer, qualityHint, effectiveCallback)
+                }
+                host.contains("workupload.com") || hintLow.contains("workupload") -> {
+                    Anime4UpWorkUploadExtractor().extractWithHint(url, referer, qualityHint, effectiveCallback)
                 }
                 host.contains("voe.sx") || hintLow.contains("voe") -> {
                     Anime4UpVoeExtractor().extractWithHint(url, referer, qualityHint, subtitleCallback, effectiveCallback)
@@ -2114,7 +2121,7 @@ open class Anime4UpVnxPlayerExtractor : ExtractorApi() {
     ) {
         // The supplied mirror currently redirects to `animee4up.com`; retain that exact host
         // for the player path, Origin, and Referer instead of falling back to the mirror.
-        val siteOrigin = Anime4UpSiteUrls.originOf(referer) ?: "https://4j.qmeh2db.shop"
+        val siteOrigin = Anime4UpSiteUrls.originOf(referer) ?: "https://animee4up.com"
         val episodeReferer = referer?.takeIf { it.startsWith("http") } ?: "$siteOrigin/"
 
         // Rewrite `4x.c1oiijc.shop/Anime4up-S1/...` or `Anime4up-S2/...` directly onto
@@ -2470,7 +2477,7 @@ open class Anime4UpVnxPlayerExtractor : ExtractorApi() {
 
 class Anime4UpVnxDirectExtractor : Anime4UpVnxPlayerExtractor() {
     override val name = "Anime4Up Direct"
-    override val mainUrl = "https://4j.qmeh2db.shop"
+    override val mainUrl = "https://animee4up.com"
 }
 
 class Anime4UpFourSharedExtractor : ExtractorApi() {
@@ -2581,6 +2588,164 @@ class Anime4UpGoFileExtractor : ExtractorApi() {
                 callback = callback
             )
         }
+    }
+}
+
+class Anime4UpWorkUploadExtractor : ExtractorApi() {
+    override val name = "WorkUpload"
+    override val mainUrl = "https://workupload.com"
+    override val requiresReferer = false
+
+    override suspend fun getUrl(
+        url: String,
+        referer: String?,
+        subtitleCallback: (SubtitleFile) -> Unit,
+        callback: (ExtractorLink) -> Unit
+    ) {
+        extractWithHint(url, referer, null, callback)
+    }
+
+    suspend fun extractWithHint(
+        url: String,
+        referer: String?,
+        qualityHint: String?,
+        callback: (ExtractorLink) -> Unit
+    ) {
+        val fileId = Regex("""workupload\.com/(?:file|start)/([A-Za-z0-9]+)""", RegexOption.IGNORE_CASE)
+            .find(url)?.groupValues?.get(1) ?: return
+        val pageUrl = "$mainUrl/file/$fileId"
+        val requestHeaders = mapOf("User-Agent" to Anime4UpExtractorUtils.UA)
+
+        var pageHtml = try {
+            app.get(pageUrl, referer = referer, headers = requestHeaders).text
+        } catch (error: Throwable) {
+            if (error is kotlinx.coroutines.CancellationException) throw error
+            return
+        }
+
+        // WorkUpload uses a bounded SHA-256 proof-of-work before exposing the download API.
+        if (pageHtml.contains("solvePuzzle", ignoreCase = true) || pageHtml.contains("/puzzle", ignoreCase = true)) {
+            val puzzleText = try {
+                app.get(
+                    "$mainUrl/puzzle",
+                    referer = pageUrl,
+                    headers = requestHeaders + mapOf(
+                        "Accept" to "application/json",
+                        "X-Requested-With" to "XMLHttpRequest"
+                    )
+                ).text
+            } catch (error: Throwable) {
+                if (error is kotlinx.coroutines.CancellationException) throw error
+                return
+            }
+            val puzzleData = runCatching { JSONObject(puzzleText).optJSONObject("data") }.getOrNull() ?: return
+            val puzzle = puzzleData.optString("puzzle")
+            val targets = puzzleData.optJSONArray("find") ?: return
+            if (puzzle.isBlank() || targets.length() == 0) return
+
+            val targetHashes = HashSet<String>(targets.length())
+            for (index in 0 until targets.length()) {
+                targets.optString(index).trim().lowercase().takeIf { it.isNotBlank() }?.let(targetHashes::add)
+            }
+            if (targetHashes.isEmpty()) return
+
+            val solutions = solveWorkUploadPuzzle(
+                puzzle = puzzle,
+                targetHashes = targetHashes,
+                range = puzzleData.optInt("range", 50_000).coerceIn(0, 200_000)
+            )
+            if (solutions.isEmpty()) return
+
+            try {
+                app.post(
+                    url = "$mainUrl/captcha",
+                    data = mapOf("captcha" to (solutions.joinToString(" ") + " ")),
+                    referer = pageUrl,
+                    headers = requestHeaders + mapOf("X-Requested-With" to "XMLHttpRequest")
+                ).text
+                pageHtml = app.get(pageUrl, referer = pageUrl, headers = requestHeaders).text
+            } catch (error: Throwable) {
+                if (error is kotlinx.coroutines.CancellationException) throw error
+                return
+            }
+        }
+
+        val pageDoc = Jsoup.parse(pageHtml, pageUrl)
+        val fileDescription = (pageDoc.title() + " " + pageDoc.select("th, td, h1, span.filename").text()).lowercase()
+        if (listOf(".zip", ".rar", ".7z").any(fileDescription::contains)) return
+
+        val startUrl = "$mainUrl/start/$fileId"
+        try {
+            app.get(startUrl, referer = pageUrl, headers = requestHeaders).text
+        } catch (error: Throwable) {
+            if (error is kotlinx.coroutines.CancellationException) throw error
+            return
+        }
+
+        val serverText = try {
+            app.get(
+                "$mainUrl/api/file/getDownloadServer/$fileId",
+                referer = startUrl,
+                headers = requestHeaders + mapOf(
+                    "Accept" to "application/json",
+                    "X-Requested-With" to "XMLHttpRequest"
+                )
+            ).text
+        } catch (error: Throwable) {
+            if (error is kotlinx.coroutines.CancellationException) throw error
+            return
+        }
+        val directUrl = runCatching {
+            JSONObject(serverText).optJSONObject("data")?.optString("url")?.trim()
+        }.getOrNull()?.takeIf { it.startsWith("http://") || it.startsWith("https://") } ?: return
+        val parsedUrl = runCatching { URI(directUrl) }.getOrNull() ?: return
+        if (parsedUrl.host.isNullOrBlank() || parsedUrl.rawUserInfo != null) return
+
+        val quality = Anime4UpExtractorUtils.parseQualityValue(qualityHint, pageDoc.title())
+        val qualityTag = Anime4UpExtractorUtils.formatQualityTag(quality)
+        val label = if (qualityTag.isNotBlank()) "$name ($qualityTag)" else name
+        Anime4UpExtractorUtils.emitVideo(
+            source = name,
+            label = label,
+            videoUrl = directUrl,
+            referer = "$mainUrl/",
+            quality = quality,
+            headers = mapOf(
+                "User-Agent" to Anime4UpExtractorUtils.UA,
+                "Referer" to "$mainUrl/"
+            ),
+            callback = callback
+        )
+    }
+
+    private suspend fun solveWorkUploadPuzzle(
+        puzzle: String,
+        targetHashes: Set<String>,
+        range: Int
+    ): List<String> = withContext(Dispatchers.Default) {
+        val coroutineContext = currentCoroutineContext()
+        val prefix = puzzle.toByteArray(StandardCharsets.UTF_8)
+        val digest = MessageDigest.getInstance("SHA-256")
+        val hexChars = "0123456789abcdef".toCharArray()
+        val hexBuffer = CharArray(64)
+        val solutions = ArrayList<String>(targetHashes.size)
+
+        for (nonce in 0 until range) {
+            if ((nonce and 0xFFF) == 0) coroutineContext.ensureActive()
+            digest.reset()
+            digest.update(prefix)
+            val bytes = digest.digest(nonce.toString().toByteArray(StandardCharsets.UTF_8))
+            for (index in bytes.indices) {
+                val value = bytes[index].toInt() and 0xFF
+                hexBuffer[index * 2] = hexChars[value ushr 4]
+                hexBuffer[index * 2 + 1] = hexChars[value and 0x0F]
+            }
+            if (String(hexBuffer) in targetHashes) {
+                solutions.add(nonce.toString())
+                if (solutions.size >= targetHashes.size) break
+            }
+        }
+        solutions
     }
 }
 
