@@ -47,9 +47,46 @@ import kotlin.coroutines.suspendCoroutine
  * Resilient networking layer for Anime4Up:
  *  1. Direct HTTP with realistic Chrome Mobile headers & persisted `cf_clearance` cookies.
  *  2. Silent Android WebView Turnstile/JS solver when running inside CloudStream on Android.
- *  3. Multi-source HTTP/SOCKS5 proxy harvester, pool & concurrent tester across 9 feeds
- *     when Cloudflare challenges the client's IP/VPN.
+ *  3. Bounded HTTP/SOCKS5 proxy fallback across public feeds when direct access is blocked.
+ *     Discovery is capped and negatively cached briefly so a failed page load stays responsive.
  */
+internal object Anime4UpProxyPolicy {
+    const val MAX_DISCOVERY_CANDIDATES = 72
+    const val MAX_CACHED_PROXY_ATTEMPTS = 3
+    const val DISCOVERY_FAILURE_COOLDOWN_MS = 60_000L
+    const val CLOUDFLARE_SOLVER_COOLDOWN_MS = 60_000L
+
+    fun selectCandidates(
+        sourceLists: List<List<String>>,
+        excluded: Set<String> = emptySet(),
+        limit: Int = MAX_DISCOVERY_CANDIDATES,
+    ): List<String> {
+        if (limit <= 0) return emptyList()
+
+        val selected = LinkedHashSet<String>()
+        var index = 0
+        while (selected.size < limit) {
+            var foundCandidate = false
+            for (source in sourceLists) {
+                if (index >= source.size) continue
+                foundCandidate = true
+                val candidate = source[index].trim()
+                if (candidate.isNotEmpty() && candidate !in excluded) {
+                    selected.add(candidate)
+                    if (selected.size >= limit) break
+                }
+            }
+            if (!foundCandidate) break
+            index++
+        }
+        return selected.toList()
+    }
+
+    fun isCooldownElapsed(nowMs: Long, lastFailureAtMs: Long?, cooldownMs: Long): Boolean =
+        lastFailureAtMs == null || nowMs < lastFailureAtMs || cooldownMs <= 0L ||
+            nowMs - lastFailureAtMs >= cooldownMs
+}
+
 object Anime4UpNetwork {
     private const val TAG = "Anime4UpNet"
     private const val PREFS_NAME = "anime4up_net_prefs_v3"
@@ -105,6 +142,8 @@ object Anime4UpNetwork {
     private val proxyMutex = Mutex()
     private val cfMutex = Mutex()
     private val deadProxies = ConcurrentHashMap.newKeySet<String>()
+    private val proxyDiscoveryFailures = ConcurrentHashMap<String, Long>()
+    private val cloudflareSolverAttempts = ConcurrentHashMap<String, Long>()
 
     fun init(context: Context) {
         appContext = context.applicationContext
@@ -296,18 +335,24 @@ object Anime4UpNetwork {
         }
 
         // 1. Try direct connection first (fastest path for residential/mobile connections).
-        directGet(url, referer, extraHeaders)?.let { response ->
-            if (isAcceptable(response.code, response.body)) return@withContext response
+        val directResponse = directGet(url, referer, extraHeaders)
+        if (directResponse != null && isAcceptable(directResponse.code, directResponse.body)) {
+            return@withContext directResponse
         }
+        val directWasCloudflareChallenge = directResponse?.let {
+            isCloudflareChallenge(it.code, it.body)
+        } == true
 
-        // 2. Try verified working proxies from pool (tolerate transient hiccups up to 3 strikes).
-        for (proxySpec in workingProxies.toList()) {
+        // 2. Try only a few known-good proxies once each. Repeating slow public proxies here
+        // made a failed homepage request consume most of CloudStream's two-minute page timeout.
+        val attemptedProxies = HashSet<String>()
+        for (proxySpec in workingProxies.toList().take(Anime4UpProxyPolicy.MAX_CACHED_PROXY_ATTEMPTS)) {
+            attemptedProxies.add(proxySpec)
             if (deadProxies.contains(proxySpec)) {
                 workingProxies.remove(proxySpec)
                 continue
             }
-            val attempt = proxyGet(url, proxySpec, referer, extraHeaders, timeoutSec = 14)
-                ?: proxyGet(url, proxySpec, referer, extraHeaders, timeoutSec = 14)
+            val attempt = proxyGet(url, proxySpec, referer, extraHeaders, timeoutSec = 4)
             if (attempt != null && isAcceptable(attempt.code, attempt.body)) {
                 proxyFailCounts.remove(proxySpec)
                 return@withContext attempt
@@ -322,32 +367,56 @@ object Anime4UpNetwork {
             }
         }
 
-        // 3. Try silent Android WebView Cloudflare Cookie Solver if an Activity is available.
-        cfMutex.withLock {
-            directGet(url, referer, extraHeaders)?.let { response ->
-                if (isAcceptable(response.code, response.body)) return@withContext response
-            }
+        // 3. Run the WebView solver only for an actual Cloudflare challenge, and at most once
+        // per host per cooldown window. Ordinary HTTP/network failures do not benefit from it.
+        if (directWasCloudflareChallenge) {
+            cfMutex.withLock {
+                val host = safeHostForLog(url)
+                val now = SystemClock.elapsedRealtime()
+                val previousAttempt = cloudflareSolverAttempts[host]
+                val coolingDown = !Anime4UpProxyPolicy.isCooldownElapsed(
+                    now,
+                    previousAttempt,
+                    Anime4UpProxyPolicy.CLOUDFLARE_SOLVER_COOLDOWN_MS,
+                )
+                val hasClearance = cachedCookies?.contains("cf_clearance", ignoreCase = true) == true
+                if (coolingDown && !hasClearance) return@withLock null
 
-            val activity = findActiveActivity()
-            if (activity != null) {
+                // Another concurrent page may have refreshed cookies while this request waited.
+                val retry = directGet(url, referer, extraHeaders)
+                if (retry != null) {
+                    if (isAcceptable(retry.code, retry.body)) return@withContext retry
+                    if (!isCloudflareChallenge(retry.code, retry.body)) return@withLock null
+                }
+                if (coolingDown) return@withLock null
+
+                val activity = findActiveActivity() ?: return@withLock null
+                cloudflareSolverAttempts[host] = now
                 val solved = solveCloudflareWithWebView(activity, url, cachedUa)
                 if (!solved?.cookies.isNullOrBlank()) {
                     cachedCookies = solved!!.cookies
                     if (!solved.userAgent.isNullOrBlank()) cachedUa = solved.userAgent
                     savePrefs()
 
-                    directGet(url, referer, extraHeaders)?.let { response ->
-                        if (isAcceptable(response.code, response.body)) return@withContext response
+                    if (solved.cookies?.contains("cf_clearance", ignoreCase = true) == true) {
+                        directGet(url, referer, extraHeaders)?.let { response ->
+                            if (isAcceptable(response.code, response.body)) return@withContext response
+                        }
                     }
                 }
             }
         }
 
-        // 4. Multi-source Proxy Harvester & Concurrent Failover.
+        // 4. Bounded proxy discovery. A failed discovery is memoized briefly so concurrent
+        // homepage sections do not serially redownload feeds and test hundreds of dead proxies.
         proxyMutex.withLock {
-            for (proxySpec in workingProxies.toList()) {
-                if (deadProxies.contains(proxySpec)) continue
-                val response = proxyGet(url, proxySpec, referer, extraHeaders, timeoutSec = 14) ?: continue
+            val host = safeHostForLog(url)
+            val newlyAvailable = workingProxies.toList()
+                .filterNot { it in attemptedProxies || deadProxies.contains(it) }
+                .take(Anime4UpProxyPolicy.MAX_CACHED_PROXY_ATTEMPTS)
+            for (proxySpec in newlyAvailable) {
+                attemptedProxies.add(proxySpec)
+                val response = proxyGet(url, proxySpec, referer, extraHeaders, timeoutSec = 4) ?: continue
                 if (isAcceptable(response.code, response.body)) {
                     proxyFailCounts.remove(proxySpec)
                     return@withContext response
@@ -355,7 +424,26 @@ object Anime4UpNetwork {
             }
 
             if (deadProxies.size > 600) deadProxies.clear()
-            discoverWorkingProxyAndFetch(url, referer, extraHeaders, requireSiteSignature, validator)
+            val now = SystemClock.elapsedRealtime()
+            val lastFailure = proxyDiscoveryFailures[host]
+            if (!Anime4UpProxyPolicy.isCooldownElapsed(
+                    now,
+                    lastFailure,
+                    Anime4UpProxyPolicy.DISCOVERY_FAILURE_COOLDOWN_MS,
+                )
+            ) {
+                return@withLock null
+            }
+
+            val discovered = discoverWorkingProxyAndFetch(
+                url, referer, extraHeaders, requireSiteSignature, validator
+            )
+            if (discovered == null) {
+                proxyDiscoveryFailures[host] = SystemClock.elapsedRealtime()
+            } else {
+                proxyDiscoveryFailures.remove(host)
+            }
+            discovered
         }
     }
 
@@ -476,7 +564,7 @@ object Anime4UpNetwork {
                 .proxy(javaProxy)
                 .connectTimeout(timeoutSec, TimeUnit.SECONDS)
                 .readTimeout(timeoutSec, TimeUnit.SECONDS)
-                .callTimeout(timeoutSec + 4, TimeUnit.SECONDS)
+                .callTimeout(timeoutSec + 2, TimeUnit.SECONDS)
                 .followRedirects(true)
                 .followSslRedirects(true)
                 .build()
@@ -505,8 +593,9 @@ object Anime4UpNetwork {
                         .header("User-Agent", DESKTOP_UA)
                         .build()
                     val client = app.baseClient.newBuilder()
-                        .connectTimeout(7, TimeUnit.SECONDS)
-                        .readTimeout(8, TimeUnit.SECONDS)
+                        .connectTimeout(4, TimeUnit.SECONDS)
+                        .readTimeout(5, TimeUnit.SECONDS)
+                        .callTimeout(7, TimeUnit.SECONDS)
                         .build()
                     client.newCall(req).execute().use { res ->
                         if (!res.isSuccessful) return@async emptyList()
@@ -518,27 +607,19 @@ object Anime4UpNetwork {
                             .map { line -> if (line.contains("://")) line else "$proto://$line" }
                             .toList()
                     }
-                } catch (_: Throwable) {
+                } catch (e: Throwable) {
+                    if (e is CancellationException) throw e
                     emptyList()
                 }
             }
         }.map { it.await() }
 
-        // Round-robin interleave across all feeds so every source gets tested immediately
-        val interleaved = LinkedHashSet<String>()
-        val maxLen = perSourceLists.maxOfOrNull { it.size } ?: 0
-        for (i in 0 until maxLen) {
-            for (list in perSourceLists) {
-                if (i < list.size) {
-                    val spec = list[i]
-                    if (!deadProxies.contains(spec)) {
-                        interleaved.add(spec)
-                    }
-                }
-            }
-            if (interleaved.size >= 400) break
-        }
-        interleaved.toList()
+        // Round-robin across feeds, but keep the initial probe bounded. Testing every
+        // scraped endpoint can outlive CloudStream's 120-second main-page timeout.
+        Anime4UpProxyPolicy.selectCandidates(
+            sourceLists = perSourceLists,
+            excluded = deadProxies,
+        )
     }
 
     private suspend fun discoverWorkingProxyAndFetch(
@@ -563,7 +644,7 @@ object Anime4UpNetwork {
                         if (firstWinner.isCompleted && workingProxies.size >= 4) return@async
                         sem.withPermit {
                             if (firstWinner.isCompleted && workingProxies.size >= 4) return@withPermit
-                            val res = proxyGet(url, spec, referer, extraHeaders, timeoutSec = 9)
+                            val res = proxyGet(url, spec, referer, extraHeaders, timeoutSec = 4)
                             if (res != null) {
                                 val valid = res.code in 200..399 &&
                                     !isCloudflareChallenge(res.code, res.body) &&
@@ -599,8 +680,9 @@ object Anime4UpNetwork {
                     resolvedHtml = winnerPair.second
                 }
             }
-        } catch (_: Throwable) {
-            // Return resolvedHtml if captured before cancellation
+        } catch (e: Throwable) {
+            if (e is CancellationException) throw e
+            // Return resolvedHtml if captured before a non-cancellation failure.
         }
         return resolvedHtml
     }
