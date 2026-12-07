@@ -277,7 +277,7 @@ object Anime4UpExtractorSuite {
         // Deduplicate VOE /e/ID and /ID
         Regex("""voe\.sx/(?:e/)?([A-Za-z0-9]{8,})""", RegexOption.IGNORE_CASE)
             .find(clean)?.groupValues?.get(1)?.let { return "voe:$it" }
-        // Deduplicate Anime4up-S1 & Anime4up-S2 across 4x.c1oiijc.shop and 4j.qmeh2db.shop mirrors
+        // Deduplicate Anime4up-S paths across legacy and rotating 4x/4j/4k host mirrors
         Regex("""/(anime4up-s\d+/[^?#]+?)/?(?:[?#].*)?$""", RegexOption.IGNORE_CASE)
             .find(clean)?.groupValues?.get(1)?.lowercase()?.let { return "vnx:$it" }
 
@@ -2223,16 +2223,15 @@ open class Anime4UpVnxPlayerExtractor : ExtractorApi() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ) {
-        // The HAR records the VNX player on 4j, which can differ from the episode page's
-        // rotating alias (such as 4k or animee4up.com). Keep the player origin separate from
-        // the episode origin. This is a routing hypothesis from the HAR, not proof of the
-        // reported failure's root cause; loadLinks/player diagnostics below help verify it.
+        // A4SL HAR captures show valid VNX players on both 4j and 4k. Keep the trusted host
+        // from the resolved player URL; the episode page may use a different rotating alias.
+        // Only relative player paths should inherit the episode origin.
         val episodeOrigin = Anime4UpSiteUrls.originOf(referer) ?: Anime4UpSiteUrls.currentBaseUrl()
         val episodeReferer = referer?.takeIf { it.startsWith("http") } ?: "$episodeOrigin/"
         val siteOrigin = Anime4UpVnxRouting.playerOrigin(url, episodeReferer)
 
-        // Rewrite legacy `4x.c1oiijc.shop` and same-origin VNX paths onto the known VNX player
-        // origin, then add a cache-buster so W3 Total Cache does not serve stale player markup.
+        // Keep the selected trusted player origin when rebuilding its path, then add a cache-buster
+        // so W3 Total Cache does not serve stale player markup.
         val vnxPathMatch = Regex("""/(Anime4up-S(\d+)/[^?#]+)""", RegexOption.IGNORE_CASE).find(url)
         val serverIndex = vnxPathMatch?.groupValues?.get(2)
         val canonicalPlayerUrl = if (vnxPathMatch != null) {

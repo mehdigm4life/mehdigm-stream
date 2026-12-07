@@ -5,7 +5,18 @@ import org.junit.Test
 
 class Anime4UpVnxRoutingTest {
     @Test
-    fun prefersExplicitTrustedPlayerOriginOverTheEpisodeAlias() {
+    fun preservesSameOriginVnxPlayerOnFourKAsCapturedInAnime4upServersHar() {
+        assertEquals(
+            "https://4k.qqv2tio.shop",
+            Anime4UpVnxRouting.playerOrigin(
+                "https://4k.qqv2tio.shop/Anime4up-S1/mal/64459/12/sub/",
+                "https://4k.qqv2tio.shop/episode/fool-night-12/",
+            ),
+        )
+    }
+
+    @Test
+    fun preservesExplicitFourJPlayerOriginWhenEpisodeUsesAnotherAlias() {
         assertEquals(
             "https://4j.qmeh2db.shop",
             Anime4UpVnxRouting.playerOrigin(
@@ -16,18 +27,18 @@ class Anime4UpVnxRoutingTest {
     }
 
     @Test
-    fun movesSameOriginVnxPathOffTheEpisodeLandingAlias() {
+    fun preservesExplicitFourKPlayerOriginWhenEpisodeUsesAnotherAlias() {
         assertEquals(
-            "https://4j.qmeh2db.shop",
+            "https://4k.qqv2tio.shop",
             Anime4UpVnxRouting.playerOrigin(
-                "https://animee4up.com/Anime4up-S1/mal/64459/12/sub/",
+                "https://4k.qqv2tio.shop/Anime4up-S4/mal/64459/12/sub/",
                 "https://animee4up.com/episode/fool-night-12/",
             ),
         )
     }
 
     @Test
-    fun mapsLegacyVnxMirrorToTheCurrentHarObservedPlayerOrigin() {
+    fun mapsRetiredFourXPlayerMirrorToTheObservedFourJOrigin() {
         assertEquals(
             "https://4j.qmeh2db.shop",
             Anime4UpVnxRouting.playerOrigin(
@@ -38,12 +49,23 @@ class Anime4UpVnxRoutingTest {
     }
 
     @Test
-    fun preservesAnExplicitDifferentTrustedPlayerOrigin() {
+    fun resolvesRelativeVnxPathAgainstTrustedEpisodeOrigin() {
         assertEquals(
             "https://4k.qqv2tio.shop",
             Anime4UpVnxRouting.playerOrigin(
-                "https://4k.qqv2tio.shop/Anime4up-S1/mal/64459/12/sub/",
-                "https://animee4up.com/episode/fool-night-12/",
+                "/Anime4up-S1/mal/64459/12/sub/",
+                "https://4k.qqv2tio.shop/episode/fool-night-12/",
+            ),
+        )
+    }
+
+    @Test
+    fun ignoresUntrustedPlayerHostAndFallsBackToTrustedEpisodeOrigin() {
+        assertEquals(
+            "https://4k.qqv2tio.shop",
+            Anime4UpVnxRouting.playerOrigin(
+                "https://untrusted.example/Anime4up-S1/mal/64459/12/sub/",
+                "https://4k.qqv2tio.shop/episode/fool-night-12/",
             ),
         )
     }
