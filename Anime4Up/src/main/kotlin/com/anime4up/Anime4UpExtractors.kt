@@ -3320,9 +3320,11 @@ class Anime4UpEarnVidsExtractor : ExtractorApi() {
             if (candidateStreams.isEmpty()) continue
 
             val qVal = Anime4UpExtractorUtils.parseQualityValue(qualityHint)
+            // EarnVids' player sends the origin root as Referer for its cross-origin HLS requests.
+            val streamReferer = streamRefererFor(finalEmbedUrl)
             val streamHeaders = mapOf(
                 "User-Agent" to Anime4UpExtractorUtils.UA,
-                "Referer" to finalEmbedUrl,
+                "Referer" to streamReferer,
                 "Origin" to finalOrigin
             )
             for (hlsUrl in candidateStreams) {
@@ -3330,7 +3332,7 @@ class Anime4UpEarnVidsExtractor : ExtractorApi() {
                     source = name,
                     label = name,
                     m3u8Url = hlsUrl,
-                    referer = finalEmbedUrl,
+                    referer = streamReferer,
                     headers = streamHeaders,
                     fallbackQuality = qVal,
                     callback = callback
@@ -3339,6 +3341,9 @@ class Anime4UpEarnVidsExtractor : ExtractorApi() {
             return
         }
     }
+
+    internal fun streamRefererFor(embedUrl: String): String =
+        "${Anime4UpExtractorUtils.originOf(embedUrl) ?: mainUrl}/"
 
     private fun resolveEarnVidsStreamUrl(raw: String, origin: String): String? {
         val clean = raw.trim().replace("\\/", "/")
