@@ -9,9 +9,10 @@ import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 
 /**
- * Tracks the current Anime4Up origin from verified site redirects. Fixed bootstrap hosts allow
- * previously saved episode URLs to keep working; newly discovered hosts are persisted only after
- * a request anchored to a trusted site origin returns recognizable Anime4Up HTML over HTTPS.
+ * Tracks the current Anime4Up origin from verified site redirects. Known legacy hosts are used
+ * only to rebase saved links to the canonical origin; requests do not fan out across aliases.
+ * Newly discovered hosts are persisted only after an HTTPS site request returns recognizable
+ * Anime4Up HTML.
  */
 internal object Anime4UpSiteUrls {
     const val DEFAULT_ORIGIN = "https://4k.qqv2tio.shop"
@@ -24,6 +25,8 @@ internal object Anime4UpSiteUrls {
         "https://4j.qmeh2db.shop",
         "https://animee4up.com",
         "https://anime4up.com",
+        // The supplied HAR shows this branded landing mirror linking into the 4k site.
+        "https://anime4up.bond",
         // Older plugin releases stored episode URLs on these Anime4Up mirrors.
         "https://w1.anime4up.rest",
         "https://ww.anime4up.rest",
@@ -49,30 +52,15 @@ internal object Anime4UpSiteUrls {
         discoveredHosts.clear()
         val savedOrigin = prefs.getString(KEY_CURRENT_ORIGIN, null) ?: return
         val parsed = parseOrigin(savedOrigin) ?: return
+        // Older releases may have persisted an alias (for example animee4up.com). Start
+        // from the observed canonical host instead; the HTTP client follows any 3xx response.
         if (parsed.scheme == "https" && parsed.host !in bootstrapHosts) {
             discoveredHosts.add(parsed.host)
-            currentOrigin = parsed.origin
-        } else if (parsed.scheme == "https") {
             currentOrigin = parsed.origin
         }
     }
 
     fun currentBaseUrl(): String = currentOrigin
-
-    /** Re-tries known entry points with the same path so any working alias can redirect forward. */
-    fun redirectCandidates(url: String?): List<String> {
-        if (url.isNullOrBlank()) return emptyList()
-        val parsed = parseOrigin(url) ?: return emptyList()
-        if (!isKnownHost(parsed.host)) return emptyList()
-        val uri = runCatching { URI(url) }.getOrNull() ?: return emptyList()
-        val path = uri.rawPath?.takeIf { it.isNotBlank() } ?: "/"
-        val query = uri.rawQuery?.let { "?$it" }.orEmpty()
-        val origins = (listOf(currentOrigin, parsed.origin) + bootstrapOrigins).distinct()
-        return origins.mapNotNull { origin ->
-            val candidate = "$origin$path$query"
-            candidate.takeIf { originOf(it) != null }
-        }
-    }
 
     /** Returns only secure, trusted Anime4Up origins. */
     fun originOf(url: String?): String? {

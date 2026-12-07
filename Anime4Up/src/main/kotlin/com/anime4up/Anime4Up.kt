@@ -78,17 +78,18 @@ class Anime4Up : MainAPI() {
     }
 
     private suspend fun fetchSiteDocument(url: String, referer: String? = null): Document? {
-        val candidates = Anime4UpSiteUrls.redirectCandidates(url)
-        if (candidates.isEmpty()) return null
-        for (candidate in candidates) {
-            val candidateOrigin = Anime4UpSiteUrls.originOf(candidate)
-            val candidateReferer = referer?.takeIf { Anime4UpSiteUrls.originOf(it) == candidateOrigin }
-                ?: "${candidateOrigin ?: mainUrl}/"
-            val document = Anime4UpNetwork.fetchDocument(candidate, referer = candidateReferer) ?: continue
-            refreshMainUrl()
-            return document
-        }
-        return null
+        // The HAR shows the site serving directly at 4k.qqv2tio.shop; its old animee4up.com
+        // links (and the anime4up.bond landing mirror) point back to that site. Rebase once and
+        // let OkHttp follow actual 3xx responses such as 4d -> animee4up.com -> 4k, without probing aliases.
+        val requestUrl = Anime4UpSiteUrls.rebaseToCurrent(url) ?: return null
+        val requestOrigin = Anime4UpSiteUrls.originOf(requestUrl) ?: return null
+        val requestReferer = referer
+            ?.let { Anime4UpSiteUrls.rebaseToCurrent(it) }
+            ?.takeIf { Anime4UpSiteUrls.originOf(it) == requestOrigin }
+            ?: "$requestOrigin/"
+        val document = Anime4UpNetwork.fetchDocument(requestUrl, referer = requestReferer) ?: return null
+        refreshMainUrl()
+        return document
     }
 
     override val mainPage: List<MainPageData>
