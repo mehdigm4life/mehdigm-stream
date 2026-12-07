@@ -1,6 +1,7 @@
 package com.anime4up
 
 import android.util.Base64
+import android.util.Log
 import com.lagradost.cloudstream3.DubStatus
 import com.lagradost.cloudstream3.Episode
 import com.lagradost.cloudstream3.HomePageList
@@ -48,6 +49,7 @@ class Anime4Up : MainAPI() {
     )
 
     companion object {
+        private const val TAG = "Anime4UpLinks"
         private val EPISODE_NUM_REGEX = Regex(
             """(?i)(?:الحلقة|حلقة|الفلم|الفيلم|فيلم|فلم|الأوفا|اوفا|الخاصة|episode|ep)[^\d٠-٩]{0,18}([\d٠-٩]+)"""
         )
@@ -573,7 +575,10 @@ class Anime4Up : MainAPI() {
         // again through an HTTP redirect; fetchDocument validates and remembers that final origin.
         refreshMainUrl()
         val requestedEpisodeUrl = Anime4UpSiteUrls.rebaseToCurrent(data) ?: data
-        val doc = fetchSiteDocument(requestedEpisodeUrl, referer = "$mainUrl/") ?: return false
+        val doc = fetchSiteDocument(requestedEpisodeUrl, referer = "$mainUrl/") ?: run {
+            Log.w(TAG, "Episode page fetch failed at ${Anime4UpSiteUrls.originOf(requestedEpisodeUrl) ?: "unknown origin"}")
+            return false
+        }
         val episodeUrl = doc.location().takeIf { it.isNotBlank() } ?: requestedEpisodeUrl
         if (Anime4UpSiteUrls.originOf(episodeUrl) == null) return false
 
@@ -620,6 +625,7 @@ class Anime4Up : MainAPI() {
         // data-a4sl-download. Resolve each one through the page's same-origin A4SL API.
         val mediaEndpoint = Anime4UpWatchParser.mediaEndpoint(episodeUrl)
         val mediaRequests = Anime4UpWatchParser.extractMediaRequests(doc)
+        var resolvedA4slCount = 0
         if (mediaEndpoint != null && mediaRequests.isNotEmpty()) {
             val requestSemaphore = Semaphore(3)
             val resolvedMedia = coroutineScope {
@@ -646,6 +652,8 @@ class Anime4Up : MainAPI() {
                     }
                 }.awaitAll().filterNotNull()
             }
+            resolvedA4slCount = resolvedMedia.size
+            Log.i(TAG, "A4SL resolved $resolvedA4slCount/${mediaRequests.size} watch/download entries")
 
             resolvedMedia.forEach { (request, playUrl) ->
                 registerCandidate(
@@ -724,9 +732,13 @@ class Anime4Up : MainAPI() {
             registerCandidate(a.attr("href"), a.text(), null, priority = 4)
         }
 
-        if (candidateMap.isEmpty()) return false
+        if (candidateMap.isEmpty()) {
+            Log.w(TAG, "No watch/download candidates (A4SL resolved $resolvedA4slCount/${mediaRequests.size})")
+            return false
+        }
 
         val orderedCandidates = candidateMap.values.sortedBy { it.priority }
+        Log.i(TAG, "Resolving ${orderedCandidates.size} watch/download candidates (A4SL $resolvedA4slCount/${mediaRequests.size})")
         val emittedUrls = ConcurrentHashMap.newKeySet<String>()
         val linkLock = Any()
         val dedupCallback: (ExtractorLink) -> Unit = { link ->
@@ -764,6 +776,7 @@ class Anime4Up : MainAPI() {
             }.awaitAll()
         }
 
+        Log.i(TAG, "Link resolution emitted ${emittedUrls.size}/${orderedCandidates.size} links")
         return emittedUrls.isNotEmpty()
     }
 }
