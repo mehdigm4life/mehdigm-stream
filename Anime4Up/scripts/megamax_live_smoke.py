@@ -34,6 +34,7 @@ PROVIDER_HOSTS = {
     "mixdrop": ("mixdrop.", "mxdrop.", "m1xdrop."),
 }
 REQUIRED_PROVIDERS = ("earnvids", "lulustream", "mixdrop")
+SMOKE_DIAGNOSTICS: list[str] = []
 MEDIA_CODE_RE = re.compile(r"/(?:v|d|e|embed|file|f)/([A-Za-z0-9]+)", re.IGNORECASE)
 MEGAMAX_ID_RE = re.compile(r"/(?:iframe|d|download|e|f|mirror)/([A-Za-z0-9_-]+)", re.IGNORECASE)
 PACKER_CALL_RE = re.compile(r"}\s*\(\s*(['\"])")
@@ -499,6 +500,7 @@ def extract_earnvids(opener, mirror: Mirror, megamax_url: str) -> tuple[str, str
     origin = f"{parsed.scheme}://{parsed.netloc}"
     code_info = provider_code(mirror.url, ("embed-",))
     if not code_info:
+        SMOKE_DIAGNOSTICS.append("EarnVids mirror URL had no supported media code")
         return None
     _, code = code_info
     for prefix in ("v", "embed"):
@@ -506,6 +508,7 @@ def extract_earnvids(opener, mirror: Mirror, megamax_url: str) -> tuple[str, str
         request = Request(embed_url, headers={"User-Agent": USER_AGENT, "Referer": megamax_url})
         status, final_url, text = read_response(opener, request)
         if status >= 400:
+            SMOKE_DIAGNOSTICS.append(f"EarnVids /{prefix} request returned HTTP {status}")
             continue
         combined = unpack_all(unpack_all(text))
         final_origin = f"{urlsplit(final_url).scheme}://{urlsplit(final_url).netloc}"
@@ -518,15 +521,19 @@ def extract_earnvids(opener, mirror: Mirror, megamax_url: str) -> tuple[str, str
         if not found:
             for match in re.finditer(r"file\s*:\s*[\"'](https?://[^\"']+\.m3u8[^\"']*)[\"']", combined):
                 found.append(match.group(1))
+        if not found:
+            SMOKE_DIAGNOSTICS.append(f"EarnVids /{prefix} page exposed no recognized HLS URL")
         for candidate in dict.fromkeys(found):
             if probe_media(opener, candidate, final_url):
                 return candidate, final_url
+            SMOKE_DIAGNOSTICS.append(f"EarnVids /{prefix} HLS URL failed playlist preflight")
     return None
 
 
 def extract_lulustream(opener, mirror: Mirror, megamax_url: str) -> tuple[str, str] | None:
     code_info = provider_code(mirror.url, ("embed-",))
     if not code_info:
+        SMOKE_DIAGNOSTICS.append("LuluStream mirror URL had no supported media code")
         return None
     _, code = code_info
     for host in ("luluvdo.com", "lulustream.com"):
@@ -534,27 +541,37 @@ def extract_lulustream(opener, mirror: Mirror, megamax_url: str) -> tuple[str, s
         request = Request(embed_url, headers={"User-Agent": USER_AGENT, "Referer": megamax_url})
         status, final_url, text = read_response(opener, request)
         if status >= 400:
+            SMOKE_DIAGNOSTICS.append(f"LuluStream {host} request returned HTTP {status}")
             continue
         combined = unpack_all(text)
+        found = False
         for match in re.finditer(r"[\"'](https?://[^\"']+(?:\.m3u8|/master\.txt)[^\"']*)[\"']", combined):
+            found = True
             if probe_media(opener, match.group(1), final_url):
                 return match.group(1), final_url
+        if not found:
+            SMOKE_DIAGNOSTICS.append(f"LuluStream {host} page exposed no HLS URL")
+        else:
+            SMOKE_DIAGNOSTICS.append(f"LuluStream {host} HLS URL failed playlist preflight")
     return None
 
 
 def extract_mixdrop(opener, mirror: Mirror, megamax_url: str) -> tuple[str, str] | None:
     code_info = provider_code(mirror.url, ("embed-",))
     if not code_info:
+        SMOKE_DIAGNOSTICS.append("Mixdrop mirror URL had no supported media code")
         return None
     origin, code = code_info
     embed_url = f"{origin}/e/{quote(code)}"
     request = Request(embed_url, headers={"User-Agent": USER_AGENT, "Referer": megamax_url})
     status, final_url, text = read_response(opener, request)
     if status >= 400:
+        SMOKE_DIAGNOSTICS.append(f"Mixdrop /e request returned HTTP {status}")
         return None
     combined = unpack_all(text)
     match = re.search(r"MDCore\.wurl\s*=\s*[\"']([^\"']+)[\"']", combined)
     if not match:
+        SMOKE_DIAGNOSTICS.append("Mixdrop embed page exposed no MDCore.wurl")
         return None
     raw_url = match.group(1).strip()
     if raw_url.startswith("//"):
@@ -565,7 +582,10 @@ def extract_mixdrop(opener, mirror: Mirror, megamax_url: str) -> tuple[str, str]
         video_url = origin + raw_url
     else:
         video_url = "https://" + raw_url
-    return (video_url, final_url) if probe_media(opener, video_url, final_url) else None
+    if probe_media(opener, video_url, final_url):
+        return video_url, final_url
+    SMOKE_DIAGNOSTICS.append("Mixdrop media URL failed video preflight")
+    return None
 
 
 def safe_media_path(path: str) -> str:
@@ -583,6 +603,7 @@ def probe_media(opener, media_url: str, referer: str) -> bool:
     request_headers = {
         "User-Agent": USER_AGENT,
         "Referer": referer,
+        "Origin": f"{urlsplit(referer).scheme}://{urlsplit(referer).netloc}",
         "Accept": "*/*",
     }
     if not is_hls:
@@ -635,7 +656,8 @@ def main() -> int:
         for provider in REQUIRED_PROVIDERS:
             result = extractors[provider](opener, selected[provider], mega_url)
             if not result:
-                raise RuntimeError(f"MegaMax {provider} mirror did not yield a playable media URL")
+                details = "; ".join(SMOKE_DIAGNOSTICS[-8:]) or "no provider response details"
+                raise RuntimeError(f"MegaMax {provider} mirror did not yield a playable media URL ({details})")
             media_url, _ = result
             parsed = urlsplit(media_url)
             resolved.append((provider, parsed.hostname or "unknown-host", safe_media_path(parsed.path)))
