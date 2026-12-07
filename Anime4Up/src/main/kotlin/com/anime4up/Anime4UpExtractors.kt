@@ -2206,6 +2206,9 @@ open class Anime4UpVnxPlayerExtractor : ExtractorApi() {
         val bandwidth: Long
     )
 
+    private fun safeHostForLog(url: String): String =
+        runCatching { URI(url).host?.takeIf { it.isNotBlank() } }.getOrNull() ?: "<unknown-host>"
+
     override suspend fun getUrl(
         url: String,
         referer: String?,
@@ -2356,7 +2359,7 @@ open class Anime4UpVnxPlayerExtractor : ExtractorApi() {
 
     private suspend fun fetchDirectText(url: String, headers: Map<String, String>): Pair<Int, String>? =
         withContext(Dispatchers.IO) {
-            runCatching {
+            try {
                 val reqBuilder = Request.Builder().url(url)
                 headers.forEach { (k, v) -> reqBuilder.header(k, v) }
                 val client = app.baseClient.newBuilder()
@@ -2368,7 +2371,11 @@ open class Anime4UpVnxPlayerExtractor : ExtractorApi() {
                 client.newCall(reqBuilder.build()).execute().use { res ->
                     res.code to res.body?.string().orEmpty()
                 }
-            }.getOrNull()
+            } catch (e: Throwable) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                Log.w(TAG, "VNX HLS fetch failed for host=${safeHostForLog(url)} (${e.javaClass.simpleName})")
+                null
+            }
         }
 
     /**
@@ -2390,18 +2397,31 @@ open class Anime4UpVnxPlayerExtractor : ExtractorApi() {
         callback: (ExtractorLink) -> Unit
     ): Boolean {
         var playlistBody: String? = null
+        var lastFailure = "transport-unavailable"
         for (attempt in 0 until 2) {
             val res = fetchDirectText(streamUrl, cdnHeaders)
-            if (res != null && res.first in 200..299) {
+            if (res == null) {
+                lastFailure = "transport-unavailable"
+            } else {
                 val normalized = res.second.removePrefix("\uFEFF").trim()
-                if (normalized.startsWith("#EXTM3U", ignoreCase = true)) {
+                if (res.first in 200..299 && normalized.startsWith("#EXTM3U", ignoreCase = true)) {
                     playlistBody = normalized
                     break
+                }
+                val low = normalized.take(5000).lowercase()
+                lastFailure = when {
+                    listOf("just a moment", "attention required", "cf-browser-verification", "_cf_chl_opt")
+                        .any { marker -> low.contains(marker) } -> "cloudflare-challenge-http-${res.first}"
+                    res.first !in 200..299 -> "http-${res.first}"
+                    else -> "non-m3u8-http-${res.first}-chars-${normalized.length}"
                 }
             }
             if (attempt == 0) delay(450)
         }
-        val body = playlistBody ?: return false
+        val body = playlistBody ?: run {
+            Log.w(TAG, "VNX HLS playlist unavailable host=${safeHostForLog(streamUrl)} reason=$lastFailure")
+            return false
+        }
 
         val hasSeparateAudioTrack = Regex(
             """#EXT-X-MEDIA:[^\r\n]*TYPE=AUDIO[^\r\n]*URI=["'][^"']+["']""",
