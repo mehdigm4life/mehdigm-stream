@@ -15,6 +15,13 @@ class TopCinemaProvidersTest {
     }
 
     @Test
+    fun streamtapeUsesTheHarObservedCcEmbedHost() {
+        val extractor = TCStreamTape()
+        assertEquals("Streamtape", extractor.name)
+        assertEquals("https://streamtape.cc", extractor.mainUrl)
+    }
+
+    @Test
     fun readsFirestreamIdsFromTheOriginalAndRedirectedEmbedHosts() {
         assertEquals(
             "DZATplqU",
