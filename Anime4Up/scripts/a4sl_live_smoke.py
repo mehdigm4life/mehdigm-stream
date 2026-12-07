@@ -1,0 +1,233 @@
+#!/usr/bin/env python3
+"""Resolve one live Anime4Up watch and download control through the A4SL endpoint.
+
+This intentionally prints only the resolved provider host/path, never opaque media IDs,
+response bodies, or signed URL query strings.
+"""
+
+from __future__ import annotations
+
+import http.cookiejar
+import json
+import os
+import re
+import sys
+from html.parser import HTMLParser
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlencode, urljoin, urlsplit, urlunsplit
+from urllib.request import HTTPCookieProcessor, Request, build_opener
+
+DEFAULT_EPISODE_URL = (
+    "https://animee4up.com/episode/"
+    "%d8%a7%d9%86%d9%85%d9%8a-fool-night-%d8%a7%d9%84%d8%ad%d9%84%d9%82%d8%a9-12-"
+    "%d9%85%d8%aa%d8%b1%d8%ac%d9%85%d8%a9/"
+)
+TRUSTED_HOSTS = {
+    "animee4up.com",
+    "anime4up.com",
+    "4j.qmeh2db.shop",
+    "w1.anime4up.rest",
+    "ww.anime4up.rest",
+    "www.anime4up.rest",
+    "anime4up.rest",
+}
+MEDIA_ID_RE = re.compile(r"^[a-f0-9]{64}$", re.IGNORECASE)
+USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+)
+
+
+class EpisodeControls(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.episode_id: str | None = None
+        self.watch_ids: list[str] = []
+        self.download_ids: list[str] = []
+
+    def handle_starttag(self, tag: str, attributes: list[tuple[str, str | None]]) -> None:
+        attrs = dict(attributes)
+        if attrs.get("id") == "ep-comments":
+            candidate = attrs.get("data-ep") or ""
+            if candidate.isdigit() and 0 < len(candidate) <= 12:
+                self.episode_id = candidate
+
+        watch_id = attrs.get("data-watch") or ""
+        if tag == "li" and MEDIA_ID_RE.fullmatch(watch_id):
+            self._add_unique(self.watch_ids, watch_id)
+
+        download_id = attrs.get("data-a4sl-download") or ""
+        if MEDIA_ID_RE.fullmatch(download_id):
+            self._add_unique(self.download_ids, download_id)
+
+    @staticmethod
+    def _add_unique(values: list[str], value: str) -> None:
+        if value not in values:
+            values.append(value)
+
+
+def trusted_url(url: str) -> bool:
+    parsed = urlsplit(url)
+    try:
+        port = parsed.port
+    except ValueError:
+        return False
+    expected_port = 443 if parsed.scheme == "https" else 80
+    return (
+        parsed.scheme in {"http", "https"}
+        and parsed.hostname is not None
+        and parsed.hostname.lower() in TRUSTED_HOSTS
+        and parsed.username is None
+        and parsed.password is None
+        and port in {None, expected_port}
+    )
+
+
+def a4sl_endpoint(page_url: str) -> str:
+    parsed = urlsplit(page_url)
+    query_parts = [
+        part
+        for part in parsed.query.split("&")
+        if part and part.split("=", 1)[0].lower() != "a4sl_media"
+    ]
+    query = "&".join(query_parts + ["a4sl_media"])
+    return urlunsplit((parsed.scheme, parsed.netloc, parsed.path, query, ""))
+
+
+def normalize_play_target(raw_play: str, page_url: str) -> tuple[str, str] | None:
+    raw = raw_play.strip().replace("\\/", "/").replace("&amp;", "&")
+    if not raw or any(character.isspace() or ord(character) < 32 for character in raw):
+        return None
+    if raw.lower().startswith(("javascript:", "data:", "file:")):
+        return None
+
+    if raw.startswith("//"):
+        scheme = urlsplit(page_url).scheme or "https"
+        target = f"{scheme}:{raw}"
+    elif raw.lower().startswith(("http://", "https://")):
+        target = raw
+    else:
+        first_segment = raw.split("/", 1)[0]
+        if "." in first_segment and re.fullmatch(r"(?i)[a-z0-9.-]+(?::\d+)?", first_segment):
+            target = "https://" + raw
+        else:
+            target = urljoin(page_url, raw)
+
+    parsed = urlsplit(target)
+    if (
+        parsed.scheme not in {"http", "https"}
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+    ):
+        return None
+    return parsed.hostname.lower(), parsed.path or "/"
+
+
+def fetch_episode(opener, page_url: str) -> tuple[str, EpisodeControls]:
+    if not trusted_url(page_url):
+        raise RuntimeError("episode URL host is not an approved Anime4Up origin")
+    request = Request(
+        page_url,
+        headers={
+            "User-Agent": USER_AGENT,
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": "ar,en-US;q=0.9,en;q=0.8",
+        },
+    )
+    with opener.open(request, timeout=30) as response:
+        final_url = response.geturl()
+        html = response.read().decode("utf-8", errors="replace")
+    if not trusted_url(final_url):
+        raise RuntimeError("episode page redirected outside approved Anime4Up origins")
+
+    controls = EpisodeControls()
+    controls.feed(html)
+    if not controls.episode_id:
+        match = re.search(
+            r"""(?i)(?:\bepisodeId\b|["']episodeId["'])\s*[:=]\s*["']?(\d{1,12})""",
+            html,
+        )
+        if match and int(match.group(1)) > 0:
+            controls.episode_id = match.group(1)
+    if not controls.episode_id:
+        raise RuntimeError("live episode page did not expose its A4SL episode ID")
+    if not controls.watch_ids:
+        raise RuntimeError("live episode page did not expose any hashed watch controls")
+    if not controls.download_ids:
+        raise RuntimeError("live episode page did not expose any hashed download controls")
+    return final_url, controls
+
+
+def resolve_one(opener, page_url: str, episode_id: str, kind: str, media_ids: list[str]) -> tuple[str, str]:
+    endpoint = a4sl_endpoint(page_url)
+    origin_parts = urlsplit(page_url)
+    origin = f"{origin_parts.scheme}://{origin_parts.netloc}"
+    last_reason = "no response"
+
+    for media_id in media_ids[:3]:
+        body = urlencode({"ep": episode_id, "kind": kind, "id": media_id}).encode("utf-8")
+        request = Request(
+            endpoint,
+            data=body,
+            headers={
+                "User-Agent": USER_AGENT,
+                "Accept": "application/json",
+                "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
+                "Origin": origin,
+                "Referer": page_url,
+                "Sec-Fetch-Dest": "empty",
+                "Sec-Fetch-Mode": "cors",
+                "Sec-Fetch-Site": "same-origin",
+                "Cache-Control": "no-store",
+            },
+            method="POST",
+        )
+        try:
+            with opener.open(request, timeout=30) as response:
+                payload = json.loads(response.read().decode("utf-8", errors="replace"))
+        except HTTPError as error:
+            last_reason = f"HTTP {error.code}"
+            continue
+        except (URLError, TimeoutError) as error:
+            last_reason = type(error).__name__
+            continue
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            last_reason = "non-JSON response"
+            continue
+
+        raw_play = payload.get("play") if isinstance(payload, dict) else None
+        if not isinstance(raw_play, str) or not raw_play.strip():
+            last_reason = "response had no play URL"
+            continue
+        normalized_target = normalize_play_target(raw_play, page_url)
+        if normalized_target is None:
+            last_reason = "play field was not an HTTP(S) URL"
+            continue
+        return normalized_target
+
+    raise RuntimeError(f"live A4SL {kind} resolution failed ({last_reason})")
+
+
+def main() -> int:
+    page_url = os.environ.get("ANIME4UP_EPISODE_URL", DEFAULT_EPISODE_URL).strip()
+    opener = build_opener(HTTPCookieProcessor(http.cookiejar.CookieJar()))
+    try:
+        final_url, controls = fetch_episode(opener, page_url)
+        watch_host, watch_path = resolve_one(
+            opener, final_url, controls.episode_id or "", "watch", controls.watch_ids
+        )
+        download_host, download_path = resolve_one(
+            opener, final_url, controls.episode_id or "", "download", controls.download_ids
+        )
+    except (HTTPError, URLError, TimeoutError, RuntimeError) as error:
+        print(f"::error title=Anime4Up live A4SL smoke test::{error}", file=sys.stderr)
+        return 1
+
+    print(f"A4SL watch resolved: host={watch_host} path={watch_path}")
+    print(f"A4SL download resolved: host={download_host} path={download_path}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
