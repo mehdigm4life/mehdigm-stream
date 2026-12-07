@@ -190,7 +190,6 @@ internal object Anime4UpExtractorUtils {
  */
 object Anime4UpExtractorSuite {
     internal val SKIP_HOSTS = listOf(
-        "mega.nz",          // client-side AES-CTR browser-only decryption without SDK
         "vikingfile.",      // interactive Cloudflare Turnstile gate
         "vik1ngfile.",
         "vik1ngf1le.",     // redirect host observed in Anime4Up.har
@@ -201,6 +200,31 @@ object Anime4UpExtractorSuite {
         "fileserve.com",    // video mod disabled + countdown captcha
         "clicknupload."     // multi-step captcha filelocker
     )
+
+    internal fun isMegaHost(host: String): Boolean =
+        host.lowercase() in setOf("mega.nz", "www.mega.nz", "mega.co.nz", "www.mega.co.nz")
+
+    internal fun isEarnVidsProvider(host: String, serverHint: String?): Boolean {
+        val normalizedHost = host.lowercase()
+        val hint = serverHint?.lowercase()?.trim().orEmpty()
+        return normalizedHost.contains("morencius.") || normalizedHost.contains("earnvids") ||
+            normalizedHost.contains("movearnpre.") || normalizedHost.contains("dintezuvio.") ||
+            normalizedHost.contains("dingtezuni.") || normalizedHost.contains("minochinos.") ||
+            hint.contains("earnvids")
+    }
+
+    internal fun isLuluStreamProvider(host: String, serverHint: String?): Boolean {
+        val normalizedHost = host.lowercase()
+        val hint = serverHint?.lowercase()?.trim().orEmpty()
+        return normalizedHost.contains("lulustream") || normalizedHost.contains("luluvdo") || hint.contains("lulu")
+    }
+
+    internal fun isMixdropProvider(host: String, serverHint: String?): Boolean {
+        val normalizedHost = host.lowercase()
+        val hint = serverHint?.lowercase()?.trim().orEmpty()
+        return normalizedHost.contains("mixdrop.") || normalizedHost.contains("mxdrop.") ||
+            normalizedHost.contains("m1xdrop.") || hint.contains("mixdrop")
+    }
 
     fun canonicalDedupKey(rawUrl: String): String {
         val clean = rawUrl.trim()
@@ -260,6 +284,9 @@ object Anime4UpExtractorSuite {
 
         try {
             when {
+                isMegaHost(host) -> {
+                    Anime4UpMegaExtractor().extractWithHint(url, referer, qualityHint, effectiveCallback)
+                }
                 host.contains("megamax.me") || host.contains("share4max.com") -> {
                     Anime4UpMegaMaxExtractor().extractWithHint(url, referer, qualityHint, subtitleCallback, effectiveCallback)
                 }
@@ -279,13 +306,10 @@ object Anime4UpExtractorSuite {
                 host.contains("vidara") || hintLow == "vidara" -> {
                     Anime4UpVidaraExtractor().extractWithHint(url, referer, qualityHint, subtitleCallback, effectiveCallback)
                 }
-                host.contains("morencius.") || host.contains("earnvids") || host.contains("movearnpre.") ||
-                    host.contains("dintezuvio.") || host.contains("dingtezuni.") || host.contains("minochinos.") ||
-                    hintLow == "earnvids" -> {
+                isEarnVidsProvider(host, hintLow) -> {
                     Anime4UpEarnVidsExtractor().extractWithHint(url, referer, qualityHint, effectiveCallback)
                 }
-                host.contains("mixdrop.") || host.contains("mxdrop.") || host.contains("m1xdrop.") ||
-                    hintLow == "mixdrop" -> {
+                isMixdropProvider(host, hintLow) -> {
                     Anime4UpMixdropExtractor().extractWithHint(url, referer, qualityHint, effectiveCallback)
                 }
                 host.contains("mediafire.com") -> {
@@ -319,7 +343,7 @@ object Anime4UpExtractorSuite {
                 host.contains("byse") || hintLow == "byse" -> {
                     Anime4UpByseExtractor().extractWithHint(url, referer, qualityHint, effectiveCallback)
                 }
-                host.contains("lulustream") || host.contains("luluvdo") || hintLow == "lulustream" -> {
+                isLuluStreamProvider(host, hintLow) -> {
                     Anime4UpLuluStreamExtractor().extractWithHint(url, referer, qualityHint, effectiveCallback)
                 }
                 host.contains("savefiles.") || host.contains("streamhls.") || hintLow == "savefiles" -> {
@@ -364,6 +388,46 @@ object Anime4UpExtractorSuite {
                 )
             }
         }
+    }
+}
+
+// =========================================================================
+// Public MEGA files: decrypt MEGA's AES-CTR ranges through the local stream bridge.
+// =========================================================================
+
+class Anime4UpMegaExtractor : ExtractorApi() {
+    override val name = "Mega"
+    override val mainUrl = "https://mega.nz"
+    override val requiresReferer = false
+
+    override suspend fun getUrl(
+        url: String,
+        referer: String?,
+        subtitleCallback: (SubtitleFile) -> Unit,
+        callback: (ExtractorLink) -> Unit
+    ) {
+        extractWithHint(url, referer, null, callback)
+    }
+
+    suspend fun extractWithHint(
+        url: String,
+        referer: String?,
+        qualityHint: String?,
+        callback: (ExtractorLink) -> Unit
+    ) {
+        val streamUrl = Anime4UpMegaServer.registerMegaStream(url) ?: return
+        val quality = Anime4UpExtractorUtils.parseQualityValue(qualityHint, url)
+        val qualityTag = Anime4UpExtractorUtils.formatQualityTag(quality)
+        val label = if (qualityTag.isNotEmpty()) "$name ($qualityTag)" else name
+        Anime4UpExtractorUtils.emitVideo(
+            source = name,
+            label = label,
+            videoUrl = streamUrl,
+            referer = referer ?: "$mainUrl/",
+            quality = quality,
+            headers = mapOf("User-Agent" to Anime4UpExtractorUtils.UA),
+            callback = callback,
+        )
     }
 }
 

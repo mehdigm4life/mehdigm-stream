@@ -19,7 +19,7 @@ from urllib.request import HTTPCookieProcessor, Request, build_opener
 
 DEFAULT_EPISODE_URL = (
     "https://animee4up.com/episode/"
-    "%d8%a7%d9%86%d9%85%d9%8a-fool-night-%d8%a7%d9%84%d8%ad%d9%84%d9%82%d8%a9-12-"
+    "%d8%a7%d9%86%d9%85%d9%8a-black-clover-2nd-season-%d8%a7%d9%84%d8%ad%d9%84%d9%82%d8%a9-10-"
     "%d9%85%d8%aa%d8%b1%d8%ac%d9%85%d8%a9/"
 )
 TRUSTED_HOSTS = {
@@ -32,7 +32,6 @@ TRUSTED_HOSTS = {
     "anime4up.rest",
 }
 UNSUPPORTED_MEDIA_HOSTS = (
-    "mega.nz",
     "vikingfile.",
     "vik1ngfile.",
     "vik1ngf1le.",
