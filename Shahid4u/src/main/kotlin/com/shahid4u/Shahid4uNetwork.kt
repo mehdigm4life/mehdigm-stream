@@ -94,6 +94,9 @@ object Shahid4uNetwork {
     private val SHAHID4U_DOMAIN_LABELS = setOf(
         "shiid4u", "shaeed4u", "shahied-4u", "shahied4u", "shah4u", "shahid4u", "shaahid4u", "shaahidd4u", "shahid", "shaahid"
     )
+    private val SHAHID4U_INTERNAL_PATHS = setOf(
+        "", "watch", "download", "m", "episode", "film", "movie", "post", "search", "category", "genre", "release-year", "api", "ajax", "server"
+    )
 
     internal fun isShahid4uHost(host: String): Boolean {
         val labels = host.trim().lowercase().trimEnd('.').split('.')
@@ -118,6 +121,16 @@ object Shahid4uNetwork {
             .port(parsedBase.port)
             .build()
             .toString()
+    }
+
+    internal fun canonicalizeInternalUrl(url: String, base: String = mainUrl): String {
+        val encodedUrl = encodeUrl(url)
+        val parsed = encodedUrl.toHttpUrlOrNull() ?: return encodedUrl
+        val firstPathSegment = parsed.encodedPath.trimStart('/').substringBefore('/').lowercase()
+        if (!isShahid4uHost(parsed.host) || firstPathSegment !in SHAHID4U_INTERNAL_PATHS) {
+            return encodedUrl
+        }
+        return rebaseShahid4uUrl(encodedUrl, base) ?: encodedUrl
     }
 
     private const val DEFAULT_UA =
@@ -499,7 +512,10 @@ object Shahid4uNetwork {
      * Finds the site's current domain in an off-screen WebView, following its own redirects.
      * A verified active domain is cached for six hours; normal requests still refresh it as needed.
      */
-    internal suspend fun discoverCurrentDomain(force: Boolean = false): String? {
+    internal suspend fun discoverCurrentDomain(
+        force: Boolean = false,
+        bypassFailureCooldown: Boolean = false
+    ): String? {
         ensurePrefsLoaded()
         val now = SystemClock.elapsedRealtime()
         val current = mainUrl
@@ -511,7 +527,9 @@ object Shahid4uNetwork {
             if (!force && isDomainDiscoveryFresh(lockedNow, lastDomainDiscoveryAt)) {
                 return@withLock lockedCurrent
             }
-            if (isDomainDiscoveryFresh(lockedNow, lastDomainDiscoveryFailedAt, DOMAIN_DISCOVERY_RETRY_INTERVAL_MS)) {
+            if (!bypassFailureCooldown &&
+                isDomainDiscoveryFresh(lockedNow, lastDomainDiscoveryFailedAt, DOMAIN_DISCOVERY_RETRY_INTERVAL_MS)
+            ) {
                 return@withLock lockedCurrent.takeIf { normalizeShahid4uDomainUrl(it) != null }
             }
 
@@ -643,7 +661,7 @@ object Shahid4uNetwork {
             raw.startsWith("/") -> "${base.trimEnd('/')}$raw"
             else -> "${base.trimEnd('/')}/$raw"
         }
-        return encodeUrl(full)
+        return canonicalizeInternalUrl(full, mainUrl)
     }
 
     fun encodeUrl(rawUrl: String): String {
@@ -883,8 +901,8 @@ object Shahid4uNetwork {
         val requestedUrl = encodeUrl(url)
         if (isCanaryUrl(requestedUrl)) return@withContext null
         val currentBase = mainUrl
-        val encodedUrl = rebaseShahid4uUrl(requestedUrl, currentBase) ?: requestedUrl
-        val requestReferer = referer?.let { ref -> rebaseShahid4uUrl(ref, currentBase) ?: ref }
+        val encodedUrl = canonicalizeInternalUrl(requestedUrl, currentBase)
+        val requestReferer = referer?.let { ref -> canonicalizeInternalUrl(ref, currentBase) }
 
         // 0. If previous calls proved Cloudflare requires TLS-bound WebView on this device/network, try WebView first
         if (preferWebViewTransport) {
@@ -915,6 +933,7 @@ object Shahid4uNetwork {
             val res = executeOkHttpGet(ps.client, encodedUrl, requestReferer, pace = false)
             if (res != null && isValidShahid4uHtml(res.first, res.third)) {
                 proxyFailCounts.remove(proxySpec)
+                updateDomainIfRedirected(res.second)
                 val (doc, traps) = sanitizeHtmlToDoc(res.third, res.second)
                 return@withContext SanitizedPage(
                     res.third,
@@ -1005,6 +1024,7 @@ object Shahid4uNetwork {
                 val res = executeOkHttpGet(ps.client, encodedUrl, requestReferer, pace = false)
                 if (res != null && isValidShahid4uHtml(res.first, res.third)) {
                     proxyFailCounts.remove(proxySpec)
+                    updateDomainIfRedirected(res.second)
                     val (doc, traps) = sanitizeHtmlToDoc(res.third, res.second)
                     return@withContext SanitizedPage(
                         res.third,
@@ -1032,8 +1052,10 @@ object Shahid4uNetwork {
         csrfToken: String,
         transport: TransportHandle
     ): PostResult? = withContext(Dispatchers.IO) {
-        val encodedUrl = encodeUrl(url)
+        val requestedUrl = encodeUrl(url)
+        val encodedUrl = rebaseShahid4uUrl(requestedUrl, mainUrl) ?: requestedUrl
         if (isCanaryUrl(encodedUrl)) return@withContext null
+        val activeReferer = canonicalizeInternalUrl(referer)
         paceSameSiteCall(220L)
 
         val headers = mapOf(
@@ -1043,7 +1065,7 @@ object Shahid4uNetwork {
             "X-Requested-With" to "XMLHttpRequest",
             "X-FP-Event-ID" to "",
             "Origin" to mainUrl,
-            "Referer" to encodeUrl(referer),
+            "Referer" to activeReferer,
             "Sec-Fetch-Dest" to "empty",
             "Sec-Fetch-Mode" to "cors",
             "Sec-Fetch-Site" to "same-origin"
@@ -1053,7 +1075,7 @@ object Shahid4uNetwork {
             TransportKind.WEBVIEW -> {
                 val act = findActiveActivity()
                 if (act != null) {
-                    webViewPostJson(act, encodedUrl, jsonBody, referer, csrfToken)?.let { return@withContext it }
+                    webViewPostJson(act, encodedUrl, jsonBody, activeReferer, csrfToken)?.let { return@withContext it }
                 }
                 executeOkHttpPostJson(directClient, encodedUrl, jsonBody, headers)
             }
@@ -1079,8 +1101,9 @@ object Shahid4uNetwork {
         referer: String,
         transport: TransportHandle
     ): String? = withContext(Dispatchers.IO) {
-        val absUrl = resolveUrl(url) ?: return@withContext null
+        val absUrl = resolveUrl(url, mainUrl) ?: return@withContext null
         if (isCanaryUrl(absUrl)) return@withContext null
+        val activeReferer = canonicalizeInternalUrl(referer)
 
         val parsedUrl = absUrl.toHttpUrlOrNull() ?: return@withContext null
         val isInternalM = isShahid4uHost(parsedUrl.host) && parsedUrl.encodedPath.startsWith("/m/")
@@ -1092,19 +1115,19 @@ object Shahid4uNetwork {
             TransportKind.WEBVIEW -> {
                 // Try direct no-redirect first (often /m/ doesn't enforce TLS binding once cookies exist),
                 // then fall back to WebView shouldOverrideUrlLoading redirect catcher!
-                executeNoRedirectOnce(directNoRedirectClient, absUrl, referer)
-                    ?: findActiveActivity()?.let { act -> webViewCatchExternalRedirect(act, absUrl, referer) }
+                executeNoRedirectOnce(directNoRedirectClient, absUrl, activeReferer)
+                    ?: findActiveActivity()?.let { act -> webViewCatchExternalRedirect(act, absUrl, activeReferer) }
             }
             TransportKind.PROXY -> {
                 val ps = transport.proxySpec?.let { getOrCreateProxySession(it) }
                 if (ps != null) {
-                    executeNoRedirectOnce(ps.noRedirectClient, absUrl, referer)
+                    executeNoRedirectOnce(ps.noRedirectClient, absUrl, activeReferer)
                 } else {
-                    executeNoRedirectOnce(directNoRedirectClient, absUrl, referer)
+                    executeNoRedirectOnce(directNoRedirectClient, absUrl, activeReferer)
                 }
             }
-            TransportKind.CF_KILLER -> executeNoRedirectOnce(cfKillerNoRedirectClient, absUrl, referer)
-            TransportKind.DIRECT -> executeNoRedirectOnce(directNoRedirectClient, absUrl, referer)
+            TransportKind.CF_KILLER -> executeNoRedirectOnce(cfKillerNoRedirectClient, absUrl, activeReferer)
+            TransportKind.DIRECT -> executeNoRedirectOnce(directNoRedirectClient, absUrl, activeReferer)
         }
 
         val clean = resolved?.trim()?.takeIf { it.isNotEmpty() && !isCanaryUrl(it) } ?: return@withContext null
@@ -1606,6 +1629,7 @@ object Shahid4uNetwork {
                         val res = executeOkHttpGet(ps.client, targetUrl, referer, pace = false)
                         if (res != null && isValidShahid4uHtml(res.first, res.third)) {
                             if (!workingProxies.contains(spec)) workingProxies.add(0, spec)
+                            updateDomainIfRedirected(res.second)
                             val (doc, traps) = sanitizeHtmlToDoc(res.third, res.second)
                             winner.complete(
                                 SanitizedPage(
