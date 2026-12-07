@@ -185,15 +185,28 @@ def resolve_one(opener, page_url: str, episode_id: str, kind: str, media_ids: li
         )
         try:
             with opener.open(request, timeout=30) as response:
-                payload = json.loads(response.read().decode("utf-8", errors="replace"))
+                status = response.status
+                content_type = response.headers.get_content_type()
+                response_host = urlsplit(response.geturl()).hostname or "unknown-host"
+                response_text = response.read().decode("utf-8", errors="replace")
         except HTTPError as error:
             last_reason = f"HTTP {error.code}"
             continue
         except (URLError, TimeoutError) as error:
             last_reason = type(error).__name__
             continue
-        except (json.JSONDecodeError, UnicodeDecodeError):
-            last_reason = "non-JSON response"
+
+        try:
+            payload = json.loads(response_text)
+        except json.JSONDecodeError:
+            sample = response_text[:3000].lower()
+            if "just a moment" in sample or "_cf_chl_opt" in sample or "cf-browser-verification" in sample:
+                kind_hint = "Cloudflare challenge"
+            elif "<html" in sample or "<!doctype html" in sample:
+                kind_hint = "HTML response"
+            else:
+                kind_hint = "plain-text response"
+            last_reason = f"non-JSON {kind_hint} (HTTP {status}, {content_type}, host={response_host})"
             continue
 
         raw_play = payload.get("play") if isinstance(payload, dict) else None
