@@ -1,4 +1,4 @@
-version = 11
+version = 13
 
 cloudstream {
     description = "مشاهدة وتحميل الأفلام والمسلسلات الأجنبية والآسيوية والأنمي مع دعم كل سيرفرات الموقع."
@@ -14,4 +14,9 @@ cloudstream {
     )
 
     iconUrl = "https://topcinemaa.here/wp-content/uploads/2023/05/cropped-icon-192x192.png"
+}
+
+dependencies {
+    val testImplementation by configurations
+    testImplementation("junit:junit:4.13.2")
 }

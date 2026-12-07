@@ -292,19 +292,19 @@ class TopCinema : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
-        val p = provider.lowercase()
-        val custom: ExtractorApi? = when {
-            p.contains("streamwish") -> TCStreamWish()
-            p.contains("dood") -> TCDoodstream()
-            p.contains("streamtape") -> TCStreamTape()
-            p.contains("uqload") -> TCUqload()
-            p.contains("vidtube") -> TCVidTube()
-            p.contains("okstream") -> TCOKStream()
-            p.contains("updown") -> TCUpDown()
-            p.contains("filelions") || p.contains("vidhide") -> TCEarnVids()
-            p.contains("byse") -> TCByse()
-            p.contains("lulu") -> TCLuluStream()
-            else -> null
+        val custom: ExtractorApi? = when (TopCinemaProviderRouter.kindFor(provider)) {
+            TopCinemaProviderKind.STREAM_WISH -> TCStreamWish()
+            TopCinemaProviderKind.DOODSTREAM -> TCDoodstream()
+            TopCinemaProviderKind.STREAM_TAPE -> TCStreamTape()
+            TopCinemaProviderKind.FIRESTREAM -> TCFireStream()
+            TopCinemaProviderKind.UQLOAD -> TCUqload()
+            TopCinemaProviderKind.VIDTUBE -> TCVidTube()
+            TopCinemaProviderKind.OKSTREAM -> TCOKStream()
+            TopCinemaProviderKind.UPDOWN -> TCUpDown()
+            TopCinemaProviderKind.FILELIONS -> TCEarnVids()
+            TopCinemaProviderKind.BYSE -> TCByse()
+            TopCinemaProviderKind.LULUSTREAM -> TCLuluStream()
+            null -> null
         }
         return if (custom != null) {
             custom.getUrl(embed, referer, subtitleCallback, callback)
