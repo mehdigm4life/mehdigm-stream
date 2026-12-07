@@ -24,12 +24,18 @@ import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONObject
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import java.net.InetSocketAddress
 import java.net.Proxy
+import java.net.URI
+import java.net.URLEncoder
+import java.nio.charset.StandardCharsets
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
@@ -49,6 +55,15 @@ object Anime4UpNetwork {
     private const val KEY_CF_COOKIES = "cf_cookies"
     private const val KEY_CF_UA = "cf_ua"
     private const val KEY_WORKING_PROXIES = "working_proxies_pool"
+
+    private data class PostFormResponse(
+        val code: Int,
+        val body: String,
+        val finalUrl: String,
+    )
+
+    private fun safeHostForLog(url: String): String =
+        runCatching { URI(url).host?.takeIf { it.isNotBlank() } }.getOrNull() ?: "<unknown-host>"
 
     const val DEFAULT_UA =
         "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
@@ -162,6 +177,92 @@ object Anime4UpNetwork {
         Jsoup.parse(html, url)
     }
 
+    /**
+     * Submits the site's same-origin A4SL form requests (watch and download server resolution).
+     * The endpoint is restricted to an approved Anime4Up origin, and request fields are never
+     * included in logs because the per-episode media IDs are opaque access handles.
+     */
+    suspend fun postForm(url: String, referer: String, fields: Map<String, String>): String? =
+        withContext(Dispatchers.IO) {
+            val targetOrigin = Anime4UpSiteUrls.originOf(url) ?: return@withContext null
+            if (Anime4UpSiteUrls.originOf(referer) != targetOrigin || fields.isEmpty() || fields.size > 8) {
+                return@withContext null
+            }
+
+            val requestHeaders = mapOf(
+                "Accept" to "application/json",
+                "Content-Type" to "application/x-www-form-urlencoded;charset=UTF-8",
+                "Origin" to targetOrigin,
+                "Sec-Fetch-Dest" to "empty",
+                "Sec-Fetch-Mode" to "cors",
+                "Sec-Fetch-Site" to "same-origin",
+                "Cache-Control" to "no-store",
+            )
+            val encodedBody = fields.entries.joinToString("&") { (name, value) ->
+                "${URLEncoder.encode(name, StandardCharsets.UTF_8.name())}=" +
+                    URLEncoder.encode(value, StandardCharsets.UTF_8.name())
+            }
+            val body = encodedBody.toRequestBody(
+                "application/x-www-form-urlencoded;charset=UTF-8".toMediaType()
+            )
+
+            fun accepted(response: PostFormResponse?): String? {
+                if (response == null || response.code !in 200..299) return null
+                if (isCloudflareChallenge(response.code, response.body)) return null
+                if (response.body.isBlank()) return null
+
+                // Some A4SL download IDs redirect straight to the provider (for example Mega)
+                // instead of returning JSON. Preserve that final URL as the same `play` result
+                // consumed by loadLinks; never log it because providers may include signed tokens.
+                val finalUri = runCatching { URI(response.finalUrl) }.getOrNull()
+                val finalIsAnime4Up = Anime4UpSiteUrls.originOf(response.finalUrl) != null
+                val finalIsHttp = finalUri?.scheme?.let { it in setOf("http", "https") } == true
+                if (!finalIsAnime4Up && finalIsHttp && !finalUri?.host.isNullOrBlank() &&
+                    finalUri?.rawUserInfo == null
+                ) {
+                    val hasPlayField = runCatching {
+                        JSONObject(response.body).optString("play")
+                            .let { it.isNotBlank() && it != "null" }
+                    }.getOrDefault(false)
+                    if (!hasPlayField) {
+                        return runCatching { JSONObject().put("play", response.finalUrl).toString() }.getOrNull()
+                    }
+                }
+                return response.body
+            }
+
+            val direct = directPost(url, body, referer, requestHeaders)
+            accepted(direct)?.let { return@withContext it }
+
+            // Reuse already-verified proxies if the episode page had to be loaded through one.
+            for (proxySpec in workingProxies.toList().take(12)) {
+                val response = proxyPost(url, body, proxySpec, referer, requestHeaders, timeoutSec = 14)
+                accepted(response)?.let {
+                    proxyFailCounts.remove(proxySpec)
+                    return@withContext it
+                }
+            }
+
+            // If the direct POST hit a Cloudflare challenge, let the existing WebView flow refresh
+            // the site's clearance cookie, then repeat the same same-origin request once.
+            if (direct?.code?.let { it in setOf(401, 403, 429, 503) } == true) {
+                cfMutex.withLock {
+                    val activity = findActiveActivity()
+                    if (activity != null) {
+                        val solved = solveCloudflareWithWebView(activity, referer, cachedUa)
+                        if (!solved?.cookies.isNullOrBlank()) {
+                            cachedCookies = solved!!.cookies
+                            if (!solved.userAgent.isNullOrBlank()) cachedUa = solved.userAgent
+                            savePrefs()
+                            accepted(directPost(url, body, referer, requestHeaders))
+                                ?.let { return@withContext it }
+                        }
+                    }
+                }
+            }
+            null
+        }
+
     suspend fun fetchHtml(
         url: String,
         referer: String? = null,
@@ -274,7 +375,69 @@ object Anime4UpNetwork {
             }
         } catch (e: Throwable) {
             if (e is CancellationException) throw e
-            Log.d(TAG, "directGet failed for $url: ${e.message}")
+            Log.d(TAG, "directGet failed for ${safeHostForLog(url)} (${e.javaClass.simpleName})")
+            null
+        }
+    }
+
+    private fun directPost(
+        url: String,
+        body: okhttp3.RequestBody,
+        referer: String,
+        extraHeaders: Map<String, String>
+    ): PostFormResponse? {
+        return try {
+            val reqBuilder = Request.Builder().url(url).post(body)
+            buildHeaders(referer, extraHeaders).forEach { (k, v) -> reqBuilder.header(k, v) }
+            val client = app.baseClient.newBuilder()
+                .connectTimeout(12, TimeUnit.SECONDS)
+                .readTimeout(15, TimeUnit.SECONDS)
+                .followRedirects(true)
+                .followSslRedirects(true)
+                .build()
+            client.newCall(reqBuilder.build()).execute().use { res ->
+                PostFormResponse(
+                    code = res.code,
+                    body = res.body?.string().orEmpty(),
+                    finalUrl = res.request.url.toString(),
+                )
+            }
+        } catch (e: Throwable) {
+            if (e is CancellationException) throw e
+            Log.d(TAG, "directPost failed (${e.javaClass.simpleName})")
+            null
+        }
+    }
+
+    private fun proxyPost(
+        url: String,
+        body: okhttp3.RequestBody,
+        proxySpec: String,
+        referer: String,
+        extraHeaders: Map<String, String>,
+        timeoutSec: Long = 10
+    ): PostFormResponse? {
+        val javaProxy = parseProxySpec(proxySpec) ?: return null
+        return try {
+            val client = app.baseClient.newBuilder()
+                .proxy(javaProxy)
+                .connectTimeout(timeoutSec, TimeUnit.SECONDS)
+                .readTimeout(timeoutSec, TimeUnit.SECONDS)
+                .callTimeout(timeoutSec + 4, TimeUnit.SECONDS)
+                .followRedirects(true)
+                .followSslRedirects(true)
+                .build()
+            val reqBuilder = Request.Builder().url(url).post(body)
+            buildHeaders(referer, extraHeaders).forEach { (k, v) -> reqBuilder.header(k, v) }
+            client.newCall(reqBuilder.build()).execute().use { res ->
+                PostFormResponse(
+                    code = res.code,
+                    body = res.body?.string().orEmpty(),
+                    finalUrl = res.request.url.toString(),
+                )
+            }
+        } catch (e: Throwable) {
+            if (e is CancellationException) throw e
             null
         }
     }
@@ -378,7 +541,7 @@ object Anime4UpNetwork {
         val candidates = harvestCandidateProxies()
         if (candidates.isEmpty()) return null
 
-        Log.i(TAG, "Testing ${candidates.size} multi-source proxies for $url")
+        Log.i(TAG, "Testing ${candidates.size} multi-source proxies for ${safeHostForLog(url)}")
         val firstWinner = CompletableDeferred<Pair<String, String>?>()
         val sem = Semaphore(36)
         var resolvedHtml: String? = null

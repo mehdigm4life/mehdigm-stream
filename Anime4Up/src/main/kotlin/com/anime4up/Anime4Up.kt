@@ -36,7 +36,7 @@ import java.net.URLEncoder
 import java.util.concurrent.ConcurrentHashMap
 
 class Anime4Up : MainAPI() {
-    override var mainUrl = "https://4j.qmeh2db.shop"
+    override var mainUrl = "https://animee4up.com"
     override var name = "انمي فور اب (Anime4Up)"
     override val hasMainPage = true
     override var lang = "ar"
@@ -538,8 +538,8 @@ class Anime4Up : MainAPI() {
         callback: (ExtractorLink) -> Unit
     ): Boolean {
         // Episode links are served from the site's canonical host after the new mirror redirects.
-        // Use the episode's own trusted site origin rather than always sending the old mirror as Referer.
-        val episodeOrigin = Anime4UpSiteUrls.originOf(data) ?: mainUrl
+        // Require a known Anime4Up origin so the same-origin A4SL POST cannot be sent elsewhere.
+        val episodeOrigin = Anime4UpSiteUrls.originOf(data) ?: return false
         val doc = Anime4UpNetwork.fetchDocument(data, referer = "$episodeOrigin/") ?: return false
 
         val candidateMap = LinkedHashMap<String, CandidateServer>()
@@ -571,7 +571,7 @@ class Anime4Up : MainAPI() {
             }
         }
 
-        // Parse both legacy data-watch entries and the site's current server/player markup.
+        // Parse both legacy URL-based markup and current server/player containers.
         Anime4UpWatchParser.extract(doc, data).forEach { candidate ->
             registerCandidate(
                 candidate.url,
@@ -581,9 +581,53 @@ class Anime4Up : MainAPI() {
             )
         }
 
-        // 1. Watch Servers (`ul#episode-servers li[data-watch]`)
+        // The current theme stores SHA-256-looking opaque IDs in data-watch and
+        // data-a4sl-download. Resolve each one through the page's same-origin A4SL API.
+        val mediaEndpoint = Anime4UpWatchParser.mediaEndpoint(data)
+        val mediaRequests = Anime4UpWatchParser.extractMediaRequests(doc)
+        if (mediaEndpoint != null && mediaRequests.isNotEmpty()) {
+            val requestSemaphore = Semaphore(3)
+            val resolvedMedia = coroutineScope {
+                mediaRequests.map { mediaRequest ->
+                    async {
+                        requestSemaphore.withPermit {
+                            val response = Anime4UpNetwork.postForm(
+                                url = mediaEndpoint,
+                                referer = data,
+                                fields = mapOf(
+                                    "ep" to mediaRequest.episodeId,
+                                    "kind" to mediaRequest.kind,
+                                    "id" to mediaRequest.mediaId,
+                                )
+                            ) ?: return@withPermit null
+
+                            val rawPlayUrl = runCatching {
+                                JSONObject(response).optString("play").takeIf { it.isNotBlank() && it != "null" }
+                            }.getOrNull() ?: return@withPermit null
+                            val playUrl = Anime4UpWatchParser.normalizeMediaTarget(rawPlayUrl, data)
+                                ?: return@withPermit null
+                            mediaRequest to playUrl
+                        }
+                    }
+                }.awaitAll().filterNotNull()
+            }
+
+            resolvedMedia.forEach { (request, playUrl) ->
+                registerCandidate(
+                    rawUrl = playUrl,
+                    serverName = request.serverName,
+                    qualityHint = request.qualityHint,
+                    priority = request.priority
+                )
+            }
+        }
+
+        // 1. Legacy watch servers may store a literal URL in data-watch. The current A4SL value
+        // is an opaque ID and has already been resolved above; never treat it as an episode URL.
+        // (`ul#episode-servers li[data-watch]`)
         doc.select("ul#episode-servers li[data-watch], ul#watch-servers li[data-watch], li[data-watch]").forEach { li ->
             val watchUrl = li.attr("data-watch")
+            if (Anime4UpWatchParser.isOpaqueMediaId(watchUrl)) return@forEach
             val sName = li.selectFirst(".watch-server-name, span.server")?.text() ?: li.text()
             val qHint = li.selectFirst("span.quality")?.text()
             val prio = if (

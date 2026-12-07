@@ -2,6 +2,12 @@ name: Build Anime4Up Plugin
 
 on:
   workflow_dispatch:
+    inputs:
+      live_smoke:
+        description: Resolve one live watch and one download through A4SL
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
@@ -34,6 +40,10 @@ jobs:
           set -o pipefail
           ./gradlew :Anime4Up:clean :Anime4Up:testDebugUnitTest :Anime4Up:make --no-daemon --console=plain --stacktrace 2>&1 | tee /tmp/anime4up-gradle.log
           test -s Anime4Up/build/Anime4Up.cs3
+
+      - name: Verify live A4SL watch and download resolution
+        if: ${{ inputs.live_smoke }}
+        run: python3 Anime4Up/scripts/a4sl_live_smoke.py
 
       - name: Report Gradle failure details
         if: failure()

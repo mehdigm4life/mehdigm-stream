@@ -35,6 +35,93 @@ class Anime4UpWatchParserTest {
     }
 
     @Test
+    fun extractsA4slWatchAndDownloadRequestsFromHashedControls() {
+        val watchId = "a".repeat(64)
+        val secondWatchId = "b".repeat(64)
+        val downloadId = "c".repeat(64)
+        val html = """
+            <div id="ep-comments" data-ep="157733"></div>
+            <ul id="episode-servers">
+              <li data-watch="$watchId"><span class="server-name">anime4up1</span><span class="quality">متعدد الجودات</span></li>
+              <li data-watch="$secondWatchId">Mp4Upload FHD</li>
+              <li data-watch="not-an-a4sl-id">ignore invalid values</li>
+            </ul>
+            <div class="episode-download-container">
+              <div id="download"><table><tbody>
+                <tr>
+                  <td class="td-link"><a data-a4sl-download="$downloadId">تحميل</a></td>
+                  <td class="td-server"><span class="server-name">workupload.com</span></td>
+                  <td class="td-quality">FHD 1080p</td>
+                </tr>
+              </tbody></table></div>
+            </div>
+        """.trimIndent()
+
+        val document = Jsoup.parse(html, episodeUrl)
+        val requests = Anime4UpWatchParser.extractMediaRequests(document)
+
+        assertEquals(3, requests.size)
+        val firstWatch = requests.single { it.kind == "watch" && it.serverName == "anime4up1" }
+        assertEquals("157733", firstWatch.episodeId)
+        assertEquals("متعدد الجودات", firstWatch.qualityHint)
+        assertEquals(watchId, firstWatch.mediaId)
+
+        val mp4Upload = requests.single { it.kind == "watch" && it.serverName == "Mp4Upload" }
+        assertEquals("FHD", mp4Upload.qualityHint)
+        assertEquals(secondWatchId, mp4Upload.mediaId)
+
+        val download = requests.single { it.kind == "download" }
+        assertEquals("workupload.com", download.serverName)
+        assertEquals("FHD 1080p", download.qualityHint)
+        assertEquals(downloadId, download.mediaId)
+    }
+
+    @Test
+    fun findsEpisodeIdInInlineA4slConfigWhenMarkupDoesNotExposeIt() {
+        val html = """
+            <script>const episodeId = 157733;</script>
+            <li data-watch="${"d".repeat(64)}">uqload FHD</li>
+        """.trimIndent()
+
+        val requests = Anime4UpWatchParser.extractMediaRequests(Jsoup.parse(html, episodeUrl))
+
+        assertEquals("157733", requests.single().episodeId)
+        assertEquals("uqload", requests.single().serverName)
+    }
+
+    @Test
+    fun buildsSameOriginA4slEndpointWithTheExactBareFlag() {
+        assertEquals(
+            "https://4j.qmeh2db.shop/episode/example/?foo=bar&a4sl_media",
+            Anime4UpWatchParser.mediaEndpoint(
+                "https://4j.qmeh2db.shop/episode/example/?foo=bar&a4sl_media=0#autoplay"
+            )
+        )
+        assertNull(Anime4UpWatchParser.mediaEndpoint("https://attacker.example/episode/example/"))
+    }
+
+    @Test
+    fun normalizesA4slAbsoluteHostRelativeAndPathRelativeTargets() {
+        assertEquals(
+            "https://4j.qmeh2db.shop/Anime4up-S4/mal/64459/12/sub/",
+            Anime4UpWatchParser.normalizeMediaTarget(
+                "4j.qmeh2db.shop/Anime4up-S4/mal/64459/12/sub/",
+                "https://4j.qmeh2db.shop/episode/example/"
+            )
+        )
+        assertEquals(
+            "https://uqload.vc/e/AbCd12345678",
+            Anime4UpWatchParser.normalizeMediaTarget("//uqload.vc/e/AbCd12345678", episodeUrl)
+        )
+        assertEquals(
+            "https://animee4up.com/Anime4up-S1/example",
+            Anime4UpWatchParser.normalizeMediaTarget("/Anime4up-S1/example", episodeUrl)
+        )
+        assertNull(Anime4UpWatchParser.normalizeMediaTarget("javascript:alert(1)", episodeUrl))
+        assertNull(Anime4UpWatchParser.normalizeMediaTarget("https://user:pass@uqload.vc/e/123", episodeUrl))
+    }
+
+    @Test
     fun extractsEscapedVnxUrlFromInlinePlayerConfigOnly() {
         val html = """
             <script>
@@ -50,10 +137,14 @@ class Anime4UpWatchParserTest {
     }
 
     @Test
-    fun recognizesCurrentCanonicalHostAfterMirrorRedirect() {
+    fun recognizesOnlyKnownAnime4UpOrigins() {
         assertEquals("https://animee4up.com", Anime4UpSiteUrls.originOf(episodeUrl))
         assertEquals("https://4j.qmeh2db.shop", Anime4UpSiteUrls.originOf("https://4j.qmeh2db.shop/episode/example/"))
+        assertEquals("https://w1.anime4up.rest", Anime4UpSiteUrls.originOf("https://w1.anime4up.rest/episode/example/"))
         assertNull(Anime4UpSiteUrls.originOf("https://unrelated.example/episode/example/"))
+        assertNull(Anime4UpSiteUrls.originOf("https://4j.qmeh2db.shop.attacker.example/episode/example/"))
+        assertNull(Anime4UpSiteUrls.originOf("https://4j.qmeh2db.shop:8443/episode/example/"))
+        assertNull(Anime4UpSiteUrls.originOf("https://user@4j.qmeh2db.shop/episode/example/"))
     }
 
     @Test
