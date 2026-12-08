@@ -48,13 +48,19 @@ def analyze(apk_path: str) -> dict:
     apk = APK(str(path))
     certificates = [sha256(cert.dump()) for cert in apk.get_certificates()]
     native_libraries = []
+    all_native_libraries = []
     native_methods = []
+    fancybypass_classes = set()
+    fancybypass_native_methods = []
 
     with ZipFile(path) as archive:
         for name in archive.namelist():
-            if name.startswith("lib/") and name.endswith("/libnative-lib.so"):
+            if name.startswith("lib/") and name.endswith(".so"):
                 data = archive.read(name)
-                native_libraries.append({"path": name, "size": len(data), "sha256": sha256(data)})
+                library = {"path": name, "size": len(data), "sha256": sha256(data)}
+                all_native_libraries.append(library)
+                if name.endswith("/libnative-lib.so"):
+                    native_libraries.append(library)
 
         dex_names = sorted(
             name
@@ -66,7 +72,22 @@ def analyze(apk_path: str) -> dict:
             dex = DEX(archive.read(dex_name))
             for clazz in dex.get_classes():
                 class_name = clazz.get_name()
-                for method in clazz.get_methods():
+                class_methods = clazz.get_methods()
+                if "fancybypass" in class_name.lower():
+                    fancybypass_classes.add(class_name)
+                    for method in class_methods:
+                        access_flags = method.get_access_flags()
+                        if access_flags & 0x100:
+                            fancybypass_native_methods.append(
+                                {
+                                    "dex": dex_name,
+                                    "class": class_name,
+                                    "name": method.get_name(),
+                                    "descriptor": method.get_descriptor(),
+                                }
+                            )
+
+                for method in class_methods:
                     if method.get_name() not in {"buildSecure", "decryptResponse"}:
                         continue
                     access_flags = method.get_access_flags()
@@ -90,7 +111,10 @@ def analyze(apk_path: str) -> dict:
         "apk_sig_block_sha256": apk_signing_block_sha256(path),
         "signing_cert_sha256": certificates,
         "native_libraries": sorted(native_libraries, key=lambda item: item["path"]),
+        "all_native_libraries": sorted(all_native_libraries, key=lambda item: item["path"]),
         "native_methods": native_methods,
+        "fancybypass_classes": sorted(fancybypass_classes),
+        "fancybypass_native_methods": fancybypass_native_methods,
     }
 
 
