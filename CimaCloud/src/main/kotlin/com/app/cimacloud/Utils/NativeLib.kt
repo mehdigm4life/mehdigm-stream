@@ -1,7 +1,5 @@
 package com.app.cimacloud.Utils
 
-import android.app.Application
-import android.app.Instrumentation
 import android.content.Context
 import android.content.ContextWrapper
 import android.os.Build
@@ -119,16 +117,13 @@ object NativeLib {
             }
         }
 
-        // The official app normally invokes this native method from its Application. Attach the
-        // declared Application to a narrow package-identity wrapper, but do not call onCreate():
-        // doing so could trigger unrelated app/session side effects inside CloudStream.
+        // The JNI entry point accepts Context; constructing a foreign Application with a fresh
+        // Instrumentation is invalid in a plugin process (there is no matching ActivityThread) and
+        // disables the target AppComponentFactory. Keep the real installed package context while
+        // presenting its package identity without invoking app lifecycle side effects.
         val packageContext = OfficialPackageContext(officialContext)
-        val applicationClass = officialContext.applicationInfo.className
-            ?.takeIf { it.isNotBlank() }
-            ?: Application::class.java.name
-        val application = Instrumentation().newApplication(classLoader, applicationClass, packageContext)
-        Log.i(LOG_TAG, "calling installed CimaCloud native attestation through official Application/context")
-        return method.invoke(receiver, application) as? String
+        Log.i(LOG_TAG, "calling installed CimaCloud native attestation with official package Context")
+        return method.invoke(receiver, packageContext) as? String
     }
 
     /**
