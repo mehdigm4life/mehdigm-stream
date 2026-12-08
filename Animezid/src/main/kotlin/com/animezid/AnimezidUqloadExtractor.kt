@@ -5,7 +5,7 @@ import com.lagradost.cloudstream3.USER_AGENT
 import com.lagradost.cloudstream3.app
 import com.lagradost.cloudstream3.utils.*
 
-class AnimezidUqloadToExtractor : AnimezidUqloadExtractor() {
+class AnimezidUqloadToExtractor(userAgent: String = USER_AGENT) : AnimezidUqloadExtractor(userAgent) {
     override var mainUrl = "https://uqload.to"
 }
 
@@ -16,7 +16,7 @@ class AnimezidUqloadToExtractor : AnimezidUqloadExtractor() {
  * The embed page is a Dean Edwards packed player holding an HLS master playlist; it is unpacked
  * and expanded through M3u8Helper so every advertised quality is emitted.
  */
-open class AnimezidUqloadExtractor : ExtractorApi() {
+open class AnimezidUqloadExtractor(private val playerUserAgent: String = USER_AGENT) : ExtractorApi() {
     override var name = "Uqload"
     override var mainUrl = "https://uqload.vc"
     override val requiresReferer = true
@@ -33,11 +33,15 @@ open class AnimezidUqloadExtractor : ExtractorApi() {
             app.get(
                 url,
                 headers = mapOf(
-                    "User-Agent" to USER_AGENT,
-                    "Accept" to "*/*",
-                    "Referer" to (referer ?: "$origin/")
+                    "User-Agent" to playerUserAgent,
+                    "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,image/jxl,image/avif,image/webp,image/apng,*/*;q=0.8",
+                    "Accept-Language" to "en-US,en;q=0.9",
+                    "Sec-Fetch-Dest" to "iframe",
+                    "Sec-Fetch-Mode" to "navigate",
+                    "Sec-Fetch-Site" to "cross-site",
+                    "Sec-Fetch-User" to "?1",
+                    "Sec-GPC" to "1",
                 ),
-                referer = referer ?: "$origin/"
             ).text
         } catch (_: Exception) {
             return
@@ -48,9 +52,15 @@ open class AnimezidUqloadExtractor : ExtractorApi() {
         val texts = listOf(page, unpacked)
 
         val linkHeaders = mapOf(
-            "User-Agent" to USER_AGENT,
+            "User-Agent" to playerUserAgent,
             "Accept" to "*/*",
-            "Referer" to "$origin/"
+            "Accept-Language" to "en-US,en;q=0.9",
+            "Origin" to origin,
+            "Referer" to "$origin/",
+            "Sec-Fetch-Dest" to "empty",
+            "Sec-Fetch-Mode" to "cors",
+            "Sec-Fetch-Site" to "same-site",
+            "Sec-GPC" to "1",
         )
 
         // Prefer an HLS master playlist (expanded to all qualities).

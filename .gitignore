@@ -18,6 +18,10 @@ local.properties
 # Node.js test dependencies
 node_modules/
 
+# Python caches
+__pycache__/
+*.py[cod]
+
 # OS
 .DS_Store
 Thumbs.db

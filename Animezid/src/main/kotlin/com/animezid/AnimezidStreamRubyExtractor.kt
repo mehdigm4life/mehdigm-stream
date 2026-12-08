@@ -5,7 +5,7 @@ import com.lagradost.cloudstream3.USER_AGENT
 import com.lagradost.cloudstream3.app
 import com.lagradost.cloudstream3.utils.*
 
-class AnimezidStreamRubyComExtractor : AnimezidStreamRubyExtractor() {
+class AnimezidStreamRubyComExtractor(userAgent: String = USER_AGENT) : AnimezidStreamRubyExtractor(userAgent) {
     override var mainUrl = "https://streamruby.com"
 }
 
@@ -18,7 +18,7 @@ class AnimezidStreamRubyComExtractor : AnimezidStreamRubyExtractor() {
  *
  * The master playlist is expanded through M3u8Helper so every advertised quality is emitted.
  */
-open class AnimezidStreamRubyExtractor : ExtractorApi() {
+open class AnimezidStreamRubyExtractor(private val playerUserAgent: String = USER_AGENT) : ExtractorApi() {
     override var name = "StreamRuby"
     override var mainUrl = "https://rubyvidhub.com"
     override val requiresReferer = true
@@ -52,9 +52,22 @@ open class AnimezidStreamRubyExtractor : ExtractorApi() {
                     "op" to "embed",
                     "file_code" to fileCode,
                     "auto" to "1",
-                    "referer" to (referer ?: embedUrl),
+                    // The captured player submits an empty form referer; its HTTP Referer header
+                    // independently identifies the current embed page.
+                    "referer" to "",
                 ),
-                headers = mapOf("User-Agent" to USER_AGENT, "Referer" to embedUrl),
+                headers = mapOf(
+                    "User-Agent" to playerUserAgent,
+                    "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,image/jxl,image/avif,image/webp,image/apng,*/*;q=0.8",
+                    "Accept-Language" to "en-US,en;q=0.9",
+                    "Origin" to origin,
+                    "Referer" to embedUrl,
+                    "Sec-Fetch-Dest" to "iframe",
+                    "Sec-Fetch-Mode" to "navigate",
+                    "Sec-Fetch-Site" to "same-origin",
+                    "Sec-Fetch-User" to "?1",
+                    "Sec-GPC" to "1",
+                ),
                 referer = embedUrl
             ).text
         } catch (_: Exception) {
@@ -75,10 +88,15 @@ open class AnimezidStreamRubyExtractor : ExtractorApi() {
         if (streamUrl.isNullOrBlank()) return
 
         val linkHeaders = mapOf(
-            "User-Agent" to USER_AGENT,
+            "User-Agent" to playerUserAgent,
             "Accept" to "*/*",
+            "Accept-Language" to "en-US,en;q=0.9",
+            "Origin" to origin,
             "Referer" to "$origin/",
-            "Origin" to origin
+            "Sec-Fetch-Dest" to "empty",
+            "Sec-Fetch-Mode" to "cors",
+            "Sec-Fetch-Site" to "cross-site",
+            "Sec-GPC" to "1",
         )
 
         val generated = try {

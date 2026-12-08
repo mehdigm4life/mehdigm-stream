@@ -245,6 +245,26 @@ class AnimezidPlaybackSupportTest {
     }
 
     @Test
+    fun parsesOnlyBoundedNumericRetryAfterValues() {
+        assertEquals(114L, AnimezidPlaybackSupport.retryAfterSeconds("114"))
+        assertEquals(0L, AnimezidPlaybackSupport.retryAfterSeconds("0"))
+        assertEquals(86_400L, AnimezidPlaybackSupport.retryAfterSeconds("86400"))
+        assertNull(AnimezidPlaybackSupport.retryAfterSeconds("-1"))
+        assertNull(AnimezidPlaybackSupport.retryAfterSeconds("86401"))
+        assertNull(AnimezidPlaybackSupport.retryAfterSeconds("Wed, 21 Oct 2015 07:28:00 GMT"))
+        assertNull(AnimezidPlaybackSupport.retryAfterSeconds("private-value"))
+    }
+
+    @Test
+    fun identifiesHttpAndApiRateLimitsAsStopSignals() {
+        assertTrue(AnimezidPlaybackSupport.isRateLimited(429, "unclassified"))
+        assertTrue(AnimezidPlaybackSupport.isRateLimited(201, "rate_limited"))
+        assertTrue(AnimezidPlaybackSupport.isRateLimited(200, "RATE_LIMITED"))
+        assertFalse(AnimezidPlaybackSupport.isRateLimited(403, "forbidden"))
+        assertFalse(AnimezidPlaybackSupport.isRateLimited(200, null))
+    }
+
+    @Test
     fun responseDiagnosticsUseAllowlistedLabelsAndNeverReturnBodyText() {
         assertEquals("application/json", AnimezidPlaybackSupport.responseContentTypeLabel("Application/JSON; charset=utf-8"))
         assertEquals("unknown", AnimezidPlaybackSupport.responseContentTypeLabel("text/html\nCookie=secret"))
@@ -253,6 +273,7 @@ class AnimezidPlaybackSupportTest {
         assertEquals("challenge", AnimezidPlaybackSupport.responseMitigationLabel("challenge"))
         assertEquals("other", AnimezidPlaybackSupport.responseMitigationLabel("private-token"))
         assertEquals("proof_rejected", AnimezidPlaybackSupport.safePlaybackErrorLabel("""{"error":"invalid_playback_proof"}"""))
+        assertEquals("rate_limited", AnimezidPlaybackSupport.safePlaybackErrorLabel("""{"error":"rate_limited"}"""))
         assertEquals("forbidden", AnimezidPlaybackSupport.safePlaybackErrorLabel("""{"error":"forbidden"}"""))
         assertFalse(
             AnimezidPlaybackSupport.isCloudflareChallenge(

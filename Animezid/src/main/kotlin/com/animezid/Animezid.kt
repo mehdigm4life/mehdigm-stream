@@ -1,7 +1,9 @@
 package com.animezid
 
+import android.content.Context
 import android.os.SystemClock
 import android.util.Base64
+import android.webkit.WebSettings
 import android.util.Log
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.utils.ExtractorApi
@@ -19,7 +21,7 @@ import org.jsoup.nodes.Element
 import java.net.URLEncoder
 import java.security.MessageDigest
 
-class Animezid : MainAPI() {
+class Animezid(private val context: Context) : MainAPI() {
     override var mainUrl = "https://animezid.org/"
     // Keep the canonical trailing slash without creating double slashes in generated paths.
     private val siteRoot: String get() = mainUrl.trimEnd('/')
@@ -36,11 +38,12 @@ class Animezid : MainAPI() {
 
     companion object {
         private const val TAG = "Animezid"
-        // Temporary diagnostic mode: disable this after the live playback issue is understood.
-        private const val OPEN_DIAGNOSTIC_WEBVIEW_ON_EPISODE_CLICK = true
-        private const val BROWSER_UA =
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
-            "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+        // The protected API and captured stream servers are directly reachable; only launch a
+        // browser when an actual provider challenge is detected.
+        private const val OPEN_DIAGNOSTIC_WEBVIEW_ON_EPISODE_CLICK = false
+        private const val FALLBACK_BROWSER_UA =
+            "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 " +
+            "(KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
         private const val PB_ROTATION_SOURCE_ROUTE = 1
         private const val PB_ROTATION_ENCRYPTED_RESPONSE = 2
         private const val PB_ROTATION_SALTED_PROOF = 4
@@ -53,12 +56,40 @@ class Animezid : MainAPI() {
         private const val HEX = "0123456789abcdef"
     }
 
-    private val pageHeaders = mapOf(
-        "User-Agent" to BROWSER_UA,
-        "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
-        "Accept-Language" to "ar,en-US;q=0.9,en;q=0.8",
-        "Upgrade-Insecure-Requests" to "1"
-    )
+    private val browserUserAgent: String by lazy {
+        runCatching {
+            WebSettings.getDefaultUserAgent(context)
+                .replace("; wv)", ")")
+                .replace("Version/4.0 ", "")
+                .replace(" Version/4.0", "")
+                .replace(Regex("\\s+"), " ")
+                .trim()
+        }.getOrNull()?.takeIf(String::isNotBlank) ?: FALLBACK_BROWSER_UA
+    }
+
+    private val browserClientHintHeaders: Map<String, String> by lazy {
+        val chromeVersion = Regex("(?:Chrome|Chromium)/([0-9]+)")
+            .find(browserUserAgent)?.groupValues?.getOrNull(1)
+        buildMap {
+            put("Sec-CH-UA-Mobile", "?1")
+            put("Sec-CH-UA-Platform", "\"Android\"")
+            if (chromeVersion != null) {
+                put(
+                    "Sec-CH-UA",
+                    "\"Chromium\";v=\"$chromeVersion\", \"Not.A/Brand\";v=\"24\", \"Google Chrome\";v=\"$chromeVersion\"",
+                )
+            }
+        }
+    }
+
+    private val pageHeaders: Map<String, String> by lazy {
+        mapOf(
+            "User-Agent" to browserUserAgent,
+            "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+            "Accept-Language" to "ar,en-US;q=0.9,en;q=0.8",
+            "Upgrade-Insecure-Requests" to "1",
+        )
+    }
 
     // =========================================================================
     // Main page sections
@@ -321,7 +352,7 @@ class Animezid : MainAPI() {
         val proof: PlaybackProof
     )
 
-    private class RateLimited : Exception()
+    private class RateLimited(val retryAfterSeconds: Long?) : Exception()
 
     override suspend fun loadLinks(
         data: String,
@@ -376,6 +407,14 @@ class Animezid : MainAPI() {
             createPlaybackSession(playUrl, watchUrl, diagnosticWebViewId)
         } catch (cancelled: CancellationException) {
             throw cancelled
+        } catch (rateLimit: RateLimited) {
+            logPlayback(
+                "session.rate_limited",
+                "retry_after_s=${rateLimit.retryAfterSeconds ?: -1} retry=deferred",
+            )
+            logLoadFinish(startedAt, false, sourceCount, emittedLinks)
+            updateDiagnosticLoadResult(diagnosticWebViewId, false, sourceCount, emittedLinks)
+            return false
         } catch (exception: Exception) {
             logPlayback("session.failure", "exception=${exception.javaClass.simpleName}")
             null
@@ -414,21 +453,35 @@ class Animezid : MainAPI() {
             return result
         }
 
-        // The playback API allows only ~5 resolves per session, so the sources are
-        // processed in batches, each with a freshly opened playback session.
+        // The capture shows a short Retry-After throttle after several source resolves.
+        // Keep each playback session to five sources, and stop immediately if the API
+        // returns 429 instead of retrying or opening sessions to work around the limit.
         val batchSize = 5
         var session = first ?: return false
         var sources = first.sources
         var found = false
+        var stoppedByRateLimit = false
         var index = 0
 
         while (index < first.sources.size) {
             if (index > 0 && index % batchSize == 0) {
-                val rotatedSession = createPlaybackSession(playUrl, watchUrl, diagnosticWebViewId)
+                var rotationRateLimited = false
+                val rotatedSession = try {
+                    createPlaybackSession(playUrl, watchUrl, diagnosticWebViewId)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (rateLimit: RateLimited) {
+                    rotationRateLimited = true
+                    logPlayback(
+                        "session.rotate.rate_limited",
+                        "after_source=$index retry_after_s=${rateLimit.retryAfterSeconds ?: -1} retry=deferred",
+                    )
+                    null
+                }
                 if (rotatedSession == null) {
                     logPlayback("session.rotate.failure", "after_source=$index")
                     var result = found || emittedLinks > 0
-                    if (!result) result = emitDiagnosticStreamRubyLink()
+                    if (!result && !rotationRateLimited) result = emitDiagnosticStreamRubyLink()
                     logLoadFinish(startedAt, result, sourceCount, emittedLinks)
                     updateDiagnosticLoadResult(diagnosticWebViewId, result, sourceCount, emittedLinks)
                     return result
@@ -449,31 +502,13 @@ class Animezid : MainAPI() {
                     resolveAndEmit(src, session, playUrl, i + 1, subtitleCallback, countedCallback)
                 } catch (cancelled: CancellationException) {
                     throw cancelled
-                } catch (_: RateLimited) {
-                    logPlayback("source.rate_limited", "index=${i + 1}")
-                    val rotated = createPlaybackSession(playUrl, watchUrl, diagnosticWebViewId)
-                    if (rotated != null) {
-                        session = rotated
-                        sources = rotated.sources
-                        val rotatedSource = sources.getOrNull(i)
-                            ?: sources.firstOrNull { it.optString("provider") == src.optString("provider") }
-                        if (rotatedSource != null) {
-                            try {
-                                resolveAndEmit(rotatedSource, rotated, playUrl, i + 1, subtitleCallback, countedCallback)
-                            } catch (cancelled: CancellationException) {
-                                throw cancelled
-                            } catch (exception: Exception) {
-                                logPlayback("source.retry.failure", "index=${i + 1} exception=${exception.javaClass.simpleName}")
-                                false
-                            }
-                        } else {
-                            logPlayback("source.retry.missing", "index=${i + 1}")
-                            false
-                        }
-                    } else {
-                        logPlayback("source.retry.session_failure", "index=${i + 1}")
-                        false
-                    }
+                } catch (rateLimit: RateLimited) {
+                    logPlayback(
+                        "source.rate_limited",
+                        "index=${i + 1} retry_after_s=${rateLimit.retryAfterSeconds ?: -1} retry=deferred",
+                    )
+                    stoppedByRateLimit = true
+                    false
                 } catch (exception: Exception) {
                     logPlayback("source.failure", "index=${i + 1} exception=${exception.javaClass.simpleName}")
                     false
@@ -483,13 +518,15 @@ class Animezid : MainAPI() {
                     "source.finish",
                     "index=${i + 1} result=${ok || emittedLinks > before} links=${emittedLinks - before}",
                 )
+                if (stoppedByRateLimit) break
                 delay(600L)
             }
+            if (stoppedByRateLimit) break
             index = end
             if (index < first.sources.size) delay(1200L)
         }
         var result = found || emittedLinks > 0
-        if (!result) result = emitDiagnosticStreamRubyLink()
+        if (!result && !stoppedByRateLimit) result = emitDiagnosticStreamRubyLink()
         logLoadFinish(startedAt, result, sourceCount, emittedLinks)
         updateDiagnosticLoadResult(diagnosticWebViewId, result, sourceCount, emittedLinks)
         return result
@@ -585,25 +622,44 @@ class Animezid : MainAPI() {
             logPlayback("watch.fetch.failure", "exception=${exception.javaClass.simpleName}")
             null
         }
-        watchPage?.let { mergeResponseCookies(carriedCookies, it.cookies) }
+        watchPage?.let {
+            mergeRequestCookies(carriedCookies, it.okhttpResponse.request.header("Cookie"))
+            mergeResponseCookies(carriedCookies, it.cookies)
+        }
+        watchPage?.takeIf { it.code == 429 }?.let { rateLimitedPage ->
+            val retryAfter = AnimezidPlaybackSupport.retryAfterSeconds(
+                rateLimitedPage.headers["Retry-After"] ?: rateLimitedPage.headers["retry-after"],
+            )
+            logPlayback("watch.rate_limited", "retry_after_s=${retryAfter ?: -1}")
+            throw RateLimited(retryAfter)
+        }
         logPlayback("watch.fetch.finish", "http=${watchPage?.code ?: -1}")
         AnimezidDiagnosticWebView.updateStatus(
             diagnosticWebViewId,
             "Cloudstream watch.php: HTTP ${watchPage?.code ?: -1}",
         )
 
-        val playHeaders = pageHeaders.toMutableMap().apply {
-            carriedCookies["Cookie"]?.let { this["Cookie"] = it }
-        }
         var response = try {
-            app.get(playUrl, headers = playHeaders, referer = watchUrl)
+            // Let the HTTP client's cookie jar send the complete session to play.php; a
+            // manually reconstructed header may omit cookies issued before this method ran.
+            app.get(playUrl, headers = pageHeaders, referer = watchUrl)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (exception: Exception) {
             logPlayback("play.fetch.failure", "exception=${exception.javaClass.simpleName}")
             null
         }
-        response?.let { mergeResponseCookies(carriedCookies, it.cookies) }
+        response?.let {
+            mergeRequestCookies(carriedCookies, it.okhttpResponse.request.header("Cookie"))
+            mergeResponseCookies(carriedCookies, it.cookies)
+        }
+        response?.takeIf { it.code == 429 }?.let { rateLimitedPage ->
+            val retryAfter = AnimezidPlaybackSupport.retryAfterSeconds(
+                rateLimitedPage.headers["Retry-After"] ?: rateLimitedPage.headers["retry-after"],
+            )
+            logPlayback("play.rate_limited", "retry_after_s=${retryAfter ?: -1}")
+            throw RateLimited(retryAfter)
+        }
         var bootstrapAvailable = response?.let { it.isSuccessful && hasPlaybackBootstrap(it.document) } == true
         logPlayback("play.fetch.finish", "http=${response?.code ?: -1} bootstrap=$bootstrapAvailable")
         AnimezidDiagnosticWebView.updateStatus(
@@ -622,8 +678,16 @@ class Animezid : MainAPI() {
                 logPlayback("play.retry.failure", "exception=${exception.javaClass.simpleName}")
                 null
             }
+            ordinaryPage?.takeIf { it.code == 429 }?.let { rateLimitedPage ->
+                val retryAfter = AnimezidPlaybackSupport.retryAfterSeconds(
+                    rateLimitedPage.headers["Retry-After"] ?: rateLimitedPage.headers["retry-after"],
+                )
+                logPlayback("play.retry.rate_limited", "retry_after_s=${retryAfter ?: -1}")
+                throw RateLimited(retryAfter)
+            }
             if (ordinaryPage?.isSuccessful == true && hasPlaybackBootstrap(ordinaryPage.document)) {
                 response = ordinaryPage
+                mergeRequestCookies(carriedCookies, ordinaryPage.okhttpResponse.request.header("Cookie"))
                 mergeResponseCookies(carriedCookies, ordinaryPage.cookies)
                 bootstrapAvailable = true
             }
@@ -674,7 +738,7 @@ class Animezid : MainAPI() {
         if (csrf.isBlank() && (rotation and PB_ROTATION_SALTED_PROOF) != 0) {
             proof = proof.copy(salt = readPlaybackProofSalt(doc, playUrl) ?: PB_DEFAULT_PROOF_SALT)
         }
-        val headers = playbackHeaders(playUrl, carriedCookies["Cookie"])
+        val headers = playbackHeaders(carriedCookies["Cookie"])
 
         var extraHeaders: Map<String, String> = emptyMap()
         if ((rotation and PB_ROTATION_WARMUP) != 0) {
@@ -683,7 +747,6 @@ class Animezid : MainAPI() {
                 headers,
                 proof,
                 mapOf<String, Any?>("content_id" to vid, "warm" to 1),
-                playUrl,
                 maxRetries = 1,
                 diagnosticStage = "session.warmup",
                 diagnosticWebViewId = diagnosticWebViewId,
@@ -702,7 +765,6 @@ class Animezid : MainAPI() {
             headers,
             proof,
             mapOf("content_id" to vid),
-            playUrl,
             extraHeaders = extraHeaders,
             diagnosticWebViewId = diagnosticWebViewId,
         ) ?: return null
@@ -749,7 +811,7 @@ class Animezid : MainAPI() {
         )
         val resolved = when {
             normalizedRoute != null -> resolveSource(
-                normalizedRoute, session.headers, session.proof, playUrl, providerLabel, sourceIndex,
+                normalizedRoute, session.headers, session.proof, providerLabel, sourceIndex,
             )
             rotationUsesSourceRoute -> {
                 logPlayback("source.stop", "index=$sourceIndex reason=required_source_route_missing")
@@ -757,7 +819,7 @@ class Animezid : MainAPI() {
             }
             sourceId != null -> {
                 val resolveUrl = "${session.create.trimEnd('/')}/${session.id}/sources/$sourceId/resolve"
-                resolveSource(resolveUrl, session.headers, session.proof, playUrl, providerLabel, sourceIndex)
+                resolveSource(resolveUrl, session.headers, session.proof, providerLabel, sourceIndex)
             }
             directTarget != null -> JSONObject().put("launch_url", directTarget)
             else -> {
@@ -978,13 +1040,13 @@ class Animezid : MainAPI() {
         AnimezidPlaybackSupport.ProviderExtractor.MegaMax -> AnimezidMegaMaxExtractor()
         // StreamRuby rotates embed traffic from rubyvidhub.com to hosts such as nuvorel.top.
         // Invoke its Animezid adapter by the authenticated source label, not redirect hostname.
-        AnimezidPlaybackSupport.ProviderExtractor.StreamRuby -> AnimezidStreamRubyExtractor()
+        AnimezidPlaybackSupport.ProviderExtractor.StreamRuby -> AnimezidStreamRubyExtractor(browserUserAgent)
         AnimezidPlaybackSupport.ProviderExtractor.Uqload -> {
             val host = AnimezidPlaybackSupport.safeHost(playerUrl)
             if (host == "uqload.to" || host.endsWith(".uqload.to")) {
-                AnimezidUqloadToExtractor()
+                AnimezidUqloadToExtractor(browserUserAgent)
             } else {
-                AnimezidUqloadExtractor()
+                AnimezidUqloadExtractor(browserUserAgent)
             }
         }
         AnimezidPlaybackSupport.ProviderExtractor.Abyss -> AnimezidAbyssExtractor()
@@ -1034,7 +1096,7 @@ class Animezid : MainAPI() {
             ) {
                 this.referer = referer
                 this.quality = Qualities.Unknown.value
-                this.headers = mapOf("User-Agent" to BROWSER_UA)
+                this.headers = mapOf("User-Agent" to browserUserAgent)
             }
         )
     }
@@ -1078,7 +1140,6 @@ class Animezid : MainAPI() {
         headers: MutableMap<String, String>,
         proof: PlaybackProof,
         jsonBody: Map<String, Any?>,
-        referer: String,
         extraHeaders: Map<String, String> = emptyMap(),
         maxRetries: Int = 3,
         diagnosticStage: String = "session.create",
@@ -1094,20 +1155,23 @@ class Animezid : MainAPI() {
                         else -> "missing"
                     }
                     val cookie = requestHeaders["Cookie"].orEmpty()
-                    val cookieCount = cookie.split(';').count { it.contains('=') }
+                    val cookieNames = AnimezidPlaybackCookies.parseCookieHeader(cookie).keys
+                    val cookieCount = cookieNames.size
+                    val phpSessionCookiePresent = cookieNames.any { it.equals("PHPSESSID", ignoreCase = true) }
                     val originOk = isSelfHost(requestHeaders["Origin"].orEmpty())
-                    val refererOk = isSelfHost(requestHeaders["Referer"].orEmpty())
+                    val refererPresent = !requestHeaders["Referer"].isNullOrBlank()
                     val warmPresent = requestHeaders["X-Playback-Warm"].isNullOrBlank().not()
                     logPlayback(
                         "$diagnosticStage.request",
-                        "host=${AnimezidPlaybackSupport.safeHost(url)} auth=$authMode cookie_header_present=${cookie.isNotBlank()} cookie_header_count=$cookieCount origin_animezid=$originOk referer_animezid=$refererOk warm_present=$warmPresent rotation=${proof.rotation}",
+                        "host=${AnimezidPlaybackSupport.safeHost(url)} auth=$authMode cookie_header_present=${cookie.isNotBlank()} cookie_header_count=$cookieCount php_session_cookie_present=$phpSessionCookiePresent origin_animezid=$originOk referer_present=$refererPresent warm_present=$warmPresent rotation=${proof.rotation}",
                     )
                     AnimezidDiagnosticWebView.updateStatus(
                         diagnosticWebViewId,
-                        "$diagnosticStage request: host=${AnimezidPlaybackSupport.safeHost(url)} auth=$authMode cookie_header=${cookie.isNotBlank()} count=$cookieCount origin_ok=$originOk referer_ok=$refererOk warm=$warmPresent rotation=${proof.rotation}",
+                        "$diagnosticStage request: host=${AnimezidPlaybackSupport.safeHost(url)} auth=$authMode cookie_header=${cookie.isNotBlank()} count=$cookieCount php_session=$phpSessionCookiePresent origin_ok=$originOk referer_present=$refererPresent warm=$warmPresent rotation=${proof.rotation}",
                     )
                 }
-                val resp = app.post(url, headers = requestHeaders, json = jsonBody, referer = referer)
+                val resp = app.post(url, headers = requestHeaders, json = jsonBody)
+                mergeRequestCookies(headers, resp.okhttpResponse.request.header("Cookie"))
                 mergeResponseCookies(headers, resp.cookies)
                 val body = resp.text
                 val cfMitigated = resp.headers["cf-mitigated"] ?: resp.headers["CF-Mitigated"]
@@ -1121,25 +1185,42 @@ class Animezid : MainAPI() {
                     cfMitigated,
                     server,
                 )
-                val apiError = if (resp.code >= 400 || payload == null) {
-                    AnimezidPlaybackSupport.safePlaybackErrorLabel(body)
+                val safeError = AnimezidPlaybackSupport.safePlaybackErrorLabel(body)
+                val isRateLimited = AnimezidPlaybackSupport.isRateLimited(
+                    resp.code,
+                    payload?.optString("error")?.takeIf { it.isNotBlank() } ?: safeError,
+                )
+                val retryAfter = if (isRateLimited) {
+                    AnimezidPlaybackSupport.retryAfterSeconds(
+                        resp.headers["Retry-After"] ?: resp.headers["retry-after"],
+                    )
                 } else {
-                    "not_checked"
+                    null
+                }
+                val apiError = when {
+                    isRateLimited -> "rate_limited"
+                    resp.code >= 400 || payload == null || payload.has("error") -> safeError
+                    else -> "not_checked"
                 }
                 val mimeLabel = AnimezidPlaybackSupport.responseContentTypeLabel(contentType)
                 val serverLabel = AnimezidPlaybackSupport.responseServerLabel(server)
                 val mitigationLabel = AnimezidPlaybackSupport.responseMitigationLabel(cfMitigated)
                 logPlayback(
                     "$diagnosticStage.response",
-                    "attempt=${attempt + 1} http=${resp.code} decoded=${payload != null} mime=$mimeLabel server=$serverLabel cf_mitigated=$mitigationLabel cf_gate_signal=$challengeMarker api_error=$apiError body_chars=${body.length}",
+                    "attempt=${attempt + 1} http=${resp.code} decoded=${payload != null} mime=$mimeLabel server=$serverLabel cf_mitigated=$mitigationLabel cf_gate_signal=$challengeMarker api_error=$apiError retry_after_s=${retryAfter ?: -1} body_chars=${body.length}",
                 )
                 AnimezidDiagnosticWebView.updateStatus(
                     diagnosticWebViewId,
-                    "$diagnosticStage #${attempt + 1}: HTTP ${resp.code}; mime=$mimeLabel server=$serverLabel cf_mitigated=$mitigationLabel gate_signal=$challengeMarker error=$apiError",
+                    "$diagnosticStage #${attempt + 1}: HTTP ${resp.code}; mime=$mimeLabel server=$serverLabel cf_mitigated=$mitigationLabel gate_signal=$challengeMarker error=$apiError retry_after_s=${retryAfter ?: -1}",
                 )
+                if (isRateLimited) throw RateLimited(retryAfter)
+                if (resp.code in 400..499) return null
+                if (isSuccessStatus && payload?.has("error") == true) return null
                 if (isSuccessStatus && payload != null) return payload
             } catch (cancelled: CancellationException) {
                 throw cancelled
+            } catch (rateLimit: RateLimited) {
+                throw rateLimit
             } catch (exception: Exception) {
                 logPlayback(
                     "$diagnosticStage.exception",
@@ -1161,27 +1242,20 @@ class Animezid : MainAPI() {
     }
 
     /**
-     * Resolve one source. A couple of quick retries smooth over transient errors;
-     * a persistent rate-limit throws [RateLimited] so the caller can rotate session.
+     * Resolve one source. Retry transient server/transport errors, but honor an explicit
+     * Retry-After response without retrying or rotating the request.
      */
     private suspend fun resolveSource(
         url: String,
         headers: MutableMap<String, String>,
         proof: PlaybackProof,
-        referer: String,
         provider: String,
         sourceIndex: Int,
     ): JSONObject {
-        var rateLimited = false
         repeat(3) { attempt ->
             val resp = try {
                 val requestHeaders = playbackRequestHeaders(proof, headers, url)
-                app.post(
-                    url,
-                    headers = requestHeaders,
-                    json = emptyMap<String, Any?>(),
-                    referer = referer,
-                )
+                app.post(url, headers = requestHeaders, json = emptyMap<String, Any?>())
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (exception: Exception) {
@@ -1192,61 +1266,59 @@ class Animezid : MainAPI() {
                 null
             }
             if (resp != null) {
+                mergeRequestCookies(headers, resp.okhttpResponse.request.header("Cookie"))
                 mergeResponseCookies(headers, resp.cookies)
-                if (resp.code == 200 || resp.code == 201) {
-                    val obj = decodePlaybackResponse(resp.text, proof)
-                    if (obj != null && obj.optString("error") != "rate_limited") {
-                        logPlayback(
-                            "resolve.response",
-                            "index=$sourceIndex provider=$provider attempt=${attempt + 1} http=${resp.code} decoded=true",
-                        )
-                        return obj
-                    }
-                    if (obj?.optString("error") == "rate_limited") rateLimited = true
+                val body = resp.text
+                val isSuccessStatus = resp.code == 200 || resp.code == 201
+                val payload = if (isSuccessStatus) decodePlaybackResponse(body, proof) else null
+                val apiError = AnimezidPlaybackSupport.safePlaybackErrorLabel(body)
+                val rateLimitError = payload?.optString("error")?.takeIf { it.isNotBlank() } ?: apiError
+                if (AnimezidPlaybackSupport.isRateLimited(resp.code, rateLimitError)) {
+                    val retryAfter = AnimezidPlaybackSupport.retryAfterSeconds(
+                        resp.headers["Retry-After"] ?: resp.headers["retry-after"],
+                    )
                     logPlayback(
                         "resolve.response",
-                        "index=$sourceIndex provider=$provider attempt=${attempt + 1} http=${resp.code} decoded=${obj != null} rate_limited=${obj?.optString("error") == "rate_limited"}",
+                        "index=$sourceIndex provider=$provider attempt=${attempt + 1} http=${resp.code} rate_limited=true retry_after_s=${retryAfter ?: -1}",
                     )
-                } else if (resp.code == 429) {
-                    rateLimited = true
+                    throw RateLimited(retryAfter)
+                }
+                if (isSuccessStatus && payload != null && !payload.has("error")) {
                     logPlayback(
                         "resolve.response",
-                        "index=$sourceIndex provider=$provider attempt=${attempt + 1} http=${resp.code} rate_limited=true",
+                        "index=$sourceIndex provider=$provider attempt=${attempt + 1} http=${resp.code} decoded=true",
                     )
-                } else {
-                    logPlayback(
-                        "resolve.response",
-                        "index=$sourceIndex provider=$provider attempt=${attempt + 1} http=${resp.code} rate_limited=false",
-                    )
+                    return payload
+                }
+                logPlayback(
+                    "resolve.response",
+                    "index=$sourceIndex provider=$provider attempt=${attempt + 1} http=${resp.code} decoded=${payload != null} api_error=$apiError",
+                )
+                if (resp.code in 400..499 || (isSuccessStatus && payload?.has("error") == true)) {
                     return JSONObject()
                 }
             }
             delay(1200L * (attempt + 1))
         }
-        if (rateLimited) {
-            logPlayback("resolve.failure", "index=$sourceIndex provider=$provider reason=rate_limited")
-            throw RateLimited()
-        }
         logPlayback("resolve.failure", "index=$sourceIndex provider=$provider reason=no_valid_response")
         return JSONObject()
     }
 
-    // Base browser/API headers; the per-request proof and rotating cookie are added below.
-    private fun playbackHeaders(
-        referer: String,
-        cookieHeader: String?
-    ): MutableMap<String, String> {
+    // Browser headers observed on the protected API; the route-bound proof and complete
+    // PHP cookie context are added below.
+    private fun playbackHeaders(cookieHeader: String?): MutableMap<String, String> {
         val headers = mutableMapOf(
-            "User-Agent" to BROWSER_UA,
-            "Accept" to "application/json, text/plain, */*",
-            "Accept-Language" to "ar,en-US;q=0.9,en;q=0.8",
+            "User-Agent" to browserUserAgent,
+            "Accept" to "*/*",
+            "Accept-Language" to "en-US,en;q=0.9",
             "Content-Type" to "application/json",
             "Origin" to siteRoot,
-            "Referer" to referer,
             "Sec-Fetch-Dest" to "empty",
             "Sec-Fetch-Mode" to "cors",
-            "Sec-Fetch-Site" to "same-origin"
+            "Sec-Fetch-Site" to "same-origin",
+            "Sec-GPC" to "1",
         )
+        headers.putAll(browserClientHintHeaders)
         cookieHeader?.takeIf { it.isNotBlank() }?.let { headers["Cookie"] = it }
         return headers
     }
@@ -1366,12 +1438,29 @@ class Animezid : MainAPI() {
             ?: return null
         return try {
             val response = app.get(scriptUrl, headers = pageHeaders, referer = playUrl)
+            if (response.code == 429) {
+                val retryAfter = AnimezidPlaybackSupport.retryAfterSeconds(
+                    response.headers["Retry-After"] ?: response.headers["retry-after"],
+                )
+                logPlayback("proof_salt.rate_limited", "retry_after_s=${retryAfter ?: -1}")
+                throw RateLimited(retryAfter)
+            }
             if (!response.isSuccessful) return null
             Regex("""playbackProofSalt\s*=\s*['"]([^'"]+)['"]""")
                 .find(response.text)?.groupValues?.get(1)?.takeIf { it.isNotBlank() }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (rateLimit: RateLimited) {
+            throw rateLimit
         } catch (_: Exception) {
             null
         }
+    }
+
+    private fun mergeRequestCookies(headers: MutableMap<String, String>, requestCookieHeader: String?) {
+        val requestCookies = AnimezidPlaybackCookies.parseCookieHeader(requestCookieHeader)
+        if (requestCookies.isEmpty()) return
+        AnimezidPlaybackCookies.merge(headers["Cookie"], requestCookies)?.let { headers["Cookie"] = it }
     }
 
     private fun mergeResponseCookies(headers: MutableMap<String, String>, cookies: Map<String, String>) {
