@@ -1,6 +1,9 @@
 package com.animezid
 
 import android.app.Dialog
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.graphics.Bitmap
 import android.os.Handler
 import android.os.Looper
@@ -21,6 +24,7 @@ import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import android.widget.Toast
 import com.lagradost.cloudstream3.CommonActivity
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicLong
@@ -31,7 +35,7 @@ import java.util.concurrent.atomic.AtomicLong
  */
 internal object AnimezidDiagnosticWebView {
     private const val TAG = "Animezid"
-    private const val MAX_STATUS_LINES = 16
+    private const val MAX_STATUS_LINES = 200
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val requestIds = AtomicLong(0)
@@ -72,6 +76,7 @@ internal object AnimezidDiagnosticWebView {
             try {
                 val webView = WebView(activity)
                 val dialog = Dialog(activity)
+                var lastAnimezidUrl = watchUrl
                 activeDialogId = id
                 activeDialog = dialog
                 activeWebView = webView
@@ -102,8 +107,48 @@ internal object AnimezidDiagnosticWebView {
                 activeStatusScroll = statusScroll
 
                 val controls = LinearLayout(activity).apply {
+                    orientation = LinearLayout.VERTICAL
+                }
+                val navigationControls = LinearLayout(activity).apply {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.END
+                }
+                val actionControls = LinearLayout(activity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.END
+                }
+                val backToSiteButton = Button(activity).apply {
+                    text = "رجوع للموقع"
+                    setOnClickListener {
+                        val history = webView.copyBackForwardList()
+                        val currentIndex = history.currentIndex
+                        val historyUrls = if (currentIndex >= 0) {
+                            (0..currentIndex).map { history.getItemAtIndex(it)?.url.orEmpty() }
+                        } else {
+                            emptyList()
+                        }
+                        val siteIndex = AnimezidPlaybackSupport.previousAnimezidHistoryIndex(
+                            historyUrls,
+                            historyUrls.lastIndex,
+                        )
+                        when {
+                            siteIndex != null -> {
+                                val siteHost = AnimezidPlaybackSupport.safeHost(
+                                    history.getItemAtIndex(siteIndex)?.url.orEmpty(),
+                                )
+                                appendStatus(id, "رجوع للموقع الأصلي: host=$siteHost")
+                                webView.goBackOrForward(siteIndex - currentIndex)
+                            }
+                            AnimezidPlaybackSupport.isAnimezidHttpUrl(history.currentItem?.url.orEmpty()) -> {
+                                appendStatus(id, "WebView على صفحة Animezid بالفعل")
+                            }
+                            else -> {
+                                val siteHost = AnimezidPlaybackSupport.safeHost(lastAnimezidUrl)
+                                appendStatus(id, "لا توجد صفحة موقع في سجل الرجوع؛ إعادة فتح host=$siteHost")
+                                webView.loadUrl(lastAnimezidUrl)
+                            }
+                        }
+                    }
                 }
                 val playPageButton = Button(activity).apply {
                     text = "فتح صفحة التشغيل"
@@ -112,18 +157,43 @@ internal object AnimezidDiagnosticWebView {
                         webView.loadUrl(playUrl, mapOf("Referer" to watchUrl))
                     }
                 }
+                val copyLogButton = Button(activity).apply {
+                    text = "نسخ السجل"
+                    setOnClickListener {
+                        appendStatus(id, "طلب نسخ سجل التشخيص")
+                        val clipboard = activity.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                        if (clipboard == null) {
+                            Toast.makeText(activity, "تعذر الوصول إلى الحافظة", Toast.LENGTH_SHORT).show()
+                        } else {
+                            clipboard.setPrimaryClip(
+                                ClipData.newPlainText("Animezid diagnostic log", statusLines.joinToString("\n")),
+                            )
+                            Toast.makeText(activity, "تم نسخ سجل التشخيص", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                }
                 val closeButton = Button(activity).apply {
                     text = "إغلاق"
                     setOnClickListener { dialog.dismiss() }
                 }
-                controls.addView(
-                    playPageButton,
-                    LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 2f),
+                navigationControls.addView(
+                    backToSiteButton,
+                    LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
                 )
-                controls.addView(
+                navigationControls.addView(
+                    playPageButton,
+                    LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
+                )
+                actionControls.addView(
+                    copyLogButton,
+                    LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
+                )
+                actionControls.addView(
                     closeButton,
                     LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
                 )
+                controls.addView(navigationControls)
+                controls.addView(actionControls)
 
                 val content = LinearLayout(activity).apply {
                     orientation = LinearLayout.VERTICAL
@@ -176,6 +246,9 @@ internal object AnimezidDiagnosticWebView {
                 webView.webViewClient = object : WebViewClient() {
                     override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                         super.onPageStarted(view, url, favicon)
+                        if (AnimezidPlaybackSupport.isAnimezidHttpUrl(url.orEmpty())) {
+                            lastAnimezidUrl = url.orEmpty()
+                        }
                         val host = AnimezidPlaybackSupport.safeHost(url.orEmpty())
                         appendStatus(id, "WebView جاري تحميل الصفحة: host=$host")
                     }

@@ -137,6 +137,14 @@ internal object AnimezidPlaybackSupport {
             }
     }
 
+    /** Find the nearest prior Animezid page so the diagnostic browser can return from a popup. */
+    fun previousAnimezidHistoryIndex(historyUrls: List<String>, currentIndex: Int): Int? {
+        if (currentIndex <= 0 || currentIndex >= historyUrls.size) return null
+        return (currentIndex - 1 downTo 0).firstOrNull { index ->
+            isAnimezidHttpUrl(historyUrls[index])
+        }
+    }
+
     /** Return only an origin host for diagnostics; callers must never log a full URL. */
     fun safeHost(url: String): String {
         val host = try {
