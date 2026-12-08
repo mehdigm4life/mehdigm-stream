@@ -128,6 +128,9 @@ internal object AnimezidPlaybackSupport {
         return STREAMRUBY_MEDIA_DOMAINS.any { domain -> host == domain || host.endsWith(".$domain") }
     }
 
+    fun firstStreamRubyHlsUrl(candidates: Iterable<String>): String? =
+        candidates.firstOrNull(::isStreamRubyHlsUrl)
+
     /** Return a compact, allow-listed resource type for WebView failure diagnostics. */
     fun webViewResourceLabel(url: String, mimeType: String? = null): String {
         when (mediaKind(url, mimeType)) {
