@@ -25,8 +25,8 @@ jobs:
       - name: Grant execute permission for gradlew
         run: chmod +x gradlew
 
-      - name: Build Animezid plugin
-        run: ./gradlew :Animezid:make
+      - name: Test and build Animezid plugin
+        run: ./gradlew :Animezid:clean :Animezid:testDebugUnitTest :Animezid:make --no-daemon --console=plain
 
       - name: Upload Animezid.cs3 artifact
         uses: actions/upload-artifact@v4

@@ -306,7 +306,7 @@ class Animezid : MainAPI() {
         val create: String,
         val id: String,
         val headers: MutableMap<String, String>,
-        val embedded: List<JSONObject>,
+        val sources: List<JSONObject>,
         val proof: PlaybackProof
     )
 
@@ -319,36 +319,37 @@ class Animezid : MainAPI() {
         callback: (ExtractorLink) -> Unit
     ): Boolean {
         val playUrl = toPlayUrl(data)
+        val watchUrl = toWatchUrl(data)
 
-        val first = createPlaybackSession(playUrl)
-            ?: return loadLegacyEmbeds(getPage(playUrl), playUrl, subtitleCallback, callback)
-        if (first.embedded.isEmpty()) {
-            return loadLegacyEmbeds(getPage(playUrl), playUrl, subtitleCallback, callback)
+        val first = createPlaybackSession(playUrl, watchUrl)
+            ?: return loadLegacyEmbeds(getPage(playUrl, referer = watchUrl), playUrl, subtitleCallback, callback)
+        if (first.sources.isEmpty()) {
+            return loadLegacyEmbeds(getPage(playUrl, referer = watchUrl), playUrl, subtitleCallback, callback)
         }
 
         // The playback API allows only ~5 resolves per session, so the sources are
         // processed in batches, each with a freshly opened playback session.
         val batchSize = 5
         var session = first
-        var sources = first.embedded
+        var sources = first.sources
         var found = false
         var index = 0
 
-        while (index < first.embedded.size) {
+        while (index < first.sources.size) {
             if (index > 0 && index % batchSize == 0) {
-                session = createPlaybackSession(playUrl) ?: return found
-                sources = session.embedded
+                session = createPlaybackSession(playUrl, watchUrl) ?: return found
+                sources = session.sources
             }
-            val end = minOf(index + batchSize, first.embedded.size)
+            val end = minOf(index + batchSize, first.sources.size)
             for (i in index until end) {
                 val src = sources.getOrNull(i) ?: continue
                 val ok = try {
                     resolveAndEmit(src, session, playUrl, subtitleCallback, callback)
                 } catch (_: RateLimited) {
-                    val rotated = createPlaybackSession(playUrl)
+                    val rotated = createPlaybackSession(playUrl, watchUrl)
                     if (rotated != null) {
                         session = rotated
-                        sources = rotated.embedded
+                        sources = rotated.sources
                         val rotatedSource = sources.getOrNull(i)
                             ?: sources.firstOrNull { it.optString("provider") == src.optString("provider") }
                         if (rotatedSource != null) {
@@ -370,7 +371,7 @@ class Animezid : MainAPI() {
                 delay(600L)
             }
             index = end
-            if (index < first.embedded.size) delay(1200L)
+            if (index < first.sources.size) delay(1200L)
         }
         return found
     }
@@ -380,18 +381,69 @@ class Animezid : MainAPI() {
      * non-session Cookie value requests a fresh PHP session; its returned PHPSESSID is
      * then carried through session creation and every source resolve.
      */
-    private suspend fun createPlaybackSession(playUrl: String): PlaybackSession? {
-        val resp = try {
+    private fun hasPlaybackBootstrap(doc: Document): Boolean {
+        val csrf = doc.selectFirst("[data-playback-csrf]")?.attr("data-playback-csrf").orEmpty()
+        val sealedA = doc.selectFirst("[data-pb-a]")?.attr("data-pb-a").orEmpty()
+        val sealedB = doc.selectFirst("[data-pb-b]")?.attr("data-pb-b").orEmpty()
+        val token = unsealPlaybackToken(sealedA, sealedB).orEmpty()
+        val createUrl = doc.selectFirst("[data-playback-create-url]")
+            ?.attr("data-playback-create-url").orEmpty()
+        return createUrl.isNotBlank() && (csrf.isNotBlank() || token.isNotBlank())
+    }
+
+    private fun playbackSources(session: JSONObject): List<JSONObject> {
+        val containers = listOfNotNull(
+            session,
+            session.optJSONObject("data"),
+            session.optJSONObject("result")
+        )
+        val arrayKeys = listOf("sources", "servers", "providers", "embeds", "items")
+        val targetKeys = listOf(
+            "id", "source_id", "sourceId", "r", "route", "resolve_url", "resolveUrl",
+            "url", "file", "src", "launch_url", "launchUrl", "embed_url", "embedUrl", "link"
+        )
+        for (container in containers) {
+            for (key in arrayKeys) {
+                val array = container.optJSONArray(key) ?: continue
+                val sources = (0 until array.length())
+                    .mapNotNull { array.optJSONObject(it) }
+                    .filter { source ->
+                        targetKeys.any { field -> source.optString(field).let { it.isNotBlank() && it != "null" } }
+                    }
+                if (sources.isNotEmpty()) return sources
+            }
+        }
+        return emptyList()
+    }
+
+    private fun JSONObject.firstNonBlank(vararg keys: String): String? =
+        keys.firstNotNullOfOrNull { key ->
+            optString(key).takeIf { it.isNotBlank() && it != "null" }
+        }
+
+    private suspend fun createPlaybackSession(playUrl: String, watchUrl: String): PlaybackSession? {
+        // Follow the actual watch -> play navigation. Some playback gates reject requests that
+        // enter play.php directly from the site's home page.
+        var response = try {
             app.get(
                 playUrl,
                 headers = pageHeaders + ("Cookie" to "az_player=1"),
-                referer = mainUrl
+                referer = watchUrl
             )
         } catch (_: Exception) {
-            return null
+            null
         }
-        if (!resp.isSuccessful) return null
-
+        if (response == null || !response.isSuccessful || !hasPlaybackBootstrap(response.document)) {
+            val ordinaryPage = try {
+                app.get(playUrl, headers = pageHeaders, referer = watchUrl)
+            } catch (_: Exception) {
+                null
+            }
+            if (ordinaryPage?.isSuccessful == true && hasPlaybackBootstrap(ordinaryPage.document)) {
+                response = ordinaryPage
+            }
+        }
+        val resp = response?.takeIf { it.isSuccessful && hasPlaybackBootstrap(it.document) } ?: return null
         val doc = resp.document
         val csrf = doc.selectFirst("[data-playback-csrf]")?.attr("data-playback-csrf").orEmpty()
         val sealedA = doc.selectFirst("[data-pb-a]")?.attr("data-pb-a").orEmpty()
@@ -436,12 +488,12 @@ class Animezid : MainAPI() {
             playUrl,
             extraHeaders = extraHeaders
         ) ?: return null
-        val sid = session.optString("session_id").ifBlank { return null }
-        val arr = session.optJSONArray("sources") ?: return null
-        val embedded = (0 until arr.length())
-            .mapNotNull { arr.optJSONObject(it) }
-            .filter { it.optString("type") == "embedded_web" }
-        return PlaybackSession(create, sid, headers, embedded, proof)
+        val sessionPayload = session.optJSONObject("data")
+            ?: session.optJSONObject("result")
+            ?: session
+        val sid = sessionPayload.firstNonBlank("session_id", "sessionId", "sid", "id") ?: return null
+        val sources = playbackSources(session)
+        return PlaybackSession(create, sid, headers, sources, proof)
     }
 
     private suspend fun resolveAndEmit(
@@ -451,17 +503,37 @@ class Animezid : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
-        val provider = src.optString("provider")
-        val resolveUrl = if ((session.proof.rotation and PB_ROTATION_SOURCE_ROUTE) != 0) {
-            val route = src.optString("r").trim()
-            if (!route.startsWith("/web-playback/sessions/")) return false
-            fixUrl(route)
-        } else {
-            val srcId = src.optString("id").ifBlank { return false }
-            "${session.create.trimEnd('/')}/${session.id}/sources/$srcId/resolve"
+        val provider = src.firstNonBlank("provider", "name", "server") ?: "Animezid"
+        val rotationUsesSourceRoute = (session.proof.rotation and PB_ROTATION_SOURCE_ROUTE) != 0
+        val urlRoute = src.firstNonBlank("url")
+            ?.takeIf { it.contains("/resolve") || it.contains("/web-playback/sessions/") }
+        val sourceRoute = src.firstNonBlank("r", "route", "resolve_url", "resolveUrl") ?: urlRoute
+        val normalizedRoute = sourceRoute?.let(::fixUrl)?.takeIf(::isSelfHost)
+        val sourceId = src.firstNonBlank("id", "source_id", "sourceId")
+        val directTarget = src.firstNonBlank(
+            "launch_url", "launchUrl", "embed_url", "embedUrl", "url", "file", "src", "link"
+        )
+        val resolved = when {
+            normalizedRoute != null -> resolveSource(normalizedRoute, session.headers, session.proof, playUrl)
+            rotationUsesSourceRoute -> return false
+            sourceId != null -> {
+                val resolveUrl = "${session.create.trimEnd('/')}/${session.id}/sources/$sourceId/resolve"
+                resolveSource(resolveUrl, session.headers, session.proof, playUrl)
+            }
+            directTarget != null -> JSONObject().put("launch_url", directTarget)
+            else -> return false
         }
-        val resolved = resolveSource(resolveUrl, session.headers, session.proof, playUrl)
-        val launchUrl = fixUrl(resolved.optString("launch_url").ifBlank { return false })
+        val launchPayload = resolved.optJSONObject("data")
+            ?: resolved.optJSONObject("result")
+            ?: resolved
+        val launchRaw = launchPayload.firstNonBlank(
+            "launch_url", "launchUrl", "url", "file", "src", "embed_url", "embedUrl", "link"
+        ) ?: return false
+        val launchUrl = fixUrl(launchRaw)
+        if (looksLikeMedia(launchUrl)) {
+            emitMedia(launchUrl, provider, playUrl, callback)
+            return true
+        }
 
         // The launch URL is opened in the page's iframe, not as an API fetch.
         val launchHeaders = pageHeaders.toMutableMap().apply {
@@ -769,16 +841,11 @@ class Animezid : MainAPI() {
         }
     }
 
-    private fun toPlayUrl(data: String): String {
-        return when {
-            data.contains("/play.php") -> data
-            data.contains("vid=") -> {
-                val vid = Regex("vid=([A-Za-z0-9]+)").find(data)?.groupValues?.get(1)
-                if (vid != null) "$siteRoot/play.php?vid=$vid" else data
-            }
-            else -> data.replace("/watch.php", "/play.php")
-        }
-    }
+    private fun toPlayUrl(data: String): String =
+        AnimezidPlaybackUrls.toPlayUrl(data, siteRoot)
+
+    private fun toWatchUrl(data: String): String =
+        AnimezidPlaybackUrls.toWatchUrl(data, siteRoot)
 
     // =========================================================================
     // Helpers
