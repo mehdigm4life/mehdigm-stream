@@ -377,9 +377,9 @@ class Animezid : MainAPI() {
     }
 
     /**
-     * Open a brand new playback session and return its embedded sources. The explicit
-     * non-session Cookie value requests a fresh PHP session; its returned PHPSESSID is
-     * then carried through session creation and every source resolve.
+     * Replay the browser's watch.php -> play.php navigation and retain cookies issued by
+     * either page. The playback API is bound to that PHP session, so do not replace it with
+     * a synthetic player cookie before creating or resolving the session.
      */
     private fun hasPlaybackBootstrap(doc: Document): Boolean {
         val csrf = doc.selectFirst("[data-playback-csrf]")?.attr("data-playback-csrf").orEmpty()
@@ -422,18 +422,29 @@ class Animezid : MainAPI() {
         }
 
     private suspend fun createPlaybackSession(playUrl: String, watchUrl: String): PlaybackSession? {
-        // Follow the actual watch -> play navigation. Some playback gates reject requests that
-        // enter play.php directly from the site's home page.
-        var response = try {
-            app.get(
-                playUrl,
-                headers = pageHeaders + ("Cookie" to "az_player=1"),
-                referer = watchUrl
-            )
+        // Fetch watch.php explicitly: loadLinks can run with a fresh HTTP client after load(),
+        // so relying on cookies from the metadata request is not safe.
+        val carriedCookies = mutableMapOf<String, String>()
+        val watchPage = try {
+            app.get(watchUrl, headers = pageHeaders)
         } catch (_: Exception) {
             null
         }
+        watchPage?.let { mergeResponseCookies(carriedCookies, it.cookies) }
+
+        val playHeaders = pageHeaders.toMutableMap().apply {
+            carriedCookies["Cookie"]?.let { this["Cookie"] = it }
+        }
+        var response = try {
+            app.get(playUrl, headers = playHeaders, referer = watchUrl)
+        } catch (_: Exception) {
+            null
+        }
+        response?.let { mergeResponseCookies(carriedCookies, it.cookies) }
+
         if (response == null || !response.isSuccessful || !hasPlaybackBootstrap(response.document)) {
+            // Retry without an explicit Cookie header in case the HTTP client has its own
+            // cookie jar or the server rotated a stale session while serving play.php.
             val ordinaryPage = try {
                 app.get(playUrl, headers = pageHeaders, referer = watchUrl)
             } catch (_: Exception) {
@@ -441,6 +452,7 @@ class Animezid : MainAPI() {
             }
             if (ordinaryPage?.isSuccessful == true && hasPlaybackBootstrap(ordinaryPage.document)) {
                 response = ordinaryPage
+                mergeResponseCookies(carriedCookies, ordinaryPage.cookies)
             }
         }
         val resp = response?.takeIf { it.isSuccessful && hasPlaybackBootstrap(it.document) } ?: return null
@@ -463,7 +475,7 @@ class Animezid : MainAPI() {
         if (csrf.isBlank() && (rotation and PB_ROTATION_SALTED_PROOF) != 0) {
             proof = proof.copy(salt = readPlaybackProofSalt(doc, playUrl) ?: PB_DEFAULT_PROOF_SALT)
         }
-        val headers = playbackHeaders(playUrl, resp.cookies)
+        val headers = playbackHeaders(playUrl, carriedCookies["Cookie"])
 
         var extraHeaders: Map<String, String> = emptyMap()
         if ((rotation and PB_ROTATION_WARMUP) != 0) {
@@ -682,7 +694,7 @@ class Animezid : MainAPI() {
     // Base browser/API headers; the per-request proof and rotating cookie are added below.
     private fun playbackHeaders(
         referer: String,
-        cookies: Map<String, String>
+        cookieHeader: String?
     ): MutableMap<String, String> {
         val headers = mutableMapOf(
             "User-Agent" to BROWSER_UA,
@@ -695,7 +707,7 @@ class Animezid : MainAPI() {
             "Sec-Fetch-Mode" to "cors",
             "Sec-Fetch-Site" to "same-origin"
         )
-        mergeResponseCookies(headers, cookies)
+        cookieHeader?.takeIf { it.isNotBlank() }?.let { headers["Cookie"] = it }
         return headers
     }
 
@@ -824,21 +836,7 @@ class Animezid : MainAPI() {
 
     private fun mergeResponseCookies(headers: MutableMap<String, String>, cookies: Map<String, String>) {
         if (cookies.isEmpty()) return
-        val merged = linkedMapOf<String, String>()
-        headers["Cookie"]?.split(';')?.forEach { cookie ->
-            val separator = cookie.indexOf('=')
-            if (separator > 0) {
-                val key = cookie.substring(0, separator).trim()
-                val value = cookie.substring(separator + 1).trim()
-                if (key.isNotBlank() && value.isNotBlank()) merged[key] = value
-            }
-        }
-        cookies.forEach { (key, value) ->
-            if (key.isNotBlank() && value.isNotBlank()) merged[key] = value
-        }
-        if (merged.isNotEmpty()) {
-            headers["Cookie"] = merged.entries.joinToString("; ") { (key, value) -> "$key=$value" }
-        }
+        AnimezidPlaybackCookies.merge(headers["Cookie"], cookies)?.let { headers["Cookie"] = it }
     }
 
     private fun toPlayUrl(data: String): String =
