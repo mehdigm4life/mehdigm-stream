@@ -102,6 +102,15 @@ class AnimezidPlaybackSupportTest {
     }
 
     @Test
+    fun diagnosticWebViewAcceptsOnlySupportedAnimezidHttpHosts() {
+        assertTrue(AnimezidPlaybackSupport.isAnimezidHttpUrl("https://animezid.org/watch.php?vid=abc"))
+        assertTrue(AnimezidPlaybackSupport.isAnimezidHttpUrl("https://www.animezid.net/play.php"))
+        assertFalse(AnimezidPlaybackSupport.isAnimezidHttpUrl("https://animezid.org.attacker.example/watch.php"))
+        assertFalse(AnimezidPlaybackSupport.isAnimezidHttpUrl("javascript:alert(1)"))
+        assertFalse(AnimezidPlaybackSupport.isAnimezidHttpUrl("file:///etc/passwd"))
+    }
+
+    @Test
     fun responseDiagnosticsUseAllowlistedLabelsAndNeverReturnBodyText() {
         assertEquals("application/json", AnimezidPlaybackSupport.responseContentTypeLabel("Application/JSON; charset=utf-8"))
         assertEquals("unknown", AnimezidPlaybackSupport.responseContentTypeLabel("text/html\nCookie=secret"))

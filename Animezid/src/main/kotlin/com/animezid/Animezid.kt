@@ -35,6 +35,8 @@ class Animezid : MainAPI() {
 
     companion object {
         private const val TAG = "Animezid"
+        // Temporary diagnostic mode: disable this after the live playback issue is understood.
+        private const val OPEN_DIAGNOSTIC_WEBVIEW_ON_EPISODE_CLICK = true
         private const val BROWSER_UA =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
             "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
@@ -335,9 +337,14 @@ class Animezid : MainAPI() {
             callback(link)
         }
         logPlayback("load.start", "casting=$isCasting")
+        val diagnosticWebViewId = if (OPEN_DIAGNOSTIC_WEBVIEW_ON_EPISODE_CLICK) {
+            AnimezidDiagnosticWebView.show(watchUrl, playUrl)
+        } else {
+            0L
+        }
 
         val first = try {
-            createPlaybackSession(playUrl, watchUrl)
+            createPlaybackSession(playUrl, watchUrl, diagnosticWebViewId)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (exception: Exception) {
@@ -354,8 +361,10 @@ class Animezid : MainAPI() {
                 logPlayback("legacy.failure", "exception=${exception.javaClass.simpleName}")
                 false
             }
-            logLoadFinish(startedAt, found, 0, emittedLinks)
-            return found || emittedLinks > 0
+            val result = found || emittedLinks > 0
+            logLoadFinish(startedAt, result, 0, emittedLinks)
+            updateDiagnosticLoadResult(diagnosticWebViewId, result, 0, emittedLinks)
+            return result
         }
         sourceCount = first.sources.size
         if (first.sources.isEmpty()) {
@@ -368,8 +377,10 @@ class Animezid : MainAPI() {
                 logPlayback("legacy.failure", "exception=${exception.javaClass.simpleName}")
                 false
             }
-            logLoadFinish(startedAt, found, sourceCount, emittedLinks)
-            return found || emittedLinks > 0
+            val result = found || emittedLinks > 0
+            logLoadFinish(startedAt, result, sourceCount, emittedLinks)
+            updateDiagnosticLoadResult(diagnosticWebViewId, result, sourceCount, emittedLinks)
+            return result
         }
 
         // The playback API allows only ~5 resolves per session, so the sources are
@@ -382,10 +393,12 @@ class Animezid : MainAPI() {
 
         while (index < first.sources.size) {
             if (index > 0 && index % batchSize == 0) {
-                session = createPlaybackSession(playUrl, watchUrl) ?: run {
+                session = createPlaybackSession(playUrl, watchUrl, diagnosticWebViewId) ?: run {
                     logPlayback("session.rotate.failure", "after_source=$index")
-                    logLoadFinish(startedAt, found, sourceCount, emittedLinks)
-                    return found || emittedLinks > 0
+                    val result = found || emittedLinks > 0
+                    logLoadFinish(startedAt, result, sourceCount, emittedLinks)
+                    updateDiagnosticLoadResult(diagnosticWebViewId, result, sourceCount, emittedLinks)
+                    return result
                 }
                 sources = session.sources
                 logPlayback("session.rotate.success", "after_source=$index sources=${sources.size}")
@@ -404,7 +417,7 @@ class Animezid : MainAPI() {
                     throw cancelled
                 } catch (_: RateLimited) {
                     logPlayback("source.rate_limited", "index=${i + 1}")
-                    val rotated = createPlaybackSession(playUrl, watchUrl)
+                    val rotated = createPlaybackSession(playUrl, watchUrl, diagnosticWebViewId)
                     if (rotated != null) {
                         session = rotated
                         sources = rotated.sources
@@ -443,7 +456,22 @@ class Animezid : MainAPI() {
         }
         val result = found || emittedLinks > 0
         logLoadFinish(startedAt, result, sourceCount, emittedLinks)
+        updateDiagnosticLoadResult(diagnosticWebViewId, result, sourceCount, emittedLinks)
         return result
+    }
+
+    private fun updateDiagnosticLoadResult(
+        diagnosticWebViewId: Long,
+        result: Boolean,
+        sources: Int,
+        emittedLinks: Int,
+    ) {
+        val status = if (result) {
+            "Cloudstream انتهى: links=$emittedLinks sources=$sources"
+        } else {
+            "Cloudstream لم يجد روابط: sources=$sources. ستبقى نافذة التشخيص مفتوحة."
+        }
+        AnimezidDiagnosticWebView.updateStatus(diagnosticWebViewId, status)
     }
 
     private fun logLoadFinish(startedAt: Long, found: Boolean, sources: Int, emittedLinks: Int) {
@@ -503,8 +531,13 @@ class Animezid : MainAPI() {
             optString(key).takeIf { it.isNotBlank() && it != "null" }
         }
 
-    private suspend fun createPlaybackSession(playUrl: String, watchUrl: String): PlaybackSession? {
+    private suspend fun createPlaybackSession(
+        playUrl: String,
+        watchUrl: String,
+        diagnosticWebViewId: Long,
+    ): PlaybackSession? {
         logPlayback("session.create.start")
+        AnimezidDiagnosticWebView.updateStatus(diagnosticWebViewId, "Cloudstream: جاري إنشاء جلسة التشغيل")
         // Fetch watch.php explicitly: loadLinks can run with a fresh HTTP client after load(),
         // so relying on cookies from the metadata request is not safe.
         val carriedCookies = mutableMapOf<String, String>()
@@ -518,6 +551,10 @@ class Animezid : MainAPI() {
         }
         watchPage?.let { mergeResponseCookies(carriedCookies, it.cookies) }
         logPlayback("watch.fetch.finish", "http=${watchPage?.code ?: -1}")
+        AnimezidDiagnosticWebView.updateStatus(
+            diagnosticWebViewId,
+            "Cloudstream watch.php: HTTP ${watchPage?.code ?: -1}",
+        )
 
         val playHeaders = pageHeaders.toMutableMap().apply {
             carriedCookies["Cookie"]?.let { this["Cookie"] = it }
@@ -533,6 +570,10 @@ class Animezid : MainAPI() {
         response?.let { mergeResponseCookies(carriedCookies, it.cookies) }
         var bootstrapAvailable = response?.let { it.isSuccessful && hasPlaybackBootstrap(it.document) } == true
         logPlayback("play.fetch.finish", "http=${response?.code ?: -1} bootstrap=$bootstrapAvailable")
+        AnimezidDiagnosticWebView.updateStatus(
+            diagnosticWebViewId,
+            "Cloudstream play.php: HTTP ${response?.code ?: -1}; bootstrap=$bootstrapAvailable",
+        )
 
         if (!bootstrapAvailable) {
             // Retry without an explicit Cookie header in case the HTTP client has its own
@@ -551,9 +592,14 @@ class Animezid : MainAPI() {
                 bootstrapAvailable = true
             }
             logPlayback("play.retry.finish", "http=${ordinaryPage?.code ?: -1} bootstrap=$bootstrapAvailable")
+            AnimezidDiagnosticWebView.updateStatus(
+                diagnosticWebViewId,
+                "Cloudstream play.php retry: HTTP ${ordinaryPage?.code ?: -1}; bootstrap=$bootstrapAvailable",
+            )
         }
         val resp = response?.takeIf { it.isSuccessful && hasPlaybackBootstrap(it.document) } ?: run {
             logPlayback("session.create.failure", "reason=playback_bootstrap_missing")
+            AnimezidDiagnosticWebView.updateStatus(diagnosticWebViewId, "Cloudstream: playback bootstrap missing")
             return null
         }
         val doc = resp.document
@@ -564,16 +610,19 @@ class Animezid : MainAPI() {
         val rotation = doc.selectFirst("[data-pb-v]")?.attr("data-pb-v")?.toIntOrNull() ?: 0
         if (csrf.isBlank() && token.isBlank()) {
             logPlayback("session.create.failure", "reason=playback_proof_missing")
+            AnimezidDiagnosticWebView.updateStatus(diagnosticWebViewId, "Cloudstream: CSRF/proof missing")
             return null
         }
 
         val rawCreate = doc.selectFirst("[data-playback-create-url]")?.attr("data-playback-create-url")
             ?: run {
                 logPlayback("session.create.failure", "reason=create_route_missing")
+                AnimezidDiagnosticWebView.updateStatus(diagnosticWebViewId, "Cloudstream: create route missing")
                 return null
             }
         val create = fixUrl(rawCreate).ifBlank {
             logPlayback("session.create.failure", "reason=create_route_invalid")
+            AnimezidDiagnosticWebView.updateStatus(diagnosticWebViewId, "Cloudstream: create route invalid")
             return null
         }
         val vid = doc.selectFirst("[data-video-uniq]")?.attr("data-video-uniq")
@@ -581,6 +630,7 @@ class Animezid : MainAPI() {
             ?: Regex("vid=([A-Za-z0-9]+)").find(playUrl)?.groupValues?.get(1)
             ?: run {
                 logPlayback("session.create.failure", "reason=content_id_missing")
+                AnimezidDiagnosticWebView.updateStatus(diagnosticWebViewId, "Cloudstream: content ID missing")
                 return null
             }
 
@@ -600,9 +650,11 @@ class Animezid : MainAPI() {
                 playUrl,
                 maxRetries = 1,
                 diagnosticStage = "session.warmup",
+                diagnosticWebViewId = diagnosticWebViewId,
             ) ?: return null
             val warmToken = warmup.optString("w").ifBlank {
                 logPlayback("session.warmup.failure", "reason=warm_token_missing")
+                AnimezidDiagnosticWebView.updateStatus(diagnosticWebViewId, "Cloudstream: warm-up token missing")
                 return null
             }
             delay(1200L)
@@ -616,12 +668,14 @@ class Animezid : MainAPI() {
             mapOf("content_id" to vid),
             playUrl,
             extraHeaders = extraHeaders,
+            diagnosticWebViewId = diagnosticWebViewId,
         ) ?: return null
         val sessionPayload = session.optJSONObject("data")
             ?: session.optJSONObject("result")
             ?: session
         val sid = sessionPayload.firstNonBlank("session_id", "sessionId", "sid", "id") ?: run {
             logPlayback("session.create.failure", "reason=session_id_missing")
+            AnimezidDiagnosticWebView.updateStatus(diagnosticWebViewId, "Cloudstream: session ID missing")
             return null
         }
         val sources = playbackSources(session)
@@ -992,6 +1046,7 @@ class Animezid : MainAPI() {
         extraHeaders: Map<String, String> = emptyMap(),
         maxRetries: Int = 3,
         diagnosticStage: String = "session.create",
+        diagnosticWebViewId: Long = 0L,
     ): JSONObject? {
         repeat(maxRetries) { attempt ->
             try {
@@ -1003,9 +1058,17 @@ class Animezid : MainAPI() {
                         else -> "missing"
                     }
                     val cookie = requestHeaders["Cookie"].orEmpty()
+                    val cookieCount = cookie.split(';').count { it.contains('=') }
+                    val originOk = isSelfHost(requestHeaders["Origin"].orEmpty())
+                    val refererOk = isSelfHost(requestHeaders["Referer"].orEmpty())
+                    val warmPresent = requestHeaders["X-Playback-Warm"].isNullOrBlank().not()
                     logPlayback(
                         "$diagnosticStage.request",
-                        "host=${AnimezidPlaybackSupport.safeHost(url)} auth=$authMode cookie_header_present=${cookie.isNotBlank()} cookie_header_count=${cookie.split(';').count { it.contains('=') }} origin_animezid=${isSelfHost(requestHeaders["Origin"].orEmpty())} referer_animezid=${isSelfHost(requestHeaders["Referer"].orEmpty())} warm_present=${requestHeaders["X-Playback-Warm"].isNullOrBlank().not()} rotation=${proof.rotation}",
+                        "host=${AnimezidPlaybackSupport.safeHost(url)} auth=$authMode cookie_header_present=${cookie.isNotBlank()} cookie_header_count=$cookieCount origin_animezid=$originOk referer_animezid=$refererOk warm_present=$warmPresent rotation=${proof.rotation}",
+                    )
+                    AnimezidDiagnosticWebView.updateStatus(
+                        diagnosticWebViewId,
+                        "$diagnosticStage request: auth=$authMode cookie_header=${cookie.isNotBlank()} count=$cookieCount origin_ok=$originOk referer_ok=$refererOk warm=$warmPresent rotation=${proof.rotation}",
                     )
                 }
                 val resp = app.post(url, headers = requestHeaders, json = jsonBody, referer = referer)
@@ -1027,9 +1090,16 @@ class Animezid : MainAPI() {
                 } else {
                     "not_checked"
                 }
+                val mimeLabel = AnimezidPlaybackSupport.responseContentTypeLabel(contentType)
+                val serverLabel = AnimezidPlaybackSupport.responseServerLabel(server)
+                val mitigationLabel = AnimezidPlaybackSupport.responseMitigationLabel(cfMitigated)
                 logPlayback(
                     "$diagnosticStage.response",
-                    "attempt=${attempt + 1} http=${resp.code} decoded=${payload != null} mime=${AnimezidPlaybackSupport.responseContentTypeLabel(contentType)} server=${AnimezidPlaybackSupport.responseServerLabel(server)} cf_mitigated=${AnimezidPlaybackSupport.responseMitigationLabel(cfMitigated)} cf_gate_signal=$challengeMarker api_error=$apiError body_chars=${body.length}",
+                    "attempt=${attempt + 1} http=${resp.code} decoded=${payload != null} mime=$mimeLabel server=$serverLabel cf_mitigated=$mitigationLabel cf_gate_signal=$challengeMarker api_error=$apiError body_chars=${body.length}",
+                )
+                AnimezidDiagnosticWebView.updateStatus(
+                    diagnosticWebViewId,
+                    "$diagnosticStage #${attempt + 1}: HTTP ${resp.code}; mime=$mimeLabel server=$serverLabel cf_mitigated=$mitigationLabel gate_signal=$challengeMarker error=$apiError",
                 )
                 if (isSuccessStatus && payload != null) return payload
             } catch (cancelled: CancellationException) {
@@ -1039,10 +1109,18 @@ class Animezid : MainAPI() {
                     "$diagnosticStage.exception",
                     "attempt=${attempt + 1} exception=${exception.javaClass.simpleName}",
                 )
+                AnimezidDiagnosticWebView.updateStatus(
+                    diagnosticWebViewId,
+                    "$diagnosticStage request exception: ${exception.javaClass.simpleName}",
+                )
             }
             delay(600L * (attempt + 1))
         }
         logPlayback("$diagnosticStage.failure", "attempts=$maxRetries")
+        AnimezidDiagnosticWebView.updateStatus(
+            diagnosticWebViewId,
+            "$diagnosticStage failed after $maxRetries attempt(s)",
+        )
         return null
     }
 
@@ -1275,18 +1353,8 @@ class Animezid : MainAPI() {
     // Helpers
     // =========================================================================
 
-    private fun isSelfHost(url: String): Boolean {
-        val host = try {
-            java.net.URI(url).host
-        } catch (_: Exception) {
-            null
-        } ?: return false
-        val normalized = host.lowercase()
-        return normalized == "animezid.org" || normalized.endsWith(".animezid.org") ||
-            listOf("animezid.cam", "animezid.com", "animezid.net").any { domain ->
-                normalized == domain || normalized.endsWith(".$domain")
-            }
-    }
+    private fun isSelfHost(url: String): Boolean =
+        AnimezidPlaybackSupport.isAnimezidHttpUrl(url)
 
     private fun looksLikeMedia(url: String): Boolean =
         AnimezidPlaybackSupport.mediaKind(url) != null
