@@ -149,17 +149,39 @@ internal object CimaCloudCrypto {
      */
     @SuppressLint("HardwareIds")
     fun generateCloudflarePair(): Pair<String, String> {
-        val prefix = randomAlnum(15)
         val context = appContext
+        val identityContext = context?.let { hostContext ->
+            runCatching { NativeLib.deviceIdentityContext(hostContext) }
+                .getOrElse { error ->
+                    Log.i(
+                        API_LOG_TAG,
+                        "CimaCloud device context unavailable; using host context error=${error.javaClass.simpleName}",
+                    )
+                    hostContext
+                }
+        }
         val androidId = try {
-            context?.let { Settings.Secure.getString(it.contentResolver, Settings.Secure.ANDROID_ID) }
+            identityContext?.let { Settings.Secure.getString(it.contentResolver, Settings.Secure.ANDROID_ID) }
         } catch (_: Throwable) {
             null
         }
-        val key = androidId?.takeIf { it.isNotBlank() } ?: sessionDeviceKey.also {
-            Log.w(API_LOG_TAG, "Android ID unavailable; using a session key for cloudflare-id")
+        if (androidId.isNullOrBlank()) {
+            Log.w(API_LOG_TAG, "CimaCloud Android ID unavailable; using a session key for cloudflare-id")
         }
-        return (prefix + key) to key
+        return buildCloudflarePair(
+            prefix = randomAlnum(15),
+            androidId = androidId,
+            fallbackDeviceKey = sessionDeviceKey,
+        )
+    }
+
+    internal fun buildCloudflarePair(
+        prefix: String,
+        androidId: String?,
+        fallbackDeviceKey: String,
+    ): Pair<String, String> {
+        val deviceKey = androidId?.takeIf { it.isNotBlank() } ?: fallbackDeviceKey
+        return (prefix + deviceKey) to deviceKey
     }
 
     /** Uses the CimaCloud app's native attestation routine; never sends the old error sentinel token. */
@@ -171,7 +193,7 @@ internal object CimaCloudCrypto {
         }
         return try {
             NativeLib.secureId(context)?.takeIf { it.isNotBlank() }?.also {
-                Log.i(API_LOG_TAG, "native secure token generated resource=$resource")
+                Log.i(API_LOG_TAG, "native secure token generated resource=$resource length=${it.length}")
             } ?: run {
                 Log.w(API_LOG_TAG, "native secure token unavailable resource=$resource")
                 null
