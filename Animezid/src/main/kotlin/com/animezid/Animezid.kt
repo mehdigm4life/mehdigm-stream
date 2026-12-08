@@ -364,7 +364,7 @@ class Animezid : MainAPI() {
                 )
                 return false
             }
-            emitBrowserMedia(media, "StreamRuby", playUrl, countedCallback)
+            emitBrowserMedia(media, "StreamRuby", countedCallback)
             logPlayback(
                 "webview.streamruby_hls.emitted",
                 "host=${AnimezidPlaybackSupport.safeHost(media.url)} referer_host=${AnimezidPlaybackSupport.safeHost(media.referer)}",
