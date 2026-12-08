@@ -29,8 +29,16 @@ import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import com.lagradost.cloudstream3.CommonActivity
+import kotlinx.coroutines.CompletableDeferred
+import java.net.URI
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
+
+internal data class AnimezidDiagnosticWebViewHandle(
+    val id: Long,
+    val streamRubyMedia: CompletableDeferred<AnimezidBrowserMediaLink?>,
+)
 
 /**
  * Temporary, visible episode diagnostic browser. It is deliberately non-blocking: Cloudstream's
@@ -53,17 +61,25 @@ internal object AnimezidDiagnosticWebView {
     private var activeDialog: Dialog? = null
     private var activeWebView: WebView? = null
     private var activePopupWebViews: List<WebView> = emptyList()
+    private var activeMediaResult: CompletableDeferred<AnimezidBrowserMediaLink?>? = null
     private var activeStatus: TextView? = null
     private var activeStatusScroll: ScrollView? = null
 
     /** Open the real watch page immediately; the play-page button is available for comparison. */
-    fun show(watchUrl: String, playUrl: String): Long {
+    fun show(watchUrl: String, playUrl: String): AnimezidDiagnosticWebViewHandle {
         val id = requestIds.incrementAndGet()
+        val streamRubyMedia = CompletableDeferred<AnimezidBrowserMediaLink?>()
         latestRequestId = id
         mainHandler.post {
-            if (id != latestRequestId) return@post
+            if (id != latestRequestId) {
+                streamRubyMedia.complete(null)
+                return@post
+            }
             dismissActiveDialog()
-            if (id != latestRequestId) return@post
+            if (id != latestRequestId) {
+                streamRubyMedia.complete(null)
+                return@post
+            }
 
             val activity = CommonActivity.activity?.takeIf { !it.isFinishing && !it.isDestroyed }
             if (
@@ -74,6 +90,7 @@ internal object AnimezidDiagnosticWebView {
                 val validUrls = AnimezidPlaybackSupport.isAnimezidHttpUrl(watchUrl) &&
                     AnimezidPlaybackSupport.isAnimezidHttpUrl(playUrl)
                 Log.w(TAG, "playback.diagnostic.webview.unavailable activity=${activity != null} url_valid=$validUrls")
+                streamRubyMedia.complete(null)
                 return@post
             }
 
@@ -91,12 +108,17 @@ internal object AnimezidDiagnosticWebView {
                 }
                 val popupWebViews = mutableListOf<WebView>()
                 val observedMediaRequests = mutableSetOf<String>()
+                val capturedMediaUrls = mutableSetOf<String>()
+                val lastKnownPageByWindow = ConcurrentHashMap<String, String>().apply {
+                    put("main", watchUrl)
+                }
                 var visibleWebView = webView
                 var lastAnimezidUrl = watchUrl
                 activeDialogId = id
                 activeDialog = dialog
                 activeWebView = webView
                 activePopupWebViews = emptyList()
+                activeMediaResult = streamRubyMedia
                 statusLines.clear()
 
                 fun dp(value: Int): Int = (value * activity.resources.displayMetrics.density).toInt()
@@ -169,6 +191,7 @@ internal object AnimezidDiagnosticWebView {
                     val previousWindow = visibleWebView
                     val popupWindow = "popup${popupWebViews.size + 1}"
                     return try {
+                        lastKnownPageByWindow[popupWindow] = "about:blank"
                         configurePopup(popup, popupWindow)
                         popupWebViews += popup
                         activePopupWebViews = popupWebViews.toList()
@@ -407,6 +430,7 @@ internal object AnimezidDiagnosticWebView {
                         override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                             super.onPageStarted(view, url, favicon)
                             val pageUrl = url.orEmpty()
+                            if (pageUrl.isNotBlank()) lastKnownPageByWindow[windowLabel] = pageUrl
                             if (AnimezidPlaybackSupport.isAnimezidHttpUrl(pageUrl)) {
                                 lastAnimezidUrl = pageUrl
                             }
@@ -426,6 +450,7 @@ internal object AnimezidDiagnosticWebView {
                         override fun onPageFinished(view: WebView?, url: String?) {
                             super.onPageFinished(view, url)
                             val pageUrl = url.orEmpty()
+                            if (pageUrl.isNotBlank()) lastKnownPageByWindow[windowLabel] = pageUrl
                             val host = AnimezidPlaybackSupport.safeHost(pageUrl)
                             val scheme = AnimezidPlaybackSupport.safeWebViewSchemeLabel(pageUrl)
                             val page = AnimezidPlaybackSupport.safeWebViewPageLabel(pageUrl)
@@ -491,6 +516,31 @@ internal object AnimezidDiagnosticWebView {
                                     Log.i(
                                         TAG,
                                         "playback.diagnostic.webview.media_request window=$windowLabel kind=$resource host=$host main_frame=$mainFrame",
+                                    )
+                                }
+                            }
+                            val browserMedia = browserMediaLinkFromRequest(
+                                url,
+                                request.requestHeaders.orEmpty(),
+                                lastKnownPageByWindow[windowLabel].orEmpty(),
+                            )
+                            if (browserMedia != null) {
+                                val firstForUrl = synchronized(capturedMediaUrls) {
+                                    capturedMediaUrls.add(browserMedia.url)
+                                }
+                                if (
+                                    firstForUrl && activeDialogId == id && latestRequestId == id &&
+                                    streamRubyMedia.complete(browserMedia)
+                                ) {
+                                    val host = AnimezidPlaybackSupport.safeHost(browserMedia.url)
+                                    val refererHost = AnimezidPlaybackSupport.safeHost(browserMedia.referer)
+                                    updateStatus(
+                                        id,
+                                        "Cloudstream رصد رابط StreamRuby HLS: window=$windowLabel host=$host referer_host=$refererHost",
+                                    )
+                                    Log.i(
+                                        TAG,
+                                        "playback.diagnostic.webview.streamruby_hls captured window=$windowLabel host=$host referer_host=$refererHost",
                                     )
                                 }
                             }
@@ -568,10 +618,11 @@ internal object AnimezidDiagnosticWebView {
                 webView.loadUrl(watchUrl)
             } catch (exception: Exception) {
                 Log.w(TAG, "playback.diagnostic.webview.failed exception=${exception.javaClass.simpleName}")
+                streamRubyMedia.complete(null)
                 release(id)
             }
         }
-        return id
+        return AnimezidDiagnosticWebViewHandle(id, streamRubyMedia)
     }
 
     /** Add fixed or pre-redacted diagnostics; callers must not pass raw URLs, cookies, or page text. */
@@ -639,6 +690,45 @@ internal object AnimezidDiagnosticWebView {
         }
     }
 
+    private fun browserMediaLinkFromRequest(
+        url: String,
+        requestHeaders: Map<String, String>,
+        fallbackPageUrl: String,
+    ): AnimezidBrowserMediaLink? {
+        if (!AnimezidPlaybackSupport.isStreamRubyHlsUrl(url)) return null
+        val referer = requestHeader(requestHeaders, "Referer")?.takeIf(::isHttpUrl)
+            ?: fallbackPageUrl.takeIf(::isHttpUrl)
+            ?: return null
+        val headers = linkedMapOf<String, String>()
+        requestHeader(requestHeaders, "User-Agent")?.takeIf(String::isNotBlank)
+            ?.let { headers["User-Agent"] = it }
+        requestHeader(requestHeaders, "Origin")?.takeIf(::isHttpUrl)
+            ?.let { headers["Origin"] = it }
+        requestHeader(requestHeaders, "Accept")?.takeIf(String::isNotBlank)
+            ?.let { headers["Accept"] = it }
+        headers["Referer"] = referer
+        val cookies = runCatching { CookieManager.getInstance().getCookie(url) }.getOrNull()
+            ?.takeIf(String::isNotBlank)
+            ?: requestHeader(requestHeaders, "Cookie")?.takeIf(String::isNotBlank)
+        cookies?.let { headers["Cookie"] = it }
+        return AnimezidBrowserMediaLink(
+            url = url,
+            kind = AnimezidPlaybackSupport.MediaKind.HLS,
+            referer = referer,
+            headers = headers,
+        )
+    }
+
+    private fun requestHeader(headers: Map<String, String>, name: String): String? =
+        headers.entries.firstOrNull { it.key.equals(name, ignoreCase = true) }?.value
+
+    private fun isHttpUrl(value: String): Boolean = try {
+        val uri = URI(value)
+        uri.scheme in setOf("http", "https") && !uri.host.isNullOrBlank()
+    } catch (_: Exception) {
+        false
+    }
+
     private fun dismissActiveDialog() {
         val id = activeDialogId
         if (id == 0L) return
@@ -655,13 +745,16 @@ internal object AnimezidDiagnosticWebView {
         val dialog = activeDialog
         val webView = activeWebView
         val popupWebViews = activePopupWebViews
+        val mediaResult = activeMediaResult
         activeDialogId = 0L
         activeDialog = null
         activeWebView = null
         activePopupWebViews = emptyList()
+        activeMediaResult = null
         activeStatus = null
         activeStatusScroll = null
         statusLines.clear()
+        mediaResult?.complete(null)
         runCatching { if (dialog?.isShowing == true) dialog.dismiss() }
         popupWebViews.asReversed().forEach { popup ->
             runCatching { popup.stopLoading() }

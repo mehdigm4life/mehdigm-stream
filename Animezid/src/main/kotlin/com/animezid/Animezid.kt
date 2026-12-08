@@ -12,6 +12,7 @@ import com.lagradost.cloudstream3.utils.loadExtractor
 import com.lagradost.cloudstream3.utils.newExtractorLink
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
@@ -47,6 +48,7 @@ class Animezid : MainAPI() {
         private const val PB_ROTATION_SCRIPT_COOKIE = 16
         private const val PB_DEFAULT_PROOF_SALT = "a7c3e91f5d20b846"
         private const val MAX_PLAYER_REDIRECTS = 8
+        private const val DIAGNOSTIC_MEDIA_CAPTURE_TIMEOUT_MS = 180_000L
         private val REDIRECT_CODES = setOf(301, 302, 303, 307, 308)
         private const val HEX = "0123456789abcdef"
     }
@@ -337,10 +339,37 @@ class Animezid : MainAPI() {
             callback(link)
         }
         logPlayback("load.start", "casting=$isCasting")
-        val diagnosticWebViewId = if (OPEN_DIAGNOSTIC_WEBVIEW_ON_EPISODE_CLICK) {
+        val diagnosticWebView = if (OPEN_DIAGNOSTIC_WEBVIEW_ON_EPISODE_CLICK) {
             AnimezidDiagnosticWebView.show(watchUrl, playUrl)
         } else {
-            0L
+            null
+        }
+        val diagnosticWebViewId = diagnosticWebView?.id ?: 0L
+
+        suspend fun emitDiagnosticStreamRubyLink(): Boolean {
+            if (emittedLinks > 0) return true
+            val handle = diagnosticWebView ?: return false
+            AnimezidDiagnosticWebView.updateStatus(
+                diagnosticWebViewId,
+                "Cloudstream لم يجد رابطًا بعد؛ بانتظار HLS من StreamRuby داخل نافذة التشخيص أو إغلاقها.",
+            )
+            val media = withTimeoutOrNull(DIAGNOSTIC_MEDIA_CAPTURE_TIMEOUT_MS) {
+                handle.streamRubyMedia.await()
+            }
+            if (media == null) {
+                logPlayback("webview.streamruby_hls.unavailable", "timeout_or_closed=true")
+                AnimezidDiagnosticWebView.updateStatus(
+                    diagnosticWebViewId,
+                    "Cloudstream: لم يُلتقط رابط StreamRuby HLS قبل انتهاء الانتظار أو إغلاق النافذة.",
+                )
+                return false
+            }
+            emitBrowserMedia(media, "StreamRuby", countedCallback)
+            logPlayback(
+                "webview.streamruby_hls.emitted",
+                "host=${AnimezidPlaybackSupport.safeHost(media.url)} referer_host=${AnimezidPlaybackSupport.safeHost(media.referer)}",
+            )
+            return emittedLinks > 0
         }
 
         val first = try {
@@ -361,7 +390,8 @@ class Animezid : MainAPI() {
                 logPlayback("legacy.failure", "exception=${exception.javaClass.simpleName}")
                 false
             }
-            val result = found || emittedLinks > 0
+            var result = found || emittedLinks > 0
+            if (!result) result = emitDiagnosticStreamRubyLink()
             logLoadFinish(startedAt, result, 0, emittedLinks)
             updateDiagnosticLoadResult(diagnosticWebViewId, result, 0, emittedLinks)
             return result
@@ -377,7 +407,8 @@ class Animezid : MainAPI() {
                 logPlayback("legacy.failure", "exception=${exception.javaClass.simpleName}")
                 false
             }
-            val result = found || emittedLinks > 0
+            var result = found || emittedLinks > 0
+            if (!result) result = emitDiagnosticStreamRubyLink()
             logLoadFinish(startedAt, result, sourceCount, emittedLinks)
             updateDiagnosticLoadResult(diagnosticWebViewId, result, sourceCount, emittedLinks)
             return result
@@ -393,13 +424,16 @@ class Animezid : MainAPI() {
 
         while (index < first.sources.size) {
             if (index > 0 && index % batchSize == 0) {
-                session = createPlaybackSession(playUrl, watchUrl, diagnosticWebViewId) ?: run {
+                val rotatedSession = createPlaybackSession(playUrl, watchUrl, diagnosticWebViewId)
+                if (rotatedSession == null) {
                     logPlayback("session.rotate.failure", "after_source=$index")
-                    val result = found || emittedLinks > 0
+                    var result = found || emittedLinks > 0
+                    if (!result) result = emitDiagnosticStreamRubyLink()
                     logLoadFinish(startedAt, result, sourceCount, emittedLinks)
                     updateDiagnosticLoadResult(diagnosticWebViewId, result, sourceCount, emittedLinks)
                     return result
                 }
+                session = rotatedSession
                 sources = session.sources
                 logPlayback("session.rotate.success", "after_source=$index sources=${sources.size}")
             }
@@ -454,7 +488,8 @@ class Animezid : MainAPI() {
             index = end
             if (index < first.sources.size) delay(1200L)
         }
-        val result = found || emittedLinks > 0
+        var result = found || emittedLinks > 0
+        if (!result) result = emitDiagnosticStreamRubyLink()
         logLoadFinish(startedAt, result, sourceCount, emittedLinks)
         updateDiagnosticLoadResult(diagnosticWebViewId, result, sourceCount, emittedLinks)
         return result

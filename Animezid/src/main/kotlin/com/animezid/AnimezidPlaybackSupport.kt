@@ -121,6 +121,13 @@ internal object AnimezidPlaybackSupport {
         }
     }
 
+    /** Accept only the StreamRuby playlist host observed from the working in-app WebView. */
+    fun isStreamRubyHlsUrl(url: String): Boolean {
+        if (mediaKind(url) != MediaKind.HLS) return false
+        val host = runCatching { URI(url).host?.lowercase(Locale.ROOT) }.getOrNull() ?: return false
+        return STREAMRUBY_MEDIA_DOMAINS.any { domain -> host == domain || host.endsWith(".$domain") }
+    }
+
     /** Return a compact, allow-listed resource type for WebView failure diagnostics. */
     fun webViewResourceLabel(url: String, mimeType: String? = null): String {
         when (mediaKind(url, mimeType)) {
@@ -283,6 +290,7 @@ internal object AnimezidPlaybackSupport {
     private const val MAX_WEBVIEW_DIAGNOSTIC_INPUT_CHARS = 4_096
     private const val WEBVIEW_DOCUMENT_FIELD_COUNT = 8
     private val MIME_TYPE_PATTERN = Regex("[a-z0-9.+_-]+/[a-z0-9.+_-]+")
+    private val STREAMRUBY_MEDIA_DOMAINS = setOf("streamruby.net", "streamruby.com", "rubyvidhub.com")
     private val WEBVIEW_DIAGNOSTIC_RESOURCE_LABELS = setOf("hls", "dash", "video", "json", "html", "javascript")
     private val SAFE_WEBVIEW_SCHEMES = setOf("http", "https", "about", "data", "blob", "file", "javascript", "intent", "content")
     private val WEBVIEW_READY_STATES = setOf("loading", "interactive", "complete", "unknown")
