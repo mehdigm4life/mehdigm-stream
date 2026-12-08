@@ -85,7 +85,7 @@ internal object AnimezidDiagnosticWebView {
                 fun dp(value: Int): Int = (value * activity.resources.displayMetrics.density).toInt()
 
                 val heading = TextView(activity).apply {
-                    text = "معاينة مباشرة لصفحة الحلقة. يستمر فحص Cloudstream بالتوازي، وستبقى النافذة مفتوحة حتى تغلقها."
+                    text = "معاينة مباشرة؛ يستمر فحص Cloudstream بالتوازي وتبقى النافذة مفتوحة حتى تغلقها. عند ظهور شاشة بيضاء اضغط «فحص الصفحة الحالية» ثم انسخ السجل."
                     textSize = 14f
                     setPadding(dp(12), dp(8), dp(12), dp(8))
                 }
@@ -157,6 +157,21 @@ internal object AnimezidDiagnosticWebView {
                         webView.loadUrl(playUrl, mapOf("Referer" to watchUrl))
                     }
                 }
+                val pageStateControls = LinearLayout(activity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.END
+                }
+                val pageStateButton = Button(activity).apply {
+                    text = "فحص الصفحة الحالية"
+                    setOnClickListener { capturePageState(id, webView) }
+                }
+                pageStateControls.addView(
+                    pageStateButton,
+                    LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ),
+                )
                 val copyLogButton = Button(activity).apply {
                     text = "نسخ السجل"
                     setOnClickListener {
@@ -193,6 +208,7 @@ internal object AnimezidDiagnosticWebView {
                     LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
                 )
                 controls.addView(navigationControls)
+                controls.addView(pageStateControls)
                 controls.addView(actionControls)
 
                 val content = LinearLayout(activity).apply {
@@ -232,13 +248,21 @@ internal object AnimezidDiagnosticWebView {
                 }
                 webView.isFocusable = true
                 webView.isFocusableInTouchMode = true
+                val observedMediaRequests = mutableSetOf<String>()
                 webView.webChromeClient = object : WebChromeClient() {
                     override fun onConsoleMessage(consoleMessage: ConsoleMessage): Boolean {
                         if (consoleMessage.messageLevel() == ConsoleMessage.MessageLevel.ERROR) {
                             val sourceHost = AnimezidPlaybackSupport.safeHost(consoleMessage.sourceId())
                             val line = consoleMessage.lineNumber()
-                            appendStatus(id, "WebView JavaScript error: host=$sourceHost line=$line")
-                            Log.i(TAG, "playback.diagnostic.webview.js_error host=$sourceHost line=$line")
+                            val message = AnimezidPlaybackSupport.safeWebViewDiagnosticMessage(consoleMessage.message())
+                            updateStatus(
+                                id,
+                                "WebView JavaScript error: host=$sourceHost line=$line message=$message",
+                            )
+                            Log.i(
+                                TAG,
+                                "playback.diagnostic.webview.js_error host=$sourceHost line=$line message=$message",
+                            )
                         }
                         return true
                     }
@@ -246,25 +270,65 @@ internal object AnimezidDiagnosticWebView {
                 webView.webViewClient = object : WebViewClient() {
                     override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                         super.onPageStarted(view, url, favicon)
-                        if (AnimezidPlaybackSupport.isAnimezidHttpUrl(url.orEmpty())) {
-                            lastAnimezidUrl = url.orEmpty()
+                        val pageUrl = url.orEmpty()
+                        if (AnimezidPlaybackSupport.isAnimezidHttpUrl(pageUrl)) {
+                            lastAnimezidUrl = pageUrl
                         }
-                        val host = AnimezidPlaybackSupport.safeHost(url.orEmpty())
-                        appendStatus(id, "WebView جاري تحميل الصفحة: host=$host")
+                        val host = AnimezidPlaybackSupport.safeHost(pageUrl)
+                        val scheme = AnimezidPlaybackSupport.safeWebViewSchemeLabel(pageUrl)
+                        val page = AnimezidPlaybackSupport.safeWebViewPageLabel(pageUrl)
+                        updateStatus(id, "WebView جاري تحميل الصفحة: host=$host scheme=$scheme page=$page")
                     }
 
                     override fun onPageFinished(view: WebView?, url: String?) {
                         super.onPageFinished(view, url)
-                        val host = AnimezidPlaybackSupport.safeHost(url.orEmpty())
-                        appendStatus(id, "WebView اكتمل تحميل الصفحة: host=$host")
+                        val pageUrl = url.orEmpty()
+                        val host = AnimezidPlaybackSupport.safeHost(pageUrl)
+                        val scheme = AnimezidPlaybackSupport.safeWebViewSchemeLabel(pageUrl)
+                        val page = AnimezidPlaybackSupport.safeWebViewPageLabel(pageUrl)
+                        updateStatus(id, "WebView اكتمل تحميل الصفحة: host=$host scheme=$scheme page=$page")
                     }
 
                     override fun shouldOverrideUrlLoading(
                         view: WebView?,
                         request: WebResourceRequest,
                     ): Boolean {
+                        val url = request.url.toString()
                         val scheme = request.url.scheme.orEmpty().lowercase(Locale.ROOT)
-                        return scheme !in setOf("http", "https", "about")
+                        val blocked = scheme !in setOf("http", "https", "about")
+                        if (blocked && request.isForMainFrame) {
+                            val safeScheme = AnimezidPlaybackSupport.safeWebViewSchemeLabel(url)
+                            val host = AnimezidPlaybackSupport.safeHost(url)
+                            updateStatus(id, "WebView تنقل مرفوض: scheme=$safeScheme host=$host")
+                        }
+                        return blocked
+                    }
+
+                    override fun shouldInterceptRequest(
+                        view: WebView?,
+                        request: WebResourceRequest,
+                    ): WebResourceResponse? {
+                        val url = request.url.toString()
+                        val resource = AnimezidPlaybackSupport.webViewResourceLabel(url)
+                        if (resource in MEDIA_RESOURCE_LABELS) {
+                            val host = AnimezidPlaybackSupport.safeHost(url)
+                            val key = "$resource|$host"
+                            val firstForHost = synchronized(observedMediaRequests) {
+                                observedMediaRequests.add(key)
+                            }
+                            if (firstForHost) {
+                                val mainFrame = request.isForMainFrame
+                                updateStatus(
+                                    id,
+                                    "WebView طلب وسيط: kind=$resource host=$host main_frame=$mainFrame",
+                                )
+                                Log.i(
+                                    TAG,
+                                    "playback.diagnostic.webview.media_request kind=$resource host=$host main_frame=$mainFrame",
+                                )
+                            }
+                        }
+                        return super.shouldInterceptRequest(view, request)
                     }
 
                     override fun onReceivedHttpError(
@@ -279,11 +343,18 @@ internal object AnimezidDiagnosticWebView {
                             .takeIf { it in SAFE_METHODS }
                             ?: "OTHER"
                         val mime = AnimezidPlaybackSupport.responseContentTypeLabel(errorResponse.mimeType)
-                        if (!request.isForMainFrame && method != "POST" && mime != "application/json") return
-                        val host = AnimezidPlaybackSupport.safeHost(request.url.toString())
+                        val resource = AnimezidPlaybackSupport.webViewResourceLabel(request.url.toString(), mime)
                         val mainFrame = request.isForMainFrame
-                        appendStatus(id, "WebView HTTP $statusCode method=$method host=$host mime=$mime main_frame=$mainFrame")
-                        Log.i(TAG, "playback.diagnostic.webview.http status=$statusCode method=$method host=$host mime=$mime main_frame=$mainFrame")
+                        if (!AnimezidPlaybackSupport.shouldLogWebViewFailure(statusCode, method, mainFrame, resource)) return
+                        val host = AnimezidPlaybackSupport.safeHost(request.url.toString())
+                        updateStatus(
+                            id,
+                            "WebView HTTP $statusCode method=$method host=$host resource=$resource mime=$mime main_frame=$mainFrame",
+                        )
+                        Log.i(
+                            TAG,
+                            "playback.diagnostic.webview.http status=$statusCode method=$method host=$host resource=$resource mime=$mime main_frame=$mainFrame",
+                        )
                     }
 
                     override fun onReceivedError(
@@ -292,11 +363,24 @@ internal object AnimezidDiagnosticWebView {
                         error: WebResourceError,
                     ) {
                         super.onReceivedError(view, request, error)
-                        if (!request.isForMainFrame) return
-                        val host = AnimezidPlaybackSupport.safeHost(request.url.toString())
+                        val url = request.url.toString()
+                        val method = request.method.uppercase(Locale.ROOT)
+                            .takeIf { it in SAFE_METHODS }
+                            ?: "OTHER"
+                        val resource = AnimezidPlaybackSupport.webViewResourceLabel(url)
+                        val mainFrame = request.isForMainFrame
+                        if (!AnimezidPlaybackSupport.shouldLogWebViewFailure(0, method, mainFrame, resource)) return
+                        val host = AnimezidPlaybackSupport.safeHost(url)
                         val code = error.errorCode
-                        appendStatus(id, "WebView navigation error: host=$host code=$code")
-                        Log.i(TAG, "playback.diagnostic.webview.navigation_error host=$host code=$code")
+                        val detail = AnimezidPlaybackSupport.safeWebViewDiagnosticMessage(error.description?.toString().orEmpty())
+                        updateStatus(
+                            id,
+                            "WebView network error: host=$host resource=$resource code=$code main_frame=$mainFrame detail=$detail",
+                        )
+                        Log.i(
+                            TAG,
+                            "playback.diagnostic.webview.network_error host=$host resource=$resource code=$code main_frame=$mainFrame detail=$detail",
+                        )
                     }
                 }
 
@@ -323,7 +407,7 @@ internal object AnimezidDiagnosticWebView {
         return id
     }
 
-    /** Add only caller-supplied, fixed diagnostic text; never pass URLs, cookies, or page text. */
+    /** Add fixed or pre-redacted diagnostics; callers must not pass raw URLs, cookies, or page text. */
     fun updateStatus(id: Long, message: String) {
         if (id == 0L) return
         mainHandler.post { appendStatus(id, message) }
@@ -333,11 +417,53 @@ internal object AnimezidDiagnosticWebView {
         if (activeDialogId != id || latestRequestId != id) return
         val safeMessage = message
             .replace(Regex("[\\r\\n\\t]+"), " ")
-            .take(180)
+            .take(280)
         statusLines += safeMessage
         if (statusLines.size > MAX_STATUS_LINES) statusLines.removeAt(0)
         activeStatus?.text = statusLines.joinToString("\n")
         activeStatusScroll?.post { activeStatusScroll?.fullScroll(View.FOCUS_DOWN) }
+    }
+
+    private fun capturePageState(id: Long, webView: WebView) {
+        val pageUrl = webView.url.orEmpty()
+        val host = AnimezidPlaybackSupport.safeHost(pageUrl)
+        val scheme = AnimezidPlaybackSupport.safeWebViewSchemeLabel(pageUrl)
+        val page = AnimezidPlaybackSupport.safeWebViewPageLabel(pageUrl)
+        val script = """
+            (function() {
+                var body = document.body;
+                var videos = document.querySelectorAll('video');
+                var video = videos.length ? videos[0] : null;
+                var ready = document.readyState;
+                if (ready !== 'loading' && ready !== 'interactive' && ready !== 'complete') ready = 'unknown';
+                return [
+                    ready,
+                    body ? body.children.length : -1,
+                    body ? (body.innerText || '').length : -1,
+                    document.querySelectorAll('iframe').length,
+                    videos.length,
+                    video ? video.readyState : -1,
+                    video ? video.networkState : -1,
+                    video && video.error ? video.error.code : 0
+                ].join(',');
+            })()
+        """.trimIndent()
+        runCatching {
+            webView.evaluateJavascript(script) { result ->
+                val summary = AnimezidPlaybackSupport.safeWebViewDocumentSummary(result)
+                val message = if (summary == null) {
+                    "WebView فحص الصفحة: تعذر قراءة الحالة host=$host scheme=$scheme page=$page"
+                } else {
+                    "WebView حالة الصفحة: host=$host scheme=$scheme page=$page $summary"
+                }
+                updateStatus(id, message)
+                Log.i(TAG, "playback.diagnostic.webview.document_state host=$host scheme=$scheme page=$page metrics=${summary ?: "unavailable"}")
+            }
+        }.onFailure { exception ->
+            val detail = exception.javaClass.simpleName
+            updateStatus(id, "WebView فحص الصفحة تعذر: host=$host page=$page error=$detail")
+            Log.i(TAG, "playback.diagnostic.webview.document_state.failure host=$host page=$page error=$detail")
+        }
     }
 
     private fun dismissActiveDialog() {
@@ -368,4 +494,5 @@ internal object AnimezidDiagnosticWebView {
     }
 
     private val SAFE_METHODS = setOf("GET", "POST", "HEAD", "OPTIONS", "PUT", "DELETE", "PATCH")
+    private val MEDIA_RESOURCE_LABELS = setOf("hls", "dash", "video")
 }

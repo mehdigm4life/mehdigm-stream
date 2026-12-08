@@ -121,6 +121,97 @@ internal object AnimezidPlaybackSupport {
         }
     }
 
+    /** Return a compact, allow-listed resource type for WebView failure diagnostics. */
+    fun webViewResourceLabel(url: String, mimeType: String? = null): String {
+        when (mediaKind(url, mimeType)) {
+            MediaKind.HLS -> return "hls"
+            MediaKind.DASH -> return "dash"
+            MediaKind.VIDEO -> return "video"
+            null -> Unit
+        }
+        val mime = mimeType.orEmpty().substringBefore(';').trim().lowercase(Locale.ROOT)
+        val path = runCatching { URI(url).path.orEmpty().lowercase(Locale.ROOT) }.getOrDefault("")
+        return when {
+            mime == "application/json" || mime.endsWith("+json") || path.endsWith(".json") -> "json"
+            mime == "text/html" || mime == "application/xhtml+xml" || path.endsWith(".php") -> "html"
+            "javascript" in mime || path.endsWith(".js") || path.endsWith(".mjs") -> "javascript"
+            mime == "text/css" || path.endsWith(".css") -> "stylesheet"
+            else -> "other"
+        }
+    }
+
+    /** Include failures likely to explain a blank player, but avoid logging ordinary image/ad noise. */
+    fun shouldLogWebViewFailure(
+        statusCode: Int,
+        method: String,
+        isMainFrame: Boolean,
+        resourceLabel: String,
+    ): Boolean {
+        if (isMainFrame || method.equals("POST", ignoreCase = true) || statusCode >= 500) return true
+        return resourceLabel in WEBVIEW_DIAGNOSTIC_RESOURCE_LABELS
+    }
+
+    /** Report only a safe scheme label; never expose a URL's path, query, or fragment. */
+    fun safeWebViewSchemeLabel(url: String): String {
+        val scheme = runCatching { URI(url).scheme?.lowercase(Locale.ROOT) }.getOrNull()
+            ?: return "unknown"
+        return scheme.takeIf { it in SAFE_WEBVIEW_SCHEMES } ?: "other"
+    }
+
+    /** Report only the familiar Animezid route names, not IDs or arbitrary paths. */
+    fun safeWebViewPageLabel(url: String): String {
+        val parsed = runCatching { URI(url) }.getOrNull() ?: return "other"
+        val scheme = parsed.scheme?.lowercase(Locale.ROOT)
+        if (scheme != "http" && scheme != "https") return "other"
+        val path = parsed.path.orEmpty().trimEnd('/')
+        return when (path.substringAfterLast('/').lowercase(Locale.ROOT)) {
+            "watch.php" -> "watch.php"
+            "play.php" -> "play.php"
+            "" -> "root"
+            else -> "other"
+        }
+    }
+
+    /** Redact URLs and common secret assignments before showing a WebView console/error message. */
+    fun safeWebViewDiagnosticMessage(message: String): String {
+        if (message.isBlank()) return "empty"
+        val sanitized = message
+            .take(MAX_WEBVIEW_DIAGNOSTIC_INPUT_CHARS)
+            .replace(WEBVIEW_URL_PATTERN, "[url]")
+            .replace(WEBVIEW_BEARER_PATTERN, "Bearer [redacted]")
+            .replace(WEBVIEW_SECRET_ASSIGNMENT_PATTERN) { match ->
+                "${match.groupValues[1]}=[redacted]"
+            }
+            .replace(WEBVIEW_LONG_TOKEN_PATTERN, "[redacted]")
+            .map { if (it.isISOControl()) ' ' else it }
+            .joinToString("")
+            .replace(WHITESPACE_PATTERN, " ")
+            .trim()
+            .take(MAX_WEBVIEW_DIAGNOSTIC_MESSAGE_CHARS)
+        return sanitized.ifBlank { "empty" }
+    }
+
+    /** Accept only the fixed numeric/enum tuple produced by the diagnostic page-state script. */
+    fun safeWebViewDocumentSummary(evaluationResult: String?): String? {
+        if (evaluationResult.isNullOrBlank() || evaluationResult.length > 256) return null
+        val fields = evaluationResult.trim().removeSurrounding("\"").split(',')
+        if (fields.size != WEBVIEW_DOCUMENT_FIELD_COUNT) return null
+        val ready = fields[0].takeIf { it in WEBVIEW_READY_STATES } ?: return null
+        fun number(index: Int, range: IntRange): Int? =
+            fields[index].toIntOrNull()?.takeIf { it in range }
+
+        val bodyChildren = number(1, -1..100_000) ?: return null
+        val bodyTextChars = number(2, -1..1_000_000) ?: return null
+        val iframeCount = number(3, 0..1_000) ?: return null
+        val videoCount = number(4, 0..1_000) ?: return null
+        val videoReady = number(5, -1..4) ?: return null
+        val videoNetwork = number(6, -1..3) ?: return null
+        val videoError = number(7, -1..4) ?: return null
+        return "ready=$ready body_children=$bodyChildren body_text_chars=$bodyTextChars " +
+            "iframes=$iframeCount videos=$videoCount video_ready=$videoReady " +
+            "video_network=$videoNetwork video_error=$videoError"
+    }
+
     /** Restrict the initial diagnostic browser target to the supported Animezid site domains. */
     fun isAnimezidHttpUrl(url: String): Boolean {
         val parsed = try {
@@ -147,9 +238,14 @@ internal object AnimezidPlaybackSupport {
 
     /** Return only an origin host for diagnostics; callers must never log a full URL. */
     fun safeHost(url: String): String {
-        val host = try {
-            URI(url).host
+        val parsed = try {
+            URI(url)
         } catch (_: Exception) {
+            null
+        } ?: return "unknown"
+        val host = parsed.host ?: if (parsed.scheme.equals("blob", ignoreCase = true)) {
+            runCatching { URI(parsed.schemeSpecificPart).host }.getOrNull()
+        } else {
             null
         } ?: return "unknown"
         return host.lowercase(Locale.ROOT)
@@ -180,7 +276,20 @@ internal object AnimezidPlaybackSupport {
 
     private const val MAX_CHALLENGE_SCAN_CHARS = 256 * 1024
     private const val MAX_ERROR_SCAN_CHARS = 64 * 1024
+    private const val MAX_WEBVIEW_DIAGNOSTIC_MESSAGE_CHARS = 120
+    private const val MAX_WEBVIEW_DIAGNOSTIC_INPUT_CHARS = 4_096
+    private const val WEBVIEW_DOCUMENT_FIELD_COUNT = 8
     private val MIME_TYPE_PATTERN = Regex("[a-z0-9.+_-]+/[a-z0-9.+_-]+")
+    private val WEBVIEW_DIAGNOSTIC_RESOURCE_LABELS = setOf("hls", "dash", "video", "json", "html", "javascript")
+    private val SAFE_WEBVIEW_SCHEMES = setOf("http", "https", "about", "data", "blob", "file", "javascript", "intent", "content")
+    private val WEBVIEW_READY_STATES = setOf("loading", "interactive", "complete", "unknown")
+    private val WEBVIEW_URL_PATTERN = Regex("""(?i)\b(?:https?|wss?)://[^\s\"'<>]+""")
+    private val WEBVIEW_BEARER_PATTERN = Regex("""(?i)\bBearer\s+[^\s,;]+""")
+    private val WEBVIEW_SECRET_ASSIGNMENT_PATTERN = Regex(
+        """(?i)\b(authorization|proxy-authorization|cookie|set-cookie|token|csrf|proof|session[_-]?id|secret|password|signature|sig|api[_-]?key)\b\s*[:=]\s*("[^"]*"|'[^']*'|[^,\s;}]+)""",
+    )
+    private val WEBVIEW_LONG_TOKEN_PATTERN = Regex("""\b[A-Za-z0-9_-]{48,}\b""")
+    private val WHITESPACE_PATTERN = Regex("\\s+")
     private val CLOUDFLARE_BLOCK_STATUSES = setOf(403, 429, 503)
     private val VIDEO_MIME_TYPES = setOf(
         "video/mp4",
