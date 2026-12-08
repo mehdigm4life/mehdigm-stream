@@ -32,6 +32,6 @@ class AnimezidPlugin : Plugin() {
         // DoodStream (playmogo.com) is covered by Cloudstream's built-in
         // extractors via loadExtractor().
 
-        registerMainAPI(Animezid())
+        registerMainAPI(Animezid(context))
     }
 }

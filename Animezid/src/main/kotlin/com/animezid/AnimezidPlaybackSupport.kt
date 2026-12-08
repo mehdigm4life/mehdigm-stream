@@ -80,6 +80,14 @@ internal object AnimezidPlaybackSupport {
         return mime.takeIf { MIME_TYPE_PATTERN.matches(it) && it.length <= 80 } ?: "unknown"
     }
 
+    /** Parse only numeric Retry-After values; HTTP-date values remain unparsed and are never logged. */
+    fun retryAfterSeconds(value: String?): Long? =
+        value?.trim()?.toLongOrNull()?.takeIf { it in 0L..MAX_RETRY_AFTER_SECONDS }
+
+    /** Treat an HTTP 429 or an API rate_limited response as a stop signal, never a retry cue. */
+    fun isRateLimited(statusCode: Int, errorLabel: String?): Boolean =
+        statusCode == 429 || errorLabel?.equals("rate_limited", ignoreCase = true) == true
+
     /** Map response text to a small allow-list; response bodies themselves are never logged. */
     fun safePlaybackErrorLabel(body: String): String {
         if (body.isBlank()) return "empty"
@@ -303,6 +311,7 @@ internal object AnimezidPlaybackSupport {
 
     private const val MAX_CHALLENGE_SCAN_CHARS = 256 * 1024
     private const val MAX_ERROR_SCAN_CHARS = 64 * 1024
+    private const val MAX_RETRY_AFTER_SECONDS = 24 * 60 * 60L
     private const val MAX_BROWSER_MEDIA_HEADER_VALUE_CHARS = 512
     private const val MAX_WEBVIEW_DIAGNOSTIC_MESSAGE_CHARS = 120
     private const val MAX_WEBVIEW_DIAGNOSTIC_INPUT_CHARS = 4_096

@@ -6,6 +6,17 @@ import org.junit.Test
 
 class AnimezidPlaybackCookiesTest {
     @Test
+    fun parsesCookiesActuallySentOnThePageRequest() {
+        assertEquals(
+            linkedMapOf("PHPSESSID" to "session", "watched_video_list" to "video=a=b"),
+            AnimezidPlaybackCookies.parseCookieHeader(
+                "PHPSESSID=session; watched_video_list=video=a=b; empty=; malformed",
+            ),
+        )
+        assertEquals(emptyMap<String, String>(), AnimezidPlaybackCookies.parseCookieHeader(null))
+    }
+
+    @Test
     fun keepsWatchPageCookiesAndAppliesRotatedSessionCookies() {
         assertEquals(
             "PHPSESSID=new-session; watched_video_list=watched; other=value",
