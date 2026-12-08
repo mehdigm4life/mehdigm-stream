@@ -1,12 +1,16 @@
 package com.animezid
 
+import android.os.SystemClock
 import android.util.Base64
+import android.util.Log
 import com.lagradost.cloudstream3.*
+import com.lagradost.cloudstream3.utils.ExtractorApi
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.Qualities
 import com.lagradost.cloudstream3.utils.loadExtractor
 import com.lagradost.cloudstream3.utils.newExtractorLink
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import org.json.JSONObject
 import org.jsoup.nodes.Document
@@ -30,6 +34,7 @@ class Animezid : MainAPI() {
     )
 
     companion object {
+        private const val TAG = "Animezid"
         private const val BROWSER_UA =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
             "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
@@ -39,6 +44,8 @@ class Animezid : MainAPI() {
         private const val PB_ROTATION_WARMUP = 8
         private const val PB_ROTATION_SCRIPT_COOKIE = 16
         private const val PB_DEFAULT_PROOF_SALT = "a7c3e91f5d20b846"
+        private const val MAX_PLAYER_REDIRECTS = 8
+        private val REDIRECT_CODES = setOf(301, 302, 303, 307, 308)
         private const val HEX = "0123456789abcdef"
     }
 
@@ -318,13 +325,51 @@ class Animezid : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
+        val startedAt = SystemClock.elapsedRealtime()
         val playUrl = toPlayUrl(data)
         val watchUrl = toWatchUrl(data)
+        var emittedLinks = 0
+        var sourceCount = 0
+        val countedCallback: (ExtractorLink) -> Unit = { link ->
+            emittedLinks++
+            callback(link)
+        }
+        logPlayback("load.start", "casting=$isCasting")
 
-        val first = createPlaybackSession(playUrl, watchUrl)
-            ?: return loadLegacyEmbeds(getPage(playUrl, referer = watchUrl), playUrl, subtitleCallback, callback)
+        val first = try {
+            createPlaybackSession(playUrl, watchUrl)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (exception: Exception) {
+            logPlayback("session.failure", "exception=${exception.javaClass.simpleName}")
+            null
+        }
+        if (first == null) {
+            logPlayback("legacy.fallback", "reason=session_unavailable")
+            val found = try {
+                loadLegacyEmbeds(getPage(playUrl, referer = watchUrl), playUrl, subtitleCallback, countedCallback)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (exception: Exception) {
+                logPlayback("legacy.failure", "exception=${exception.javaClass.simpleName}")
+                false
+            }
+            logLoadFinish(startedAt, found, 0, emittedLinks)
+            return found || emittedLinks > 0
+        }
+        sourceCount = first.sources.size
         if (first.sources.isEmpty()) {
-            return loadLegacyEmbeds(getPage(playUrl, referer = watchUrl), playUrl, subtitleCallback, callback)
+            logPlayback("legacy.fallback", "reason=session_has_no_sources")
+            val found = try {
+                loadLegacyEmbeds(getPage(playUrl, referer = watchUrl), playUrl, subtitleCallback, countedCallback)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (exception: Exception) {
+                logPlayback("legacy.failure", "exception=${exception.javaClass.simpleName}")
+                false
+            }
+            logLoadFinish(startedAt, found, sourceCount, emittedLinks)
+            return found || emittedLinks > 0
         }
 
         // The playback API allows only ~5 resolves per session, so the sources are
@@ -337,15 +382,28 @@ class Animezid : MainAPI() {
 
         while (index < first.sources.size) {
             if (index > 0 && index % batchSize == 0) {
-                session = createPlaybackSession(playUrl, watchUrl) ?: return found
+                session = createPlaybackSession(playUrl, watchUrl) ?: run {
+                    logPlayback("session.rotate.failure", "after_source=$index")
+                    logLoadFinish(startedAt, found, sourceCount, emittedLinks)
+                    return found || emittedLinks > 0
+                }
                 sources = session.sources
+                logPlayback("session.rotate.success", "after_source=$index sources=${sources.size}")
             }
             val end = minOf(index + batchSize, first.sources.size)
             for (i in index until end) {
-                val src = sources.getOrNull(i) ?: continue
+                val src = sources.getOrNull(i)
+                if (src == null) {
+                    logPlayback("source.missing", "index=${i + 1} batch_sources=${sources.size}")
+                    continue
+                }
+                val before = emittedLinks
                 val ok = try {
-                    resolveAndEmit(src, session, playUrl, subtitleCallback, callback)
+                    resolveAndEmit(src, session, playUrl, i + 1, subtitleCallback, countedCallback)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
                 } catch (_: RateLimited) {
+                    logPlayback("source.rate_limited", "index=${i + 1}")
                     val rotated = createPlaybackSession(playUrl, watchUrl)
                     if (rotated != null) {
                         session = rotated
@@ -354,26 +412,50 @@ class Animezid : MainAPI() {
                             ?: sources.firstOrNull { it.optString("provider") == src.optString("provider") }
                         if (rotatedSource != null) {
                             try {
-                                resolveAndEmit(rotatedSource, rotated, playUrl, subtitleCallback, callback)
-                            } catch (_: Exception) {
+                                resolveAndEmit(rotatedSource, rotated, playUrl, i + 1, subtitleCallback, countedCallback)
+                            } catch (cancelled: CancellationException) {
+                                throw cancelled
+                            } catch (exception: Exception) {
+                                logPlayback("source.retry.failure", "index=${i + 1} exception=${exception.javaClass.simpleName}")
                                 false
                             }
                         } else {
+                            logPlayback("source.retry.missing", "index=${i + 1}")
                             false
                         }
                     } else {
+                        logPlayback("source.retry.session_failure", "index=${i + 1}")
                         false
                     }
-                } catch (_: Exception) {
+                } catch (exception: Exception) {
+                    logPlayback("source.failure", "index=${i + 1} exception=${exception.javaClass.simpleName}")
                     false
                 }
-                if (ok) found = true
+                if (ok || emittedLinks > before) found = true
+                logPlayback(
+                    "source.finish",
+                    "index=${i + 1} result=${ok || emittedLinks > before} links=${emittedLinks - before}",
+                )
                 delay(600L)
             }
             index = end
             if (index < first.sources.size) delay(1200L)
         }
-        return found
+        val result = found || emittedLinks > 0
+        logLoadFinish(startedAt, result, sourceCount, emittedLinks)
+        return result
+    }
+
+    private fun logLoadFinish(startedAt: Long, found: Boolean, sources: Int, emittedLinks: Int) {
+        logPlayback(
+            "load.finish",
+            "result=$found sources=$sources links=$emittedLinks duration_ms=${SystemClock.elapsedRealtime() - startedAt}",
+        )
+    }
+
+    private fun logPlayback(event: String, fields: String = "") {
+        val suffix = fields.takeIf { it.isNotBlank() }?.let { " $it" }.orEmpty()
+        Log.i(TAG, "playback.$event$suffix")
     }
 
     /**
@@ -422,54 +504,85 @@ class Animezid : MainAPI() {
         }
 
     private suspend fun createPlaybackSession(playUrl: String, watchUrl: String): PlaybackSession? {
+        logPlayback("session.create.start")
         // Fetch watch.php explicitly: loadLinks can run with a fresh HTTP client after load(),
         // so relying on cookies from the metadata request is not safe.
         val carriedCookies = mutableMapOf<String, String>()
         val watchPage = try {
             app.get(watchUrl, headers = pageHeaders)
-        } catch (_: Exception) {
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (exception: Exception) {
+            logPlayback("watch.fetch.failure", "exception=${exception.javaClass.simpleName}")
             null
         }
         watchPage?.let { mergeResponseCookies(carriedCookies, it.cookies) }
+        logPlayback("watch.fetch.finish", "http=${watchPage?.code ?: -1}")
 
         val playHeaders = pageHeaders.toMutableMap().apply {
             carriedCookies["Cookie"]?.let { this["Cookie"] = it }
         }
         var response = try {
             app.get(playUrl, headers = playHeaders, referer = watchUrl)
-        } catch (_: Exception) {
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (exception: Exception) {
+            logPlayback("play.fetch.failure", "exception=${exception.javaClass.simpleName}")
             null
         }
         response?.let { mergeResponseCookies(carriedCookies, it.cookies) }
+        var bootstrapAvailable = response?.let { it.isSuccessful && hasPlaybackBootstrap(it.document) } == true
+        logPlayback("play.fetch.finish", "http=${response?.code ?: -1} bootstrap=$bootstrapAvailable")
 
-        if (response == null || !response.isSuccessful || !hasPlaybackBootstrap(response.document)) {
+        if (!bootstrapAvailable) {
             // Retry without an explicit Cookie header in case the HTTP client has its own
             // cookie jar or the server rotated a stale session while serving play.php.
             val ordinaryPage = try {
                 app.get(playUrl, headers = pageHeaders, referer = watchUrl)
-            } catch (_: Exception) {
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (exception: Exception) {
+                logPlayback("play.retry.failure", "exception=${exception.javaClass.simpleName}")
                 null
             }
             if (ordinaryPage?.isSuccessful == true && hasPlaybackBootstrap(ordinaryPage.document)) {
                 response = ordinaryPage
                 mergeResponseCookies(carriedCookies, ordinaryPage.cookies)
+                bootstrapAvailable = true
             }
+            logPlayback("play.retry.finish", "http=${ordinaryPage?.code ?: -1} bootstrap=$bootstrapAvailable")
         }
-        val resp = response?.takeIf { it.isSuccessful && hasPlaybackBootstrap(it.document) } ?: return null
+        val resp = response?.takeIf { it.isSuccessful && hasPlaybackBootstrap(it.document) } ?: run {
+            logPlayback("session.create.failure", "reason=playback_bootstrap_missing")
+            return null
+        }
         val doc = resp.document
         val csrf = doc.selectFirst("[data-playback-csrf]")?.attr("data-playback-csrf").orEmpty()
         val sealedA = doc.selectFirst("[data-pb-a]")?.attr("data-pb-a").orEmpty()
         val sealedB = doc.selectFirst("[data-pb-b]")?.attr("data-pb-b").orEmpty()
         val token = unsealPlaybackToken(sealedA, sealedB).orEmpty()
         val rotation = doc.selectFirst("[data-pb-v]")?.attr("data-pb-v")?.toIntOrNull() ?: 0
-        if (csrf.isBlank() && token.isBlank()) return null
+        if (csrf.isBlank() && token.isBlank()) {
+            logPlayback("session.create.failure", "reason=playback_proof_missing")
+            return null
+        }
 
-        val rawCreate = doc.selectFirst("[data-playback-create-url]")?.attr("data-playback-create-url") ?: return null
-        val create = fixUrl(rawCreate).ifBlank { return null }
+        val rawCreate = doc.selectFirst("[data-playback-create-url]")?.attr("data-playback-create-url")
+            ?: run {
+                logPlayback("session.create.failure", "reason=create_route_missing")
+                return null
+            }
+        val create = fixUrl(rawCreate).ifBlank {
+            logPlayback("session.create.failure", "reason=create_route_invalid")
+            return null
+        }
         val vid = doc.selectFirst("[data-video-uniq]")?.attr("data-video-uniq")
             ?.ifBlank { null }
             ?: Regex("vid=([A-Za-z0-9]+)").find(playUrl)?.groupValues?.get(1)
-            ?: return null
+            ?: run {
+                logPlayback("session.create.failure", "reason=content_id_missing")
+                return null
+            }
 
         var proof = PlaybackProof(csrf, token, rotation, PB_DEFAULT_PROOF_SALT)
         if (csrf.isBlank() && (rotation and PB_ROTATION_SALTED_PROOF) != 0) {
@@ -485,9 +598,13 @@ class Animezid : MainAPI() {
                 proof,
                 mapOf<String, Any?>("content_id" to vid, "warm" to 1),
                 playUrl,
-                maxRetries = 1
+                maxRetries = 1,
+                diagnosticStage = "session.warmup",
             ) ?: return null
-            val warmToken = warmup.optString("w").ifBlank { return null }
+            val warmToken = warmup.optString("w").ifBlank {
+                logPlayback("session.warmup.failure", "reason=warm_token_missing")
+                return null
+            }
             delay(1200L)
             extraHeaders = mapOf("X-Playback-Warm" to warmToken)
         }
@@ -498,13 +615,19 @@ class Animezid : MainAPI() {
             proof,
             mapOf("content_id" to vid),
             playUrl,
-            extraHeaders = extraHeaders
+            extraHeaders = extraHeaders,
         ) ?: return null
         val sessionPayload = session.optJSONObject("data")
             ?: session.optJSONObject("result")
             ?: session
-        val sid = sessionPayload.firstNonBlank("session_id", "sessionId", "sid", "id") ?: return null
+        val sid = sessionPayload.firstNonBlank("session_id", "sessionId", "sid", "id") ?: run {
+            logPlayback("session.create.failure", "reason=session_id_missing")
+            return null
+        }
         val sources = playbackSources(session)
+        val sourceTypes = sources.groupingBy { AnimezidPlaybackSupport.sourceTypeLogLabel(it.optString("type")) }
+            .eachCount()
+        logPlayback("session.create.finish", "sources=${sources.size} types=$sourceTypes")
         return PlaybackSession(create, sid, headers, sources, proof)
     }
 
@@ -512,10 +635,19 @@ class Animezid : MainAPI() {
         src: JSONObject,
         session: PlaybackSession,
         playUrl: String,
+        sourceIndex: Int,
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
         val provider = src.firstNonBlank("provider", "name", "server") ?: "Animezid"
+        val providerLabel = AnimezidPlaybackSupport.providerLogLabel(provider)
+        val sourceType = src.optString("type")
+        val providerExtractor = AnimezidPlaybackSupport.providerExtractor(provider, sourceType)
+        logPlayback(
+            "source.start",
+            "index=$sourceIndex provider=$providerLabel type=${AnimezidPlaybackSupport.sourceTypeLogLabel(sourceType)} extractor=${providerExtractor?.name ?: "generic"}",
+        )
+
         val rotationUsesSourceRoute = (session.proof.rotation and PB_ROTATION_SOURCE_ROUTE) != 0
         val urlRoute = src.firstNonBlank("url")
             ?.takeIf { it.contains("/resolve") || it.contains("/web-playback/sessions/") }
@@ -526,60 +658,271 @@ class Animezid : MainAPI() {
             "launch_url", "launchUrl", "embed_url", "embedUrl", "url", "file", "src", "link"
         )
         val resolved = when {
-            normalizedRoute != null -> resolveSource(normalizedRoute, session.headers, session.proof, playUrl)
-            rotationUsesSourceRoute -> return false
+            normalizedRoute != null -> resolveSource(
+                normalizedRoute, session.headers, session.proof, playUrl, providerLabel, sourceIndex,
+            )
+            rotationUsesSourceRoute -> {
+                logPlayback("source.stop", "index=$sourceIndex reason=required_source_route_missing")
+                return false
+            }
             sourceId != null -> {
                 val resolveUrl = "${session.create.trimEnd('/')}/${session.id}/sources/$sourceId/resolve"
-                resolveSource(resolveUrl, session.headers, session.proof, playUrl)
+                resolveSource(resolveUrl, session.headers, session.proof, playUrl, providerLabel, sourceIndex)
             }
             directTarget != null -> JSONObject().put("launch_url", directTarget)
-            else -> return false
+            else -> {
+                logPlayback("source.stop", "index=$sourceIndex reason=no_source_target")
+                return false
+            }
         }
         val launchPayload = resolved.optJSONObject("data")
             ?: resolved.optJSONObject("result")
             ?: resolved
         val launchRaw = launchPayload.firstNonBlank(
             "launch_url", "launchUrl", "url", "file", "src", "embed_url", "embedUrl", "link"
-        ) ?: return false
+        ) ?: run {
+            logPlayback("source.resolve.empty", "index=$sourceIndex provider=$providerLabel")
+            return false
+        }
         val launchUrl = fixUrl(launchRaw)
         if (looksLikeMedia(launchUrl)) {
             emitMedia(launchUrl, provider, playUrl, callback)
+            logPlayback("source.media.direct", "index=$sourceIndex provider=$providerLabel")
             return true
         }
 
-        // The launch URL is opened in the page's iframe, not as an API fetch.
-        val launchHeaders = pageHeaders.toMutableMap().apply {
-            this["Referer"] = playUrl
-            this["Sec-Fetch-Dest"] = "iframe"
-            this["Sec-Fetch-Mode"] = "navigate"
-            this["Sec-Fetch-Site"] = "same-origin"
-            session.headers["Cookie"]?.let { this["Cookie"] = it }
+        // Follow the launch chain one hop at a time so the Animezid PHP cookie is never
+        // attached to a cross-site provider redirect.
+        val landing = try {
+            fetchPlayerLanding(launchUrl, session, playUrl, sourceIndex, providerLabel)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (exception: Exception) {
+            logPlayback(
+                "player.fetch.failure",
+                "index=$sourceIndex provider=$providerLabel exception=${exception.javaClass.simpleName}",
+            )
+            AnimezidPlayerLanding(launchUrl, null, "", null, null)
         }
-        val finalUrl = try {
-            val response = app.get(launchUrl, headers = launchHeaders, referer = playUrl)
-            if (isSelfHost(response.url)) {
-                mergeResponseCookies(session.headers, response.cookies)
+        val finalUrl = landing.url
+        val finalHost = AnimezidPlaybackSupport.safeHost(finalUrl)
+        if (finalUrl.isBlank() || isSelfHost(finalUrl)) {
+            logPlayback("player.fetch.rejected", "index=$sourceIndex provider=$providerLabel host=$finalHost")
+            return false
+        }
+        val challenge = landing.statusCode?.let {
+            AnimezidPlaybackSupport.isCloudflareChallenge(it, landing.body, landing.cfMitigated, landing.server)
+        } ?: false
+        logPlayback(
+            "player.fetch.finish",
+            "index=$sourceIndex provider=$providerLabel host=$finalHost http=${landing.statusCode ?: -1} cloudflare_gate_marker=$challenge",
+        )
+
+        if (challenge) {
+            logPlayback("webview.challenge.detected", "index=$sourceIndex provider=$providerLabel host=$finalHost")
+            val browserLinks = AnimezidChallengeWebView.open(finalUrl, provider)
+            if (browserLinks.isNotEmpty()) {
+                browserLinks.forEach { media -> emitBrowserMedia(media, provider, callback) }
+                logPlayback("webview.media.captured", "index=$sourceIndex provider=$providerLabel links=${browserLinks.size}")
+                return true
             }
-            response.url
-        } catch (_: Exception) {
-            launchUrl
+            logPlayback("webview.no_media", "index=$sourceIndex provider=$providerLabel")
+            return false
         }
-        if (finalUrl.isBlank() || isSelfHost(finalUrl)) return false
 
-        val referer = "https://" + finalUrl.substringAfter("://").substringBefore("/") + "/"
-
-        val ok = try {
-            loadExtractor(finalUrl, referer, subtitleCallback) { callback(it) }
-        } catch (_: Exception) {
-            false
+        val referer = "https://$finalHost/"
+        val emittedUrls = HashSet<String>()
+        var emittedCount = 0
+        val countedExtractorCallback: (ExtractorLink) -> Unit = { link ->
+            if (emittedUrls.add(link.url)) {
+                emittedCount++
+                callback(link)
+            }
         }
-        if (ok) return true
+        val customExtractor = providerExtractor?.let { extractorFor(it, finalUrl) }
+        var extractorResult = false
+        if (customExtractor != null) {
+            extractorResult = try {
+                customExtractor.getUrl(finalUrl, referer, subtitleCallback, countedExtractorCallback)
+                emittedCount > 0
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (exception: Exception) {
+                logPlayback(
+                    "extractor.custom.failure",
+                    "index=$sourceIndex provider=$providerLabel exception=${exception.javaClass.simpleName}",
+                )
+                false
+            }
+            logPlayback(
+                "extractor.custom.finish",
+                "index=$sourceIndex provider=$providerLabel links=$emittedCount",
+            )
+        } else {
+            extractorResult = try {
+                loadExtractor(finalUrl, referer, subtitleCallback, countedExtractorCallback)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (exception: Exception) {
+                logPlayback(
+                    "extractor.generic.failure",
+                    "index=$sourceIndex provider=$providerLabel exception=${exception.javaClass.simpleName}",
+                )
+                false
+            }
+            logPlayback(
+                "extractor.generic.finish",
+                "index=$sourceIndex provider=$providerLabel result=$extractorResult links=$emittedCount",
+            )
+        }
+        if (emittedCount > 0) return true
+        if (extractorResult) {
+            logPlayback("extractor.reported_success_without_links", "index=$sourceIndex provider=$providerLabel")
+        }
 
-        if (looksLikeMedia(finalUrl)) {
+        // A redirect can land directly on a media file even when the resolver omitted its type.
+        AnimezidPlaybackSupport.mediaKind(finalUrl)?.let {
             emitMedia(finalUrl, provider, playUrl, callback)
+            logPlayback("source.media.redirect", "index=$sourceIndex provider=$providerLabel")
             return true
         }
+        logPlayback("extractor.no_links", "index=$sourceIndex provider=$providerLabel host=$finalHost")
         return false
+    }
+
+    private suspend fun fetchPlayerLanding(
+        launchUrl: String,
+        session: PlaybackSession,
+        playUrl: String,
+        sourceIndex: Int,
+        provider: String,
+    ): AnimezidPlayerLanding {
+        var currentUrl = launchUrl
+        var currentReferer = playUrl
+        val providerCookies = mutableMapOf<String, String>()
+
+        for (hop in 0 until MAX_PLAYER_REDIRECTS) {
+            val currentHost = AnimezidPlaybackSupport.safeHost(currentUrl)
+            val requestHeaders = pageHeaders.toMutableMap().apply {
+                this["Referer"] = currentReferer
+                this["Sec-Fetch-Dest"] = "iframe"
+                this["Sec-Fetch-Mode"] = "navigate"
+                this["Sec-Fetch-Site"] = if (isSelfHost(currentUrl)) "same-origin" else "cross-site"
+                val cookie = if (isSelfHost(currentUrl)) {
+                    session.headers["Cookie"]
+                } else {
+                    providerCookies[currentHost]
+                }
+                cookie?.takeIf { it.isNotBlank() }?.let { this["Cookie"] = it }
+            }
+
+            val response = app.get(
+                currentUrl,
+                headers = requestHeaders,
+                referer = currentReferer,
+                allowRedirects = false,
+            )
+            val responseUrl = response.url.ifBlank { currentUrl }
+            val responseHost = AnimezidPlaybackSupport.safeHost(responseUrl)
+            if (isSelfHost(responseUrl)) {
+                mergeResponseCookies(session.headers, response.cookies)
+            } else if (response.cookies.isNotEmpty()) {
+                AnimezidPlaybackCookies.merge(providerCookies[responseHost], response.cookies)
+                    ?.let { providerCookies[responseHost] = it }
+            }
+
+            val location = (response.headers["Location"] ?: response.headers["location"])
+                ?.trim().orEmpty()
+            val nextUrl = if (response.code in REDIRECT_CODES && location.isNotBlank()) {
+                resolveRedirectUrl(currentUrl, location)
+            } else {
+                null
+            }
+            if (nextUrl != null) {
+                logPlayback(
+                    "player.redirect",
+                    "index=$sourceIndex provider=$provider from=$currentHost to=${AnimezidPlaybackSupport.safeHost(nextUrl)} http=${response.code} hop=${hop + 1}",
+                )
+                currentReferer = currentUrl
+                currentUrl = nextUrl
+                continue
+            }
+
+            val finalUrl = response.url.takeIf { it.isNotBlank() } ?: currentUrl
+            return AnimezidPlayerLanding(
+                url = finalUrl,
+                statusCode = response.code,
+                body = response.text,
+                cfMitigated = response.headers["cf-mitigated"] ?: response.headers["CF-Mitigated"],
+                server = response.headers["server"] ?: response.headers["Server"],
+            )
+        }
+
+        logPlayback("player.redirect.failure", "index=$sourceIndex provider=$provider reason=redirect_limit")
+        throw IllegalStateException("player redirect limit")
+    }
+
+    private fun resolveRedirectUrl(baseUrl: String, location: String): String? = try {
+        val target = java.net.URI(baseUrl).resolve(location)
+        if (target.scheme.orEmpty().lowercase() !in setOf("http", "https") || target.host.isNullOrBlank()) {
+            null
+        } else {
+            target.toString()
+        }
+    } catch (_: Exception) {
+        null
+    }
+
+    private data class AnimezidPlayerLanding(
+        val url: String,
+        val statusCode: Int?,
+        val body: String,
+        val cfMitigated: String?,
+        val server: String?,
+    )
+
+    private fun extractorFor(
+        provider: AnimezidPlaybackSupport.ProviderExtractor,
+        playerUrl: String,
+    ): ExtractorApi = when (provider) {
+        AnimezidPlaybackSupport.ProviderExtractor.MegaMax -> AnimezidMegaMaxExtractor()
+        // StreamRuby rotates embed traffic from rubyvidhub.com to hosts such as nuvorel.top.
+        // Invoke its Animezid adapter by the authenticated source label, not redirect hostname.
+        AnimezidPlaybackSupport.ProviderExtractor.StreamRuby -> AnimezidStreamRubyExtractor()
+        AnimezidPlaybackSupport.ProviderExtractor.Uqload -> {
+            val host = AnimezidPlaybackSupport.safeHost(playerUrl)
+            if (host == "uqload.to" || host.endsWith(".uqload.to")) {
+                AnimezidUqloadToExtractor()
+            } else {
+                AnimezidUqloadExtractor()
+            }
+        }
+        AnimezidPlaybackSupport.ProviderExtractor.Abyss -> AnimezidAbyssExtractor()
+        AnimezidPlaybackSupport.ProviderExtractor.VidTube -> AnimezidVidTubeExtractor()
+    }
+
+    private suspend fun emitBrowserMedia(
+        media: AnimezidBrowserMediaLink,
+        provider: String,
+        callback: (ExtractorLink) -> Unit,
+    ) {
+        val kind = when (media.kind) {
+            AnimezidPlaybackSupport.MediaKind.HLS -> ExtractorLinkType.M3U8
+            AnimezidPlaybackSupport.MediaKind.DASH -> ExtractorLinkType.DASH
+            AnimezidPlaybackSupport.MediaKind.VIDEO -> ExtractorLinkType.VIDEO
+        }
+        callback(
+            newExtractorLink(
+                source = name,
+                name = "$name ${AnimezidPlaybackSupport.providerLogLabel(provider)}",
+                url = media.url,
+                type = kind,
+            ) {
+                this.referer = media.referer
+                this.headers = media.headers
+                this.quality = Qualities.Unknown.value
+            },
+        )
     }
 
     private suspend fun emitMedia(
@@ -593,8 +936,11 @@ class Animezid : MainAPI() {
                 source = name,
                 name = "$name $provider",
                 url = url,
-                type = if (url.contains(".m3u8") || url.contains(".txt"))
-                    ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO
+                type = when (AnimezidPlaybackSupport.mediaKind(url)) {
+                    AnimezidPlaybackSupport.MediaKind.HLS -> ExtractorLinkType.M3U8
+                    AnimezidPlaybackSupport.MediaKind.DASH -> ExtractorLinkType.DASH
+                    AnimezidPlaybackSupport.MediaKind.VIDEO, null -> ExtractorLinkType.VIDEO
+                }
             ) {
                 this.referer = referer
                 this.quality = Qualities.Unknown.value
@@ -614,12 +960,24 @@ class Animezid : MainAPI() {
             .filter { it.isNotBlank() }
             .map { fixUrl(it) }
             .distinct()
+        logPlayback("legacy.start", "candidates=${links.size}")
         var found = false
-        for (link in links) {
+        for ((index, link) in links.withIndex()) {
+            var emittedForLink = 0
             try {
-                if (loadExtractor(link, playUrl, subtitleCallback) { callback(it) }) found = true
-            } catch (_: Exception) {
-                // ignore
+                val result = loadExtractor(link, playUrl, subtitleCallback) { extractorLink ->
+                    emittedForLink++
+                    callback(extractorLink)
+                }
+                if (emittedForLink > 0) found = true
+                logPlayback(
+                    "legacy.extractor.finish",
+                    "index=${index + 1} host=${AnimezidPlaybackSupport.safeHost(link)} result=$result links=$emittedForLink",
+                )
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (exception: Exception) {
+                logPlayback("legacy.extractor.failure", "index=${index + 1} host=${AnimezidPlaybackSupport.safeHost(link)} exception=${exception.javaClass.simpleName}")
             }
         }
         return found
@@ -632,7 +990,8 @@ class Animezid : MainAPI() {
         jsonBody: Map<String, Any?>,
         referer: String,
         extraHeaders: Map<String, String> = emptyMap(),
-        maxRetries: Int = 3
+        maxRetries: Int = 3,
+        diagnosticStage: String = "session.create",
     ): JSONObject? {
         repeat(maxRetries) { attempt ->
             try {
@@ -640,13 +999,26 @@ class Animezid : MainAPI() {
                 val resp = app.post(url, headers = requestHeaders, json = jsonBody, referer = referer)
                 mergeResponseCookies(headers, resp.cookies)
                 if (resp.code == 200 || resp.code == 201) {
-                    return decodePlaybackResponse(resp.text, proof)
+                    val payload = decodePlaybackResponse(resp.text, proof)
+                    logPlayback(
+                        "$diagnosticStage.response",
+                        "attempt=${attempt + 1} http=${resp.code} decoded=${payload != null}",
+                    )
+                    if (payload != null) return payload
+                } else {
+                    logPlayback("$diagnosticStage.response", "attempt=${attempt + 1} http=${resp.code} decoded=false")
                 }
-            } catch (_: Exception) {
-                // Retry brief transport failures; the API's proof is deterministic per route.
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (exception: Exception) {
+                logPlayback(
+                    "$diagnosticStage.exception",
+                    "attempt=${attempt + 1} exception=${exception.javaClass.simpleName}",
+                )
             }
             delay(600L * (attempt + 1))
         }
+        logPlayback("$diagnosticStage.failure", "attempts=$maxRetries")
         return null
     }
 
@@ -658,7 +1030,9 @@ class Animezid : MainAPI() {
         url: String,
         headers: MutableMap<String, String>,
         proof: PlaybackProof,
-        referer: String
+        referer: String,
+        provider: String,
+        sourceIndex: Int,
     ): JSONObject {
         var rateLimited = false
         repeat(3) { attempt ->
@@ -668,26 +1042,54 @@ class Animezid : MainAPI() {
                     url,
                     headers = requestHeaders,
                     json = emptyMap<String, Any?>(),
-                    referer = referer
+                    referer = referer,
                 )
-            } catch (_: Exception) {
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (exception: Exception) {
+                logPlayback(
+                    "resolve.exception",
+                    "index=$sourceIndex provider=$provider attempt=${attempt + 1} exception=${exception.javaClass.simpleName}",
+                )
                 null
             }
             if (resp != null) {
                 mergeResponseCookies(headers, resp.cookies)
                 if (resp.code == 200 || resp.code == 201) {
                     val obj = decodePlaybackResponse(resp.text, proof)
-                    if (obj != null && obj.optString("error") != "rate_limited") return obj
+                    if (obj != null && obj.optString("error") != "rate_limited") {
+                        logPlayback(
+                            "resolve.response",
+                            "index=$sourceIndex provider=$provider attempt=${attempt + 1} http=${resp.code} decoded=true",
+                        )
+                        return obj
+                    }
                     if (obj?.optString("error") == "rate_limited") rateLimited = true
+                    logPlayback(
+                        "resolve.response",
+                        "index=$sourceIndex provider=$provider attempt=${attempt + 1} http=${resp.code} decoded=${obj != null} rate_limited=${obj?.optString("error") == "rate_limited"}",
+                    )
                 } else if (resp.code == 429) {
                     rateLimited = true
+                    logPlayback(
+                        "resolve.response",
+                        "index=$sourceIndex provider=$provider attempt=${attempt + 1} http=${resp.code} rate_limited=true",
+                    )
                 } else {
+                    logPlayback(
+                        "resolve.response",
+                        "index=$sourceIndex provider=$provider attempt=${attempt + 1} http=${resp.code} rate_limited=false",
+                    )
                     return JSONObject()
                 }
             }
             delay(1200L * (attempt + 1))
         }
-        if (rateLimited) throw RateLimited()
+        if (rateLimited) {
+            logPlayback("resolve.failure", "index=$sourceIndex provider=$provider reason=rate_limited")
+            throw RateLimited()
+        }
+        logPlayback("resolve.failure", "index=$sourceIndex provider=$provider reason=no_valid_response")
         return JSONObject()
     }
 
@@ -855,17 +1257,15 @@ class Animezid : MainAPI() {
         } catch (_: Exception) {
             null
         } ?: return false
-        return host.endsWith("animezid.org") ||
-            host.contains("animezid.cam") ||
-            host.contains("animezid.com") ||
-            host.contains("animezid.net")
+        val normalized = host.lowercase()
+        return normalized == "animezid.org" || normalized.endsWith(".animezid.org") ||
+            listOf("animezid.cam", "animezid.com", "animezid.net").any { domain ->
+                normalized == domain || normalized.endsWith(".$domain")
+            }
     }
 
-    private fun looksLikeMedia(url: String): Boolean {
-        val clean = url.substringBefore('?')
-        return clean.endsWith(".m3u8") || clean.endsWith(".mp4") ||
-            clean.endsWith(".mkv") || clean.endsWith(".webm") || clean.endsWith(".txt")
-    }
+    private fun looksLikeMedia(url: String): Boolean =
+        AnimezidPlaybackSupport.mediaKind(url) != null
 
     private suspend fun getPage(url: String, referer: String? = null): Document =
         app.get(url, headers = pageHeaders, referer = referer ?: mainUrl).document
