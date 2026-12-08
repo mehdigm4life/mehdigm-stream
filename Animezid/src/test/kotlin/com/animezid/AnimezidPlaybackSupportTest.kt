@@ -132,6 +132,39 @@ class AnimezidPlaybackSupportTest {
     }
 
     @Test
+    fun browserMediaHeadersForwardFetchContextButNotCredentialsOrHopByHopHeaders() {
+        assertEquals(
+            mapOf(
+                "Sec-Fetch-Site" to "cross-site",
+                "Sec-Fetch-Mode" to "cors",
+                "Accept-Language" to "ar,en-US;q=0.9",
+                "Sec-CH-UA-Mobile" to "?1",
+            ),
+            AnimezidPlaybackSupport.safeBrowserMediaHeaders(
+                linkedMapOf(
+                    "sec-fetch-site" to "cross-site",
+                    "Sec-Fetch-Mode" to "cors",
+                    "Accept-Language" to "ar,en-US;q=0.9",
+                    "sec-ch-ua-mobile" to "?1",
+                    "Cookie" to "private-cookie",
+                    "Authorization" to "Bearer private-token",
+                    "Host" to "untrusted.example",
+                    "Connection" to "keep-alive",
+                ),
+            ),
+        )
+        assertTrue(
+            AnimezidPlaybackSupport.safeBrowserMediaHeaders(
+                mapOf(
+                    "Sec-Fetch-Site" to "cross-site\r\nCookie: injected",
+                    "Sec-Fetch-Mode" to " ",
+                    "Sec-CH-UA" to "x".repeat(513),
+                ),
+            ).isEmpty(),
+        )
+    }
+
+    @Test
     fun diagnosticHelpersReturnOnlySafeHostAndKnownProviderLabels() {
         assertEquals("nuvorel.top", AnimezidPlaybackSupport.safeHost("https://nuvorel.top/e/signed-id?token=secret"))
         assertEquals("player.example", AnimezidPlaybackSupport.safeHost("blob:https://player.example/opaque-id"))
@@ -220,6 +253,14 @@ class AnimezidPlaybackSupportTest {
         assertEquals("challenge", AnimezidPlaybackSupport.responseMitigationLabel("challenge"))
         assertEquals("other", AnimezidPlaybackSupport.responseMitigationLabel("private-token"))
         assertEquals("proof_rejected", AnimezidPlaybackSupport.safePlaybackErrorLabel("""{"error":"invalid_playback_proof"}"""))
+        assertEquals("forbidden", AnimezidPlaybackSupport.safePlaybackErrorLabel("""{"error":"forbidden"}"""))
+        assertFalse(
+            AnimezidPlaybackSupport.isCloudflareChallenge(
+                statusCode = 403,
+                body = """{"error":"forbidden"}""",
+                server = "cloudflare",
+            ),
+        )
         assertEquals("challenge", AnimezidPlaybackSupport.safePlaybackErrorLabel("Just a moment, verify you are human"))
         assertEquals("unclassified", AnimezidPlaybackSupport.safePlaybackErrorLabel("private-response-token"))
     }
