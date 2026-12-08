@@ -6,6 +6,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
@@ -14,6 +15,11 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -31,6 +37,7 @@ internal object TopCinemaRedirectResolver {
     private const val KEY_KNOWN_HOSTS = "known_hosts"
     private const val DISCOVERY_TIMEOUT_MS = 18_000L
     private const val SETTLE_DELAY_MS = 900L
+    private const val DISCOVERY_START_DELAY_MS = 350L
 
     @Volatile
     private var applicationContext: Context? = null
@@ -42,6 +49,17 @@ internal object TopCinemaRedirectResolver {
         add(PRIMARY_HOST)
     }
     private val discoveryMutex = Mutex()
+    private val discoveryScheduleLock = Any()
+    private val discoveryScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    @Volatile
+    private var lastDiscoveryAttemptElapsedMs = 0L
+
+    @Volatile
+    private var lastSuccessfulDiscoveryElapsedMs = 0L
+
+    @Volatile
+    private var discoveryInFlight = false
 
     fun initialize(context: Context) {
         val appContext = context.applicationContext
@@ -63,11 +81,52 @@ internal object TopCinemaRedirectResolver {
     fun knownSiteHosts(): Set<String> = knownHosts.toSet()
 
     /**
-     * Always uses a WebView for redirect discovery; it deliberately does not probe with OkHttp,
-     * because the site may redirect in browser-side code as well as with an HTTP 3xx response.
+     * Starts redirect discovery in the background when its cache is stale. The current origin is
+     * returned immediately by [currentMainOrigin], so homepage requests never wait for WebView.
+     * Discovery still follows the canonical topcinema.io entry point in a hidden WebView, which
+     * catches browser-side as well as HTTP redirects without pinning a final domain.
      */
-    suspend fun discoverCurrentMainOrigin(): String = discoveryMutex.withLock {
-        val activity = findActiveActivity() ?: return@withLock activeMainOrigin
+    fun discoverCurrentMainOriginIfNeeded() {
+        val now = SystemClock.elapsedRealtime()
+        if (!shouldStartDiscovery(now)) return
+
+        synchronized(discoveryScheduleLock) {
+            val scheduledAt = SystemClock.elapsedRealtime()
+            if (!shouldStartDiscovery(scheduledAt)) return
+            lastDiscoveryAttemptElapsedMs = scheduledAt
+            discoveryInFlight = true
+
+            discoveryScope.launch {
+                var succeeded = false
+                try {
+                    delay(DISCOVERY_START_DELAY_MS)
+                    succeeded = discoverCurrentMainOriginNow()
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Throwable) {
+                    // Keep using the last known origin and retry after a short backoff.
+                } finally {
+                    synchronized(discoveryScheduleLock) {
+                        if (succeeded) {
+                            lastSuccessfulDiscoveryElapsedMs = SystemClock.elapsedRealtime()
+                        }
+                        discoveryInFlight = false
+                    }
+                }
+            }
+        }
+    }
+
+    private fun shouldStartDiscovery(nowElapsedMs: Long): Boolean =
+        TopCinemaRedirectDiscoveryPolicy.shouldStart(
+            nowElapsedMs = nowElapsedMs,
+            lastAttemptElapsedMs = lastDiscoveryAttemptElapsedMs,
+            lastSuccessfulElapsedMs = lastSuccessfulDiscoveryElapsedMs,
+            inFlight = discoveryInFlight
+        )
+
+    private suspend fun discoverCurrentMainOriginNow(): Boolean = discoveryMutex.withLock {
+        val activity = findActiveActivity() ?: return@withLock false
         val observedUrl = try {
             discoverWithHiddenWebView(activity)
         } catch (cancelled: CancellationException) {
@@ -75,9 +134,9 @@ internal object TopCinemaRedirectResolver {
         } catch (_: Throwable) {
             null
         }
-        val origin = TopCinemaUrlTools.originOf(observedUrl) ?: return@withLock activeMainOrigin
+        val origin = TopCinemaUrlTools.originOf(observedUrl) ?: return@withLock false
         rememberOrigin(origin, persist = true)
-        activeMainOrigin
+        true
     }
 
     private fun rememberOrigin(origin: String, persist: Boolean) {
@@ -184,6 +243,8 @@ internal object TopCinemaRedirectResolver {
                         javaScriptEnabled = true
                         domStorageEnabled = true
                         cacheMode = WebSettings.LOAD_NO_CACHE
+                        blockNetworkImage = true
+                        loadsImagesAutomatically = false
                         javaScriptCanOpenWindowsAutomatically = false
                         setSupportMultipleWindows(false)
                         allowFileAccess = false
