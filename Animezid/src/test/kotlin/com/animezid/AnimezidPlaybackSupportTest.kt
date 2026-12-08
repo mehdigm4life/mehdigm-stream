@@ -70,6 +70,61 @@ class AnimezidPlaybackSupportTest {
     }
 
     @Test
+    fun hiddenPlayerWebViewAllowsOnlyProviderCloudflareAndKnownDoodMirrors() {
+        assertTrue(
+            AnimezidPlaybackSupport.isAllowedChallengeWebViewNavigation(
+                "https://edge.playmogo.com/e/media",
+                "playmogo.com",
+                "DoodStream",
+            ),
+        )
+        assertTrue(
+            AnimezidPlaybackSupport.isAllowedChallengeWebViewNavigation(
+                "https://dsvplay.com/e/media",
+                "playmogo.com",
+                "Playmogo",
+            ),
+        )
+        assertTrue(AnimezidPlaybackSupport.isDoodStreamPlayer("unknown source", "https://playmogo.com/e/media"))
+        assertTrue(
+            AnimezidPlaybackSupport.isAllowedChallengeWebViewNavigation(
+                "https://dsvplay.com/e/media",
+                "playmogo.com",
+                "unknown source",
+            ),
+        )
+        assertFalse(AnimezidPlaybackSupport.isDoodStreamPlayer("unknown source", "https://player.example/e/media"))
+        assertTrue(
+            AnimezidPlaybackSupport.isAllowedChallengeWebViewNavigation(
+                "https://challenges.cloudflare.com/turnstile",
+                "playmogo.com",
+                "DoodStream",
+            ),
+        )
+        assertFalse(
+            AnimezidPlaybackSupport.isAllowedChallengeWebViewNavigation(
+                "https://playmogo.com.attacker.example/e/media",
+                "playmogo.com",
+                "DoodStream",
+            ),
+        )
+        assertFalse(
+            AnimezidPlaybackSupport.isAllowedChallengeWebViewNavigation(
+                "https://dsvplay.com/e/media",
+                "uqload.vc",
+                "Uqload",
+            ),
+        )
+        assertFalse(
+            AnimezidPlaybackSupport.isAllowedChallengeWebViewNavigation(
+                "javascript:alert(1)",
+                "playmogo.com",
+                "DoodStream",
+            ),
+        )
+    }
+
+    @Test
     fun classifiesMediaCandidatesWithoutTreatingSegmentsOrBlobUrlsAsLinks() {
         assertEquals(
             AnimezidPlaybackSupport.MediaKind.HLS,
@@ -169,6 +224,7 @@ class AnimezidPlaybackSupportTest {
         assertEquals("nuvorel.top", AnimezidPlaybackSupport.safeHost("https://nuvorel.top/e/signed-id?token=secret"))
         assertEquals("player.example", AnimezidPlaybackSupport.safeHost("blob:https://player.example/opaque-id"))
         assertEquals("streamruby", AnimezidPlaybackSupport.providerLogLabel("StreamRuby"))
+        assertEquals("doodstream", AnimezidPlaybackSupport.providerLogLabel("Playmogo"))
         assertEquals("other", AnimezidPlaybackSupport.providerLogLabel("provider-with-token-secret"))
         assertEquals("embedded_web", AnimezidPlaybackSupport.sourceTypeLogLabel("embedded_web"))
     }

@@ -872,14 +872,7 @@ class Animezid(private val context: Context) : MainAPI() {
 
         if (challenge) {
             logPlayback("webview.challenge.detected", "index=$sourceIndex provider=$providerLabel host=$finalHost")
-            val browserLinks = AnimezidChallengeWebView.open(finalUrl, provider)
-            if (browserLinks.isNotEmpty()) {
-                browserLinks.forEach { media -> emitBrowserMedia(media, provider, callback) }
-                logPlayback("webview.media.captured", "index=$sourceIndex provider=$providerLabel links=${browserLinks.size}")
-                return true
-            }
-            logPlayback("webview.no_media", "index=$sourceIndex provider=$providerLabel")
-            return false
+            return captureBrowserMedia(finalUrl, provider, sourceIndex, callback)
         }
 
         val referer = "https://$finalHost/"
@@ -937,6 +930,10 @@ class Animezid(private val context: Context) : MainAPI() {
             emitMedia(finalUrl, provider, playUrl, callback)
             logPlayback("source.media.redirect", "index=$sourceIndex provider=$providerLabel")
             return true
+        }
+        if (AnimezidPlaybackSupport.isDoodStreamPlayer(provider, finalUrl)) {
+            logPlayback("webview.doodstream.fallback", "index=$sourceIndex provider=$providerLabel host=$finalHost")
+            if (captureBrowserMedia(finalUrl, provider, sourceIndex, callback)) return true
         }
         logPlayback("extractor.no_links", "index=$sourceIndex provider=$providerLabel host=$finalHost")
         return false
@@ -1051,6 +1048,28 @@ class Animezid(private val context: Context) : MainAPI() {
         }
         AnimezidPlaybackSupport.ProviderExtractor.Abyss -> AnimezidAbyssExtractor()
         AnimezidPlaybackSupport.ProviderExtractor.VidTube -> AnimezidVidTubeExtractor()
+    }
+
+    private suspend fun captureBrowserMedia(
+        url: String,
+        provider: String,
+        sourceIndex: Int,
+        callback: (ExtractorLink) -> Unit,
+    ): Boolean {
+        val browserLinks = AnimezidChallengeWebView.open(url, provider, browserUserAgent)
+        if (browserLinks.isEmpty()) {
+            logPlayback(
+                "webview.no_media",
+                "index=$sourceIndex provider=${AnimezidPlaybackSupport.providerLogLabel(provider)}",
+            )
+            return false
+        }
+        browserLinks.forEach { media -> emitBrowserMedia(media, provider, callback) }
+        logPlayback(
+            "webview.media.captured",
+            "index=$sourceIndex provider=${AnimezidPlaybackSupport.providerLogLabel(provider)} links=${browserLinks.size}",
+        )
+        return true
     }
 
     private suspend fun emitBrowserMedia(
