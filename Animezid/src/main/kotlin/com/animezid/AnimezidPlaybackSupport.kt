@@ -131,6 +131,20 @@ internal object AnimezidPlaybackSupport {
     fun firstStreamRubyHlsUrl(candidates: Iterable<String>): String? =
         candidates.firstOrNull(::isStreamRubyHlsUrl)
 
+    fun safeBrowserMediaHeaders(requestHeaders: Map<String, String>): Map<String, String> {
+        val forwarded = linkedMapOf<String, String>()
+        requestHeaders.forEach { (name, value) ->
+            val canonicalName = FORWARDED_BROWSER_MEDIA_HEADERS[name.lowercase(Locale.ROOT)] ?: return@forEach
+            val safeValue = value.trim().takeIf { candidate ->
+                candidate.isNotEmpty() &&
+                    candidate.length <= MAX_BROWSER_MEDIA_HEADER_VALUE_CHARS &&
+                    candidate.none { it.isISOControl() }
+            } ?: return@forEach
+            forwarded[canonicalName] = safeValue
+        }
+        return forwarded
+    }
+
     /** Return a compact, allow-listed resource type for WebView failure diagnostics. */
     fun webViewResourceLabel(url: String, mimeType: String? = null): String {
         when (mediaKind(url, mimeType)) {
@@ -289,11 +303,22 @@ internal object AnimezidPlaybackSupport {
 
     private const val MAX_CHALLENGE_SCAN_CHARS = 256 * 1024
     private const val MAX_ERROR_SCAN_CHARS = 64 * 1024
+    private const val MAX_BROWSER_MEDIA_HEADER_VALUE_CHARS = 512
     private const val MAX_WEBVIEW_DIAGNOSTIC_MESSAGE_CHARS = 120
     private const val MAX_WEBVIEW_DIAGNOSTIC_INPUT_CHARS = 4_096
     private const val WEBVIEW_DOCUMENT_FIELD_COUNT = 8
     private val MIME_TYPE_PATTERN = Regex("[a-z0-9.+_-]+/[a-z0-9.+_-]+")
     private val STREAMRUBY_MEDIA_DOMAINS = setOf("streamruby.net", "streamruby.com", "rubyvidhub.com")
+    private val FORWARDED_BROWSER_MEDIA_HEADERS = mapOf(
+        "accept-language" to "Accept-Language",
+        "sec-fetch-dest" to "Sec-Fetch-Dest",
+        "sec-fetch-mode" to "Sec-Fetch-Mode",
+        "sec-fetch-site" to "Sec-Fetch-Site",
+        "sec-fetch-user" to "Sec-Fetch-User",
+        "sec-ch-ua" to "Sec-CH-UA",
+        "sec-ch-ua-mobile" to "Sec-CH-UA-Mobile",
+        "sec-ch-ua-platform" to "Sec-CH-UA-Platform",
+    )
     private val WEBVIEW_DIAGNOSTIC_RESOURCE_LABELS = setOf("hls", "dash", "video", "json", "html", "javascript")
     private val SAFE_WEBVIEW_SCHEMES = setOf("http", "https", "about", "data", "blob", "file", "javascript", "intent", "content")
     private val WEBVIEW_READY_STATES = setOf("loading", "interactive", "complete", "unknown")

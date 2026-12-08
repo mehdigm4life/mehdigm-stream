@@ -33,6 +33,7 @@ import android.widget.Toast
 import com.lagradost.cloudstream3.CommonActivity
 import kotlinx.coroutines.CompletableDeferred
 import org.json.JSONArray
+import java.io.ByteArrayInputStream
 import java.net.URI
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
@@ -66,6 +67,8 @@ internal object AnimezidDiagnosticWebView {
     private var activeWebView: WebView? = null
     private var activePopupWebViews: List<WebView> = emptyList()
     private var activeMediaResult: CompletableDeferred<AnimezidBrowserMediaLink?>? = null
+    @Volatile
+    private var activeMediaCaptured = false
     private var activeOrientationActivity: Activity? = null
     private var activePreviousRequestedOrientation: Int? = null
     private var activeMediaScanRunnables: MutableMap<String, Runnable>? = null
@@ -119,6 +122,7 @@ internal object AnimezidDiagnosticWebView {
                 val lastKnownPageByWindow = ConcurrentHashMap<String, String>().apply {
                     put("main", watchUrl)
                 }
+                val mediaScanTargets = mutableMapOf<String, WebView>("main" to webView)
                 var visibleWebView = webView
                 var lastAnimezidUrl = watchUrl
                 activeDialogId = id
@@ -126,6 +130,7 @@ internal object AnimezidDiagnosticWebView {
                 activeWebView = webView
                 activePopupWebViews = emptyList()
                 activeMediaResult = streamRubyMedia
+                activeMediaCaptured = false
                 activeMediaScanRunnables = mutableMapOf()
                 activeOrientationActivity = activity
                 activePreviousRequestedOrientation = activity.requestedOrientation
@@ -151,12 +156,26 @@ internal object AnimezidDiagnosticWebView {
                     visibleWebView = target
                 }
 
+                fun stopMediaPolling(windowLabel: String) {
+                    activeMediaScanRunnables?.remove(windowLabel)?.let { mainHandler.removeCallbacks(it) }
+                }
+
+                fun isMediaScanTargetActive(target: WebView, windowLabel: String): Boolean =
+                    activeDialogId == id && latestRequestId == id &&
+                        !streamRubyMedia.isCompleted && !activeMediaCaptured &&
+                        mediaScanTargets[windowLabel] === target
+
                 fun closePopup(popup: WebView) {
                     val index = popupWebViews.indexOf(popup)
                     if (index < 0) return
                     val host = AnimezidPlaybackSupport.safeHost(popup.url.orEmpty())
                     val closingWindows = popupWebViews.drop(index).asReversed()
                     for (window in closingWindows) {
+                        val windowIndex = popupWebViews.indexOf(window)
+                        val windowLabel = "popup${windowIndex + 1}"
+                        stopMediaPolling(windowLabel)
+                        if (mediaScanTargets[windowLabel] === window) mediaScanTargets.remove(windowLabel)
+                        lastKnownPageByWindow.remove(windowLabel)
                         popupWebViews.remove(window)
                         runCatching { (window.parent as? ViewGroup)?.removeView(window) }
                         runCatching { window.stopLoading() }
@@ -176,14 +195,26 @@ internal object AnimezidDiagnosticWebView {
 
                 fun captureBrowserMedia(media: AnimezidBrowserMediaLink, windowLabel: String): Boolean {
                     if (
-                        activeDialogId != id || latestRequestId != id ||
+                        activeDialogId != id || latestRequestId != id || activeMediaCaptured ||
                         !streamRubyMedia.complete(media)
                     ) return false
+                    activeMediaCaptured = true
                     val host = AnimezidPlaybackSupport.safeHost(media.url)
                     val refererHost = AnimezidPlaybackSupport.safeHost(media.referer)
+                    fun hasHeader(name: String): Boolean =
+                        requestHeader(media.headers, name)?.isNotBlank() == true
+                    val fetchContextHeaderCount = listOf(
+                        "Sec-Fetch-Dest",
+                        "Sec-Fetch-Mode",
+                        "Sec-Fetch-Site",
+                        "Sec-Fetch-User",
+                    ).count(::hasHeader)
                     Log.i(
                         TAG,
-                        "playback.diagnostic.webview.streamruby_hls captured window=$windowLabel host=$host referer_host=$refererHost",
+                        "playback.diagnostic.webview.streamruby_hls captured window=$windowLabel host=$host referer_host=$refererHost " +
+                            "headers_user_agent=${hasHeader("User-Agent")} headers_origin=${hasHeader("Origin")} " +
+                            "headers_cookie=${hasHeader("Cookie")} fetch_context_headers=$fetchContextHeaderCount " +
+                            "accept_language=${hasHeader("Accept-Language")}",
                     )
                     mainHandler.post {
                         if (activeDialogId == id && latestRequestId == id) {
@@ -197,26 +228,39 @@ internal object AnimezidDiagnosticWebView {
                     return true
                 }
 
+                fun capturedHlsResponse(): WebResourceResponse = WebResourceResponse(
+                    "application/vnd.apple.mpegurl",
+                    "UTF-8",
+                    204,
+                    "Captured",
+                    mapOf("Cache-Control" to "no-store"),
+                    ByteArrayInputStream(ByteArray(0)),
+                )
+
                 fun startMediaPolling(target: WebView, windowLabel: String) {
                     val tasks = activeMediaScanRunnables ?: return
-                    if (tasks.containsKey(windowLabel)) return
+                    if (tasks.containsKey(windowLabel) || !isMediaScanTargetActive(target, windowLabel)) return
                     val scanner = object : Runnable {
                         private var attempts = 0
 
+                        private fun unregister() {
+                            if (tasks[windowLabel] === this) tasks.remove(windowLabel)
+                        }
+
                         override fun run() {
-                            if (activeDialogId != id || latestRequestId != id || streamRubyMedia.isCompleted) {
-                                activeMediaScanRunnables?.remove(windowLabel)
+                            if (!isMediaScanTargetActive(target, windowLabel)) {
+                                unregister()
                                 return
                             }
                             if (attempts >= MAX_MEDIA_SCAN_ATTEMPTS) {
-                                tasks.remove(windowLabel)
+                                unregister()
                                 return
                             }
                             attempts++
                             try {
                                 target.evaluateJavascript(MEDIA_CANDIDATES_SCRIPT) { raw ->
-                                    if (activeDialogId != id || latestRequestId != id || streamRubyMedia.isCompleted) {
-                                        tasks.remove(windowLabel)
+                                    if (!isMediaScanTargetActive(target, windowLabel)) {
+                                        unregister()
                                         return@evaluateJavascript
                                     }
                                     val array = runCatching { JSONArray(raw ?: "[]") }.getOrNull()
@@ -237,17 +281,19 @@ internal object AnimezidDiagnosticWebView {
                                         )
                                     }
                                     val captured = media?.let { captureBrowserMedia(it, windowLabel) } == true
-                                    if (!captured && attempts < MAX_MEDIA_SCAN_ATTEMPTS) {
+                                    if (!captured && isMediaScanTargetActive(target, windowLabel) &&
+                                        attempts < MAX_MEDIA_SCAN_ATTEMPTS
+                                    ) {
                                         mainHandler.postDelayed(this, MEDIA_SCAN_INTERVAL_MS)
                                     } else {
-                                        tasks.remove(windowLabel)
+                                        unregister()
                                     }
                                 }
                             } catch (_: Exception) {
-                                if (attempts < MAX_MEDIA_SCAN_ATTEMPTS) {
+                                if (isMediaScanTargetActive(target, windowLabel) && attempts < MAX_MEDIA_SCAN_ATTEMPTS) {
                                     mainHandler.postDelayed(this, MEDIA_SCAN_INTERVAL_MS)
                                 } else {
-                                    tasks.remove(windowLabel)
+                                    unregister()
                                 }
                             }
                         }
@@ -291,6 +337,7 @@ internal object AnimezidDiagnosticWebView {
                         lastKnownPageByWindow[popupWindow] = "about:blank"
                         configurePopup(popup, popupWindow)
                         popupWebViews += popup
+                        mediaScanTargets[popupWindow] = popup
                         activePopupWebViews = popupWebViews.toList()
                         showWebView(popup)
                         transport.webView = popup
@@ -305,6 +352,9 @@ internal object AnimezidDiagnosticWebView {
                         )
                         true
                     } catch (exception: Exception) {
+                        stopMediaPolling(popupWindow)
+                        if (mediaScanTargets[popupWindow] === popup) mediaScanTargets.remove(popupWindow)
+                        lastKnownPageByWindow.remove(popupWindow)
                         popupWebViews.remove(popup)
                         activePopupWebViews = popupWebViews.toList()
                         runCatching { (popup.parent as? ViewGroup)?.removeView(popup) }
@@ -628,7 +678,16 @@ internal object AnimezidDiagnosticWebView {
                                 val firstForUrl = synchronized(capturedMediaUrls) {
                                     capturedMediaUrls.add(browserMedia.url)
                                 }
-                                if (firstForUrl) captureBrowserMedia(browserMedia, windowLabel)
+                                if (firstForUrl && captureBrowserMedia(browserMedia, windowLabel)) {
+                                    // This WebView is only a capture surface. Do not race the player
+                                    // for a signed or single-use playlist URL.
+                                    Log.i(
+                                        TAG,
+                                        "playback.diagnostic.webview.streamruby_hls.webview_request_suppressed " +
+                                            "window=$windowLabel host=${AnimezidPlaybackSupport.safeHost(browserMedia.url)}",
+                                    )
+                                    return capturedHlsResponse()
+                                }
                             }
                             return super.shouldInterceptRequest(view, request)
                         }
@@ -738,7 +797,12 @@ internal object AnimezidDiagnosticWebView {
         activeStatusScroll?.post { activeStatusScroll?.fullScroll(View.FOCUS_DOWN) }
     }
 
+    private fun isActiveWebView(id: Long, webView: WebView): Boolean =
+        activeDialogId == id && latestRequestId == id &&
+            (activeWebView === webView || activePopupWebViews.any { it === webView })
+
     private fun capturePageState(id: Long, webView: WebView, windowLabel: String) {
+        if (!isActiveWebView(id, webView)) return
         val pageUrl = webView.url.orEmpty()
         val host = AnimezidPlaybackSupport.safeHost(pageUrl)
         val scheme = AnimezidPlaybackSupport.safeWebViewSchemeLabel(pageUrl)
@@ -764,6 +828,7 @@ internal object AnimezidDiagnosticWebView {
         """.trimIndent()
         runCatching {
             webView.evaluateJavascript(script) { result ->
+                if (!isActiveWebView(id, webView)) return@evaluateJavascript
                 val summary = AnimezidPlaybackSupport.safeWebViewDocumentSummary(result)
                 val message = if (summary == null) {
                     "WebView فحص الصفحة: تعذر قراءة الحالة window=$windowLabel host=$host scheme=$scheme page=$page"
@@ -777,6 +842,7 @@ internal object AnimezidDiagnosticWebView {
                 )
             }
         }.onFailure { exception ->
+            if (!isActiveWebView(id, webView)) return@onFailure
             val detail = exception.javaClass.simpleName
             updateStatus(id, "WebView فحص الصفحة تعذر: window=$windowLabel host=$host page=$page error=$detail")
             Log.i(
@@ -804,6 +870,9 @@ internal object AnimezidDiagnosticWebView {
             ?.let { headers["Origin"] = it }
         requestHeader(requestHeaders, "Accept")?.takeIf(String::isNotBlank)
             ?.let { headers["Accept"] = it }
+        AnimezidPlaybackSupport.safeBrowserMediaHeaders(requestHeaders).forEach { (name, value) ->
+            headers[name] = value
+        }
         headers["Referer"] = referer
         val cookies = requestHeader(requestHeaders, "Cookie")?.takeIf(String::isNotBlank)
             ?: runCatching { CookieManager.getInstance().getCookie(url) }.getOrNull()
@@ -852,6 +921,7 @@ internal object AnimezidDiagnosticWebView {
         activeWebView = null
         activePopupWebViews = emptyList()
         activeMediaResult = null
+        activeMediaCaptured = false
         activeOrientationActivity = null
         activePreviousRequestedOrientation = null
         activeMediaScanRunnables = null
