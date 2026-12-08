@@ -116,6 +116,8 @@ class AnimezidPlaybackSupportTest {
         assertEquals("play.php", AnimezidPlaybackSupport.safeWebViewPageLabel("https://animezid.org/play.php?vid=private"))
         assertEquals("watch.php", AnimezidPlaybackSupport.safeWebViewPageLabel("https://animezid.org/watch.php?vid=private"))
         assertEquals("other", AnimezidPlaybackSupport.safeWebViewPageLabel("https://player.example/signed/path?token=private"))
+        assertEquals("blank", AnimezidPlaybackSupport.safeWebViewPageLabel("about:blank"))
+        assertEquals("other", AnimezidPlaybackSupport.safeWebViewPageLabel("about:srcdoc"))
         assertEquals("about", AnimezidPlaybackSupport.safeWebViewSchemeLabel("about:blank"))
         assertEquals("intent", AnimezidPlaybackSupport.safeWebViewSchemeLabel("intent://player.example/open#Intent;end"))
         assertEquals("other", AnimezidPlaybackSupport.safeWebViewSchemeLabel("custom-scheme:value"))
