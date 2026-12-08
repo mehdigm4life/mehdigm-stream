@@ -96,6 +96,7 @@ class AnimezidPlaybackSupportTest {
     @Test
     fun diagnosticHelpersReturnOnlySafeHostAndKnownProviderLabels() {
         assertEquals("nuvorel.top", AnimezidPlaybackSupport.safeHost("https://nuvorel.top/e/signed-id?token=secret"))
+        assertEquals("player.example", AnimezidPlaybackSupport.safeHost("blob:https://player.example/opaque-id"))
         assertEquals("streamruby", AnimezidPlaybackSupport.providerLogLabel("StreamRuby"))
         assertEquals("other", AnimezidPlaybackSupport.providerLogLabel("provider-with-token-secret"))
         assertEquals("embedded_web", AnimezidPlaybackSupport.sourceTypeLogLabel("embedded_web"))
@@ -108,6 +109,49 @@ class AnimezidPlaybackSupportTest {
         assertFalse(AnimezidPlaybackSupport.isAnimezidHttpUrl("https://animezid.org.attacker.example/watch.php"))
         assertFalse(AnimezidPlaybackSupport.isAnimezidHttpUrl("javascript:alert(1)"))
         assertFalse(AnimezidPlaybackSupport.isAnimezidHttpUrl("file:///etc/passwd"))
+    }
+
+    @Test
+    fun webViewDiagnosticsLabelOnlySafeRoutesSchemesAndRelevantResources() {
+        assertEquals("play.php", AnimezidPlaybackSupport.safeWebViewPageLabel("https://animezid.org/play.php?vid=private"))
+        assertEquals("watch.php", AnimezidPlaybackSupport.safeWebViewPageLabel("https://animezid.org/watch.php?vid=private"))
+        assertEquals("other", AnimezidPlaybackSupport.safeWebViewPageLabel("https://player.example/signed/path?token=private"))
+        assertEquals("about", AnimezidPlaybackSupport.safeWebViewSchemeLabel("about:blank"))
+        assertEquals("intent", AnimezidPlaybackSupport.safeWebViewSchemeLabel("intent://player.example/open#Intent;end"))
+        assertEquals("other", AnimezidPlaybackSupport.safeWebViewSchemeLabel("custom-scheme:value"))
+        assertEquals("hls", AnimezidPlaybackSupport.webViewResourceLabel("https://cdn.example/master.m3u8?token=private"))
+        assertEquals("html", AnimezidPlaybackSupport.webViewResourceLabel("https://player.example/frame.php", "text/html"))
+        assertEquals("javascript", AnimezidPlaybackSupport.webViewResourceLabel("https://cdn.example/player.js"))
+        assertTrue(AnimezidPlaybackSupport.shouldLogWebViewFailure(403, "GET", false, "javascript"))
+        assertTrue(AnimezidPlaybackSupport.shouldLogWebViewFailure(404, "GET", false, "html"))
+        assertTrue(AnimezidPlaybackSupport.shouldLogWebViewFailure(404, "POST", false, "other"))
+        assertTrue(AnimezidPlaybackSupport.shouldLogWebViewFailure(503, "GET", false, "other"))
+        assertFalse(AnimezidPlaybackSupport.shouldLogWebViewFailure(404, "GET", false, "other"))
+    }
+
+    @Test
+    fun webViewDiagnosticMessagesRedactUrlsSecretsAndControlCharacters() {
+        val message = AnimezidPlaybackSupport.safeWebViewDiagnosticMessage(
+            "Uncaught TypeError: token=private-token at https://media.example/player.js?sig=secret\nnext line",
+        )
+        assertTrue(message.startsWith("Uncaught TypeError"))
+        assertTrue("[url]" in message)
+        assertTrue("token=[redacted]" in message)
+        assertFalse("private-token" in message)
+        assertFalse("media.example" in message)
+        assertFalse('\n' in message)
+        assertTrue(AnimezidPlaybackSupport.safeWebViewDiagnosticMessage("Bearer super-secret") == "Bearer [redacted]")
+    }
+
+    @Test
+    fun webViewPageSnapshotAcceptsOnlyBoundedNumericMetrics() {
+        assertEquals(
+            "ready=complete body_children=3 body_text_chars=52 iframes=1 videos=1 " +
+                "video_ready=4 video_network=1 video_error=0",
+            AnimezidPlaybackSupport.safeWebViewDocumentSummary("\"complete,3,52,1,1,4,1,0\""),
+        )
+        assertNull(AnimezidPlaybackSupport.safeWebViewDocumentSummary("\"complete,3,private,1,1,4,1,0\""))
+        assertNull(AnimezidPlaybackSupport.safeWebViewDocumentSummary(null))
     }
 
     @Test
