@@ -111,6 +111,23 @@ class AnimezidPlaybackSupportTest {
     }
 
     @Test
+    fun diagnosticBackButtonFindsNearestPriorAnimezidPage() {
+        val history = listOf(
+            "https://animezid.org/watch.php?vid=abc",
+            "https://z.cdn.xbeat.space/player",
+            "about:blank",
+        )
+        assertEquals(0, AnimezidPlaybackSupport.previousAnimezidHistoryIndex(history, 2))
+        assertNull(AnimezidPlaybackSupport.previousAnimezidHistoryIndex(history, 0))
+        assertNull(
+            AnimezidPlaybackSupport.previousAnimezidHistoryIndex(
+                listOf("https://external.example/player", "about:blank"),
+                1,
+            ),
+        )
+    }
+
+    @Test
     fun responseDiagnosticsUseAllowlistedLabelsAndNeverReturnBodyText() {
         assertEquals("application/json", AnimezidPlaybackSupport.responseContentTypeLabel("Application/JSON; charset=utf-8"))
         assertEquals("unknown", AnimezidPlaybackSupport.responseContentTypeLabel("text/html\nCookie=secret"))

@@ -1068,7 +1068,7 @@ class Animezid : MainAPI() {
                     )
                     AnimezidDiagnosticWebView.updateStatus(
                         diagnosticWebViewId,
-                        "$diagnosticStage request: auth=$authMode cookie_header=${cookie.isNotBlank()} count=$cookieCount origin_ok=$originOk referer_ok=$refererOk warm=$warmPresent rotation=${proof.rotation}",
+                        "$diagnosticStage request: host=${AnimezidPlaybackSupport.safeHost(url)} auth=$authMode cookie_header=${cookie.isNotBlank()} count=$cookieCount origin_ok=$originOk referer_ok=$refererOk warm=$warmPresent rotation=${proof.rotation}",
                     )
                 }
                 val resp = app.post(url, headers = requestHeaders, json = jsonBody, referer = referer)
