@@ -21,3 +21,6 @@ node_modules/
 # OS
 .DS_Store
 Thumbs.db
+
+# HAR captures can contain cookies, signed URLs, and session tokens.
+google_drive/*.har

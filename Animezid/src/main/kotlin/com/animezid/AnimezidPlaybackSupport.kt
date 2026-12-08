@@ -1,0 +1,142 @@
+package com.animezid
+
+import java.net.URI
+import java.util.Locale
+
+/** Provider-specific extractors and safe classifiers used by Animezid's protected playback flow. */
+internal object AnimezidPlaybackSupport {
+    enum class ProviderExtractor {
+        MegaMax,
+        StreamRuby,
+        Uqload,
+        Abyss,
+        VidTube,
+    }
+
+    enum class MediaKind {
+        HLS,
+        DASH,
+        VIDEO,
+    }
+
+    /**
+     * These providers move playback onto rotating host aliases. Route by the source label from
+     * Animezid's own session rather than relying solely on the final redirect host being static.
+     */
+    fun providerExtractor(provider: String, sourceType: String): ProviderExtractor? {
+        if (!sourceType.contains("embed", ignoreCase = true)) return null
+        val normalized = provider.lowercase(Locale.ROOT)
+        return when {
+            "megamax" in normalized -> ProviderExtractor.MegaMax
+            "streamruby" in normalized || "stream ruby" in normalized -> ProviderExtractor.StreamRuby
+            "uqload" in normalized -> ProviderExtractor.Uqload
+            "abyss" in normalized -> ProviderExtractor.Abyss
+            "vidtube" in normalized -> ProviderExtractor.VidTube
+            else -> null
+        }
+    }
+
+    /**
+     * Challenge classification intentionally requires an explicit Cloudflare marker. A normal
+     * page may load Cloudflare CDN scripts, so their presence alone must not open a WebView.
+     */
+    fun isCloudflareChallenge(
+        statusCode: Int,
+        body: String,
+        cfMitigated: String? = null,
+        server: String? = null,
+    ): Boolean {
+        if (cfMitigated.equals("challenge", ignoreCase = true)) return true
+
+        val html = body.take(MAX_CHALLENGE_SCAN_CHARS).lowercase(Locale.ROOT)
+        if (STRONG_CHALLENGE_MARKERS.any(html::contains)) return true
+
+        val hasHtmlMarkup = "<html" in html || "<iframe" in html || "<body" in html
+        val hasTurnstileIntegration = hasHtmlMarkup && "challenges.cloudflare.com/turnstile" in html
+        val hasTurnstileWidget = "cf-turnstile" in html &&
+            ("challenges.cloudflare.com/turnstile" in html || "data-sitekey" in html)
+        if (hasTurnstileIntegration || hasTurnstileWidget) return true
+
+        return statusCode in CLOUDFLARE_BLOCK_STATUSES &&
+            server.orEmpty().contains("cloudflare", ignoreCase = true) &&
+            "cloudflare" in html
+    }
+
+    /** Strong page-level markers used by the WebView UI after a user finishes a challenge. */
+    fun isUnfinishedChallengePage(body: String): Boolean {
+        val html = body.take(MAX_CHALLENGE_SCAN_CHARS).lowercase(Locale.ROOT)
+        return STRONG_CHALLENGE_MARKERS.any(html::contains)
+    }
+
+    fun mediaKind(url: String, mimeType: String? = null): MediaKind? {
+        val parsed = try {
+            URI(url)
+        } catch (_: Exception) {
+            return null
+        }
+        if (parsed.scheme != "http" && parsed.scheme != "https") return null
+        val path = parsed.path.orEmpty().lowercase(Locale.ROOT)
+        val mime = mimeType.orEmpty().substringBefore(';').trim().lowercase(Locale.ROOT)
+        if ("text/vtt" in mime || "subtitle" in mime) return null
+        return when {
+            path.endsWith(".m3u8") || path.endsWith(".m3u") || path.endsWith(".m3u8.txt") ||
+                path.endsWith(".txt") || "mpegurl" in mime || mime == "hls" || mime == "m3u8" -> MediaKind.HLS
+            path.endsWith(".mpd") || "dash+xml" in mime || mime == "dash" -> MediaKind.DASH
+            path.endsWith(".mp4") || path.endsWith(".m4v") || path.endsWith(".mkv") ||
+                path.endsWith(".webm") || path.endsWith(".mov") || mime in VIDEO_MIME_TYPES -> MediaKind.VIDEO
+            else -> null
+        }
+    }
+
+    /** Return only an origin host for diagnostics; callers must never log a full URL. */
+    fun safeHost(url: String): String {
+        val host = try {
+            URI(url).host
+        } catch (_: Exception) {
+            null
+        } ?: return "unknown"
+        return host.lowercase(Locale.ROOT)
+            .filter { it.isLetterOrDigit() || it == '.' || it == '-' }
+            .take(120)
+            .ifBlank { "unknown" }
+    }
+
+    /** A small allow-list for diagnostic labels; arbitrary provider fields are not logged. */
+    fun providerLogLabel(provider: String): String {
+        val normalized = provider.lowercase(Locale.ROOT)
+        return when {
+            "megamax" in normalized -> "megamax"
+            "streamruby" in normalized || "stream ruby" in normalized -> "streamruby"
+            "uqload" in normalized -> "uqload"
+            "dood" in normalized -> "doodstream"
+            "abyss" in normalized -> "abyss"
+            "vidtube" in normalized -> "vidtube"
+            else -> "other"
+        }
+    }
+
+    fun sourceTypeLogLabel(sourceType: String): String = when {
+        sourceType.contains("embed", ignoreCase = true) -> "embedded_web"
+        sourceType.contains("download", ignoreCase = true) -> "download"
+        else -> "other"
+    }
+
+    private const val MAX_CHALLENGE_SCAN_CHARS = 256 * 1024
+    private val CLOUDFLARE_BLOCK_STATUSES = setOf(403, 429, 503)
+    private val VIDEO_MIME_TYPES = setOf(
+        "video/mp4",
+        "video/x-m4v",
+        "video/webm",
+        "video/x-matroska",
+        "video/quicktime",
+        "video/ogg",
+    )
+    private val STRONG_CHALLENGE_MARKERS = listOf(
+        "cf-browser-verification",
+        "checking your browser",
+        "just a moment",
+        "verify you are human",
+        "attention required",
+        "error 1020",
+    )
+}
