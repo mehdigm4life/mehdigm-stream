@@ -19,8 +19,9 @@ class TopCinema : MainAPI() {
 
     private fun ajaxBase(): String = "$mainUrl/wp-content/themes/movies2023/Ajaxat"
 
-    private suspend fun prepareMainUrl(): String {
-        mainUrl = TopCinemaRedirectResolver.discoverCurrentMainOrigin()
+    private fun prepareMainUrl(): String {
+        TopCinemaRedirectResolver.discoverCurrentMainOriginIfNeeded()
+        mainUrl = TopCinemaRedirectResolver.currentMainOrigin()
         return mainUrl
     }
 
