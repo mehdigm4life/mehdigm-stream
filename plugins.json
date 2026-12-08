@@ -27,7 +27,7 @@
         "iconUrl": "https://animezid.org/uploads/custom-logo.png",
         "apiVersion": 1,
         "repositoryUrl": "https://github.com/mehdigm4life/mehdigm-stream",
-        "fileSize": 167768,
+        "fileSize": 168768,
         "status": 1,
         "language": "ar",
         "authors": [
@@ -41,7 +41,7 @@
             "Movie",
             "OVA"
         ],
-        "version": 33,
+        "version": 34,
         "internalName": "Animezid",
         "url": "https://github.com/mehdigm4life/mehdigm-stream/raw/refs/heads/main/build/Animezid.cs3",
         "name": "انمي زد (Animezid)",
