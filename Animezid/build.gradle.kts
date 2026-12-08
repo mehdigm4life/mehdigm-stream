@@ -3,7 +3,7 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
-version = 29
+version = 30
 
 repositories {
     mavenCentral()

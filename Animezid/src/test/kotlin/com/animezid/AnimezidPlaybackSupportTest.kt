@@ -94,6 +94,23 @@ class AnimezidPlaybackSupportTest {
     }
 
     @Test
+    fun browserFallbackAcceptsOnlyStreamRubyHlsPlaylists() {
+        assertTrue(
+            AnimezidPlaybackSupport.isStreamRubyHlsUrl(
+                "https://rap7c5roebejl0.streamruby.net/master.m3u8?token=private",
+            ),
+        )
+        assertTrue(
+            AnimezidPlaybackSupport.isStreamRubyHlsUrl(
+                "https://streamruby.com/private/playlist.m3u8",
+            ),
+        )
+        assertFalse(AnimezidPlaybackSupport.isStreamRubyHlsUrl("https://n2j9y0x0.bxcdn.net/master.m3u8"))
+        assertFalse(AnimezidPlaybackSupport.isStreamRubyHlsUrl("https://streamruby.net.attacker.example/master.m3u8"))
+        assertFalse(AnimezidPlaybackSupport.isStreamRubyHlsUrl("https://rap7c5roebejl0.streamruby.net/movie.mp4"))
+    }
+
+    @Test
     fun diagnosticHelpersReturnOnlySafeHostAndKnownProviderLabels() {
         assertEquals("nuvorel.top", AnimezidPlaybackSupport.safeHost("https://nuvorel.top/e/signed-id?token=secret"))
         assertEquals("player.example", AnimezidPlaybackSupport.safeHost("blob:https://player.example/opaque-id"))
