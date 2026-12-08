@@ -75,9 +75,12 @@ class Anime4Up : MainAPI() {
 
     private data class FetchedSiteDocument(val document: Document, val url: String)
 
-    private suspend fun refreshMainUrl(force: Boolean = false) {
-        val resolvedOrigin = Anime4UpNetwork.resolveCurrentMainOrigin(force) ?: return
-        mainUrl = resolvedOrigin
+    private fun refreshMainUrlInBackground() {
+        Anime4UpNetwork.refreshCurrentMainOriginInBackground()?.let { mainUrl = it }
+    }
+
+    private suspend fun forceRefreshMainUrl() {
+        Anime4UpNetwork.resolveCurrentMainOrigin(force = true)?.let { mainUrl = it }
     }
 
     private fun currentSiteUrl(url: String): String =
@@ -93,18 +96,25 @@ class Anime4Up : MainAPI() {
             return FetchedSiteDocument(it, initialUrl)
         }
 
-        refreshMainUrl(force = true)
-        val retryUrl = currentSiteUrl(url).takeIf { it != initialUrl }
-            ?: Anime4UpSiteUrls.rewriteKnownSiteUrl(url, mainUrl)
-            ?: return null
-        if (retryUrl == initialUrl) return null
+        // A background discovery may have completed while the first fetch was in progress. Use its
+        // newly cached origin immediately; only wait for WebView discovery if no alternate is known.
+        refreshMainUrlInBackground()
+        fun retryUrl(): String? = currentSiteUrl(url).takeIf { it != initialUrl }
+            ?: Anime4UpSiteUrls.rewriteKnownSiteUrl(url, mainUrl)?.takeIf { it != initialUrl }
+
+        var resolvedRetryUrl = retryUrl()
+        if (resolvedRetryUrl == null) {
+            forceRefreshMainUrl()
+            resolvedRetryUrl = retryUrl()
+        }
+        val retryTarget = resolvedRetryUrl?.takeIf { it != initialUrl } ?: return null
         val retryReferer = referer?.let { ref ->
             currentSiteUrl(ref).takeIf { it != initialReferer }
                 ?: Anime4UpSiteUrls.rewriteKnownSiteUrl(ref, mainUrl)
                 ?: ref
         }
-        val document = Anime4UpNetwork.fetchDocument(retryUrl, referer = retryReferer) ?: return null
-        return FetchedSiteDocument(document, retryUrl)
+        val document = Anime4UpNetwork.fetchDocument(retryTarget, referer = retryReferer) ?: return null
+        return FetchedSiteDocument(document, retryTarget)
     }
 
     override val mainPage
@@ -216,7 +226,7 @@ class Anime4Up : MainAPI() {
     // =========================================================================
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
-        refreshMainUrl()
+        refreshMainUrlInBackground()
         val base = currentSiteUrl(request.data.trimEnd('/')).trimEnd('/')
 
         // Multi-widget dashboard (/home8/) — single non-paginated landing view
@@ -279,7 +289,7 @@ class Anime4Up : MainAPI() {
     override suspend fun search(query: String): List<SearchResponse> {
         val trimmed = query.trim()
         if (trimmed.isEmpty()) return emptyList()
-        refreshMainUrl()
+        refreshMainUrlInBackground()
         val encoded = URLEncoder.encode(trimmed, "UTF-8")
 
         val searchUrls = listOf(
@@ -314,7 +324,7 @@ class Anime4Up : MainAPI() {
     // =========================================================================
 
     override suspend fun load(url: String): LoadResponse? {
-        refreshMainUrl()
+        refreshMainUrlInBackground()
         val fetchedPage = fetchSiteDocumentWithUrl(currentSiteUrl(url.trim()), referer = "$mainUrl/") ?: return null
         var targetUrl = fetchedPage.url
         var initialEpisodeDoc: Document? = null
@@ -576,10 +586,15 @@ class Anime4Up : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
-        refreshMainUrl()
-        // Episode links are served from the site's current host after following the official landing-page link.
+        refreshMainUrlInBackground()
+        // Use the cached/current host immediately; redirect discovery continues in the background.
         // Require a known Anime4Up origin so the same-origin A4SL POST cannot be sent elsewhere.
         var episodeUrl = currentSiteUrl(data)
+        if (Anime4UpSiteUrls.originOf(episodeUrl) == null) {
+            // Episode URLs may arrive on a just-changed host before background discovery finishes.
+            forceRefreshMainUrl()
+            episodeUrl = currentSiteUrl(data)
+        }
         val episodeOrigin = Anime4UpSiteUrls.originOf(episodeUrl) ?: return false
         val fetchedEpisode = fetchSiteDocumentWithUrl(episodeUrl, referer = "$episodeOrigin/") ?: return false
         episodeUrl = fetchedEpisode.url
