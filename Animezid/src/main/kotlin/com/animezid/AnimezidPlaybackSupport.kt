@@ -62,6 +62,39 @@ internal object AnimezidPlaybackSupport {
             "cloudflare" in html
     }
 
+    /** Keep response diagnostics to fixed labels; never log arbitrary server header values. */
+    fun responseServerLabel(server: String?): String = when {
+        server.isNullOrBlank() -> "absent"
+        server.contains("cloudflare", ignoreCase = true) -> "cloudflare"
+        else -> "other"
+    }
+
+    fun responseMitigationLabel(value: String?): String = when {
+        value.isNullOrBlank() -> "absent"
+        value.equals("challenge", ignoreCase = true) -> "challenge"
+        else -> "other"
+    }
+
+    fun responseContentTypeLabel(value: String?): String {
+        val mime = value.orEmpty().substringBefore(';').trim().lowercase(Locale.ROOT)
+        return mime.takeIf { MIME_TYPE_PATTERN.matches(it) && it.length <= 80 } ?: "unknown"
+    }
+
+    /** Map response text to a small allow-list; response bodies themselves are never logged. */
+    fun safePlaybackErrorLabel(body: String): String {
+        if (body.isBlank()) return "empty"
+        val text = body.take(MAX_ERROR_SCAN_CHARS).lowercase(Locale.ROOT)
+        return when {
+            STRONG_CHALLENGE_MARKERS.any(text::contains) -> "challenge"
+            "invalid_playback_proof" in text || "invalid proof" in text || "proof rejected" in text -> "proof_rejected"
+            "invalid_csrf" in text || "csrf token mismatch" in text || "csrf token invalid" in text -> "csrf_rejected"
+            "rate_limited" in text || "rate limit" in text -> "rate_limited"
+            "unauthorized" in text -> "unauthorized"
+            "forbidden" in text -> "forbidden"
+            else -> "unclassified"
+        }
+    }
+
     /** Strong page-level markers used by the WebView UI after a user finishes a challenge. */
     fun isUnfinishedChallengePage(body: String): Boolean {
         val html = body.take(MAX_CHALLENGE_SCAN_CHARS).lowercase(Locale.ROOT)
@@ -122,6 +155,8 @@ internal object AnimezidPlaybackSupport {
     }
 
     private const val MAX_CHALLENGE_SCAN_CHARS = 256 * 1024
+    private const val MAX_ERROR_SCAN_CHARS = 64 * 1024
+    private val MIME_TYPE_PATTERN = Regex("[a-z0-9.+_-]+/[a-z0-9.+_-]+")
     private val CLOUDFLARE_BLOCK_STATUSES = setOf(403, 429, 503)
     private val VIDEO_MIME_TYPES = setOf(
         "video/mp4",

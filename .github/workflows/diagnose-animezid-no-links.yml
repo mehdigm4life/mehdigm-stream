@@ -7,6 +7,8 @@ on:
       - "plugins.json"
       - "scripts/analyze_animezid_har.py"
       - "scripts/test_analyze_animezid_har.py"
+      - "scripts/analyze_animezid_logcat.py"
+      - "scripts/test_analyze_animezid_logcat.py"
       - ".github/workflows/diagnose-animezid-no-links.yml"
       - ".github/workflows/build-animezid.yml"
   pull_request:
@@ -15,6 +17,8 @@ on:
       - "plugins.json"
       - "scripts/analyze_animezid_har.py"
       - "scripts/test_analyze_animezid_har.py"
+      - "scripts/analyze_animezid_logcat.py"
+      - "scripts/test_analyze_animezid_logcat.py"
       - ".github/workflows/diagnose-animezid-no-links.yml"
       - ".github/workflows/build-animezid.yml"
   workflow_dispatch:
@@ -51,8 +55,8 @@ jobs:
       - name: Set up Android SDK
         uses: android-actions/setup-android@v4
 
-      - name: Test redacted HAR analyzer with synthetic data only
-        run: python3 -m unittest scripts.test_analyze_animezid_har -v
+      - name: Test redacted HAR and logcat analyzers with synthetic data only
+        run: python3 -m unittest scripts.test_analyze_animezid_har scripts.test_analyze_animezid_logcat -v
 
       - name: Verify Animezid catalog version matches its module
         run: |
