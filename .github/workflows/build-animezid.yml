@@ -33,8 +33,22 @@ jobs:
         run: |
           chmod +x gradlew
           echo "sdk.dir=$ANDROID_HOME" > local.properties
-          ./gradlew :Animezid:clean :Animezid:testDebugUnitTest :Animezid:make \
-            --no-daemon --console=plain --stacktrace
+          if ! ./gradlew :Animezid:clean :Animezid:testDebugUnitTest :Animezid:make \
+            --no-daemon --console=plain --stacktrace 2>&1 | tee "$RUNNER_TEMP/animezid-gradle.log"; then
+            python3 - "$RUNNER_TEMP/animezid-gradle.log" <<'PY'
+          import re
+          import sys
+          from pathlib import Path
+
+          lines = Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace").splitlines()
+          marker = re.compile(r"(^e: |\.kt:\d+:\d+:|^FAILURE:|^What went wrong:|^Execution failed for task|^> |FAILED|error|exception)", re.IGNORECASE)
+          selected = [line.strip() for line in lines if marker.search(line)]
+          summary = " | ".join(selected[-20:] or lines[-20:])[:3000]
+          summary = summary.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+          print(f"::error title=Animezid Gradle build failed::{summary}")
+          PY
+            exit 1
+          fi
           test -s Animezid/build/Animezid.cs3
 
       - name: Upload Animezid.cs3 artifact
