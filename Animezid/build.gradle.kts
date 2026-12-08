@@ -3,6 +3,8 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
+version = 22
+
 repositories {
     mavenCentral()
     maven { url = uri("https://jitpack.io") }
@@ -31,6 +33,7 @@ android {
 
 dependencies {
     val cloudstream by configurations
+    testImplementation("junit:junit:4.13.2")
     implementation("com.google.android.material:material:1.13.0")
     implementation("androidx.browser:browser:1.9.0")
     implementation("androidx.room:room-ktx:2.8.0")
