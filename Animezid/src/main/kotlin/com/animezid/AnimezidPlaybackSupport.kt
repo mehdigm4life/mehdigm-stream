@@ -103,11 +103,40 @@ internal object AnimezidPlaybackSupport {
         }
     }
 
-    /** Strong page-level markers used by the WebView UI after a user finishes a challenge. */
+    /** Strong page-level markers used by WebView challenge detection. */
     fun isUnfinishedChallengePage(body: String): Boolean {
         val html = body.take(MAX_CHALLENGE_SCAN_CHARS).lowercase(Locale.ROOT)
         return STRONG_CHALLENGE_MARKERS.any(html::contains)
     }
+
+    /** Limit hidden player WebView navigations to the original provider, Cloudflare, and Dood mirrors. */
+    fun isAllowedChallengeWebViewNavigation(url: String, initialHost: String, provider: String): Boolean {
+        val uri = runCatching { URI(url) }.getOrNull() ?: return false
+        val scheme = uri.scheme.orEmpty().lowercase(Locale.ROOT)
+        val host = uri.host?.lowercase(Locale.ROOT)?.trimEnd('.') ?: return false
+        if (scheme !in setOf("http", "https")) return false
+
+        val normalizedInitialHost = initialHost.lowercase(Locale.ROOT).trim().trimEnd('.')
+        if (normalizedInitialHost.isNotBlank() &&
+            (host == normalizedInitialHost || host.endsWith(".$normalizedInitialHost"))
+        ) return true
+        if (host == "cloudflare.com" || host.endsWith(".cloudflare.com")) return true
+        val doodPlayer = providerLogLabel(provider) == "doodstream" ||
+            isDoodStreamPlayerHost(normalizedInitialHost)
+        return doodPlayer && isDoodStreamPlayerHost(host)
+    }
+
+    /** Recognize DoodStream by its source label or the actual known player URL, including Playmogo. */
+    fun isDoodStreamPlayer(provider: String, url: String): Boolean {
+        val uri = runCatching { URI(url) }.getOrNull() ?: return false
+        val scheme = uri.scheme.orEmpty().lowercase(Locale.ROOT)
+        val host = uri.host?.lowercase(Locale.ROOT)?.trimEnd('.') ?: return false
+        if (scheme !in setOf("http", "https")) return false
+        return providerLogLabel(provider) == "doodstream" || isDoodStreamPlayerHost(host)
+    }
+
+    private fun isDoodStreamPlayerHost(host: String): Boolean =
+        host.isNotBlank() && DOODSTREAM_PLAYER_DOMAINS.any { domain -> host == domain || host.endsWith(".$domain") }
 
     fun mediaKind(url: String, mimeType: String? = null): MediaKind? {
         val parsed = try {
@@ -296,7 +325,7 @@ internal object AnimezidPlaybackSupport {
             "megamax" in normalized -> "megamax"
             "streamruby" in normalized || "stream ruby" in normalized -> "streamruby"
             "uqload" in normalized -> "uqload"
-            "dood" in normalized -> "doodstream"
+            "dood" in normalized || "playmogo" in normalized -> "doodstream"
             "abyss" in normalized -> "abyss"
             "vidtube" in normalized -> "vidtube"
             else -> "other"
@@ -318,6 +347,11 @@ internal object AnimezidPlaybackSupport {
     private const val WEBVIEW_DOCUMENT_FIELD_COUNT = 8
     private val MIME_TYPE_PATTERN = Regex("[a-z0-9.+_-]+/[a-z0-9.+_-]+")
     private val STREAMRUBY_MEDIA_DOMAINS = setOf("streamruby.net", "streamruby.com", "rubyvidhub.com")
+    private val DOODSTREAM_PLAYER_DOMAINS = setOf(
+        "playmogo.com", "dsvplay.com", "myvidplay.com", "d000d.com", "d0000d.com",
+        "vide0.net", "do7go.com", "ds2play.com", "ds2video.com", "doodstream.com",
+        "dood.li", "dood.wf", "dood.yt", "dood.pm", "dood.re", "dood.watch", "dood.to", "dood.so",
+    )
     private val FORWARDED_BROWSER_MEDIA_HEADERS = mapOf(
         "accept-language" to "Accept-Language",
         "sec-fetch-dest" to "Sec-Fetch-Dest",
