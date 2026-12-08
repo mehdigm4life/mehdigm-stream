@@ -996,18 +996,42 @@ class Animezid : MainAPI() {
         repeat(maxRetries) { attempt ->
             try {
                 val requestHeaders = playbackRequestHeaders(proof, headers, url, extraHeaders)
+                if (attempt == 0) {
+                    val authMode = when {
+                        requestHeaders["X-Playback-CSRF"].isNullOrBlank().not() -> "csrf"
+                        requestHeaders["X-Playback-Proof"].isNullOrBlank().not() -> "proof"
+                        else -> "missing"
+                    }
+                    val cookie = requestHeaders["Cookie"].orEmpty()
+                    logPlayback(
+                        "$diagnosticStage.request",
+                        "host=${AnimezidPlaybackSupport.safeHost(url)} auth=$authMode cookie_header_present=${cookie.isNotBlank()} cookie_header_count=${cookie.split(';').count { it.contains('=') }} origin_animezid=${isSelfHost(requestHeaders["Origin"].orEmpty())} referer_animezid=${isSelfHost(requestHeaders["Referer"].orEmpty())} warm_present=${requestHeaders["X-Playback-Warm"].isNullOrBlank().not()} rotation=${proof.rotation}",
+                    )
+                }
                 val resp = app.post(url, headers = requestHeaders, json = jsonBody, referer = referer)
                 mergeResponseCookies(headers, resp.cookies)
-                if (resp.code == 200 || resp.code == 201) {
-                    val payload = decodePlaybackResponse(resp.text, proof)
-                    logPlayback(
-                        "$diagnosticStage.response",
-                        "attempt=${attempt + 1} http=${resp.code} decoded=${payload != null}",
-                    )
-                    if (payload != null) return payload
+                val body = resp.text
+                val cfMitigated = resp.headers["cf-mitigated"] ?: resp.headers["CF-Mitigated"]
+                val server = resp.headers["server"] ?: resp.headers["Server"]
+                val contentType = resp.headers["content-type"] ?: resp.headers["Content-Type"]
+                val isSuccessStatus = resp.code == 200 || resp.code == 201
+                val payload = if (isSuccessStatus) decodePlaybackResponse(body, proof) else null
+                val challengeMarker = AnimezidPlaybackSupport.isCloudflareChallenge(
+                    resp.code,
+                    body,
+                    cfMitigated,
+                    server,
+                )
+                val apiError = if (resp.code >= 400 || payload == null) {
+                    AnimezidPlaybackSupport.safePlaybackErrorLabel(body)
                 } else {
-                    logPlayback("$diagnosticStage.response", "attempt=${attempt + 1} http=${resp.code} decoded=false")
+                    "not_checked"
                 }
+                logPlayback(
+                    "$diagnosticStage.response",
+                    "attempt=${attempt + 1} http=${resp.code} decoded=${payload != null} mime=${AnimezidPlaybackSupport.responseContentTypeLabel(contentType)} server=${AnimezidPlaybackSupport.responseServerLabel(server)} cf_mitigated=${AnimezidPlaybackSupport.responseMitigationLabel(cfMitigated)} cf_gate_signal=$challengeMarker api_error=$apiError body_chars=${body.length}",
+                )
+                if (isSuccessStatus && payload != null) return payload
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (exception: Exception) {

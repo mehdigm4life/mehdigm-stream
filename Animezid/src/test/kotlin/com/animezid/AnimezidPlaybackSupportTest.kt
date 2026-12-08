@@ -100,4 +100,17 @@ class AnimezidPlaybackSupportTest {
         assertEquals("other", AnimezidPlaybackSupport.providerLogLabel("provider-with-token-secret"))
         assertEquals("embedded_web", AnimezidPlaybackSupport.sourceTypeLogLabel("embedded_web"))
     }
+
+    @Test
+    fun responseDiagnosticsUseAllowlistedLabelsAndNeverReturnBodyText() {
+        assertEquals("application/json", AnimezidPlaybackSupport.responseContentTypeLabel("Application/JSON; charset=utf-8"))
+        assertEquals("unknown", AnimezidPlaybackSupport.responseContentTypeLabel("text/html\nCookie=secret"))
+        assertEquals("cloudflare", AnimezidPlaybackSupport.responseServerLabel("cloudflare"))
+        assertEquals("other", AnimezidPlaybackSupport.responseServerLabel("Apache/private-id"))
+        assertEquals("challenge", AnimezidPlaybackSupport.responseMitigationLabel("challenge"))
+        assertEquals("other", AnimezidPlaybackSupport.responseMitigationLabel("private-token"))
+        assertEquals("proof_rejected", AnimezidPlaybackSupport.safePlaybackErrorLabel("""{"error":"invalid_playback_proof"}"""))
+        assertEquals("challenge", AnimezidPlaybackSupport.safePlaybackErrorLabel("Just a moment, verify you are human"))
+        assertEquals("unclassified", AnimezidPlaybackSupport.safePlaybackErrorLabel("private-response-token"))
+    }
 }
