@@ -121,6 +121,22 @@ internal object AnimezidPlaybackSupport {
         }
     }
 
+    /** Restrict the initial diagnostic browser target to the supported Animezid site domains. */
+    fun isAnimezidHttpUrl(url: String): Boolean {
+        val parsed = try {
+            URI(url)
+        } catch (_: Exception) {
+            return false
+        }
+        val scheme = parsed.scheme?.lowercase(Locale.ROOT)
+        val host = parsed.host?.lowercase(Locale.ROOT) ?: return false
+        if (scheme != "http" && scheme != "https") return false
+        return host == "animezid.org" || host.endsWith(".animezid.org") ||
+            listOf("animezid.cam", "animezid.com", "animezid.net").any { domain ->
+                host == domain || host.endsWith(".$domain")
+            }
+    }
+
     /** Return only an origin host for diagnostics; callers must never log a full URL. */
     fun safeHost(url: String): String {
         val host = try {
