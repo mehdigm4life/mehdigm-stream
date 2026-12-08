@@ -17,8 +17,12 @@ import android.webkit.WebViewClient
 import com.lagradost.cloudstream3.app
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
@@ -62,7 +66,7 @@ object Anime4UpNetwork {
     private const val KEY_MAIN_ORIGIN = "main_origin"
     private const val REDIRECT_PORTAL_URL = "https://anime4up.bond/"
     private const val REDIRECT_PORTAL_ORIGIN = "https://anime4up.bond"
-    private const val REDIRECT_CHECK_INTERVAL_MS = 30 * 60 * 1000L
+    private const val REDIRECT_START_DELAY_MS = 350L
     private const val REDIRECT_TIMEOUT_MS = 20_000L
 
     private data class PostFormResponse(
@@ -106,8 +110,22 @@ object Anime4UpNetwork {
     private var cachedMainOrigin: String? = null
 
     @Volatile
-    private var lastRedirectCheckAt = 0L
+    private var lastRedirectAttemptAt = 0L
 
+    @Volatile
+    private var lastSuccessfulRedirectAt = 0L
+
+    @Volatile
+    private var redirectAttemptSequence = 0L
+
+    @Volatile
+    private var lastCompletedRedirectAttemptSequence = 0L
+
+    @Volatile
+    private var redirectDiscoveryInFlight = false
+
+    private val redirectScheduleLock = Any()
+    private val redirectScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val workingProxies = CopyOnWriteArrayList<String>()
     private val proxyFailCounts = ConcurrentHashMap<String, Int>()
     private val proxyMutex = Mutex()
@@ -124,7 +142,6 @@ object Anime4UpNetwork {
             cachedMainOrigin = Anime4UpSiteUrls.rememberDiscoveredMainOrigin(
                 prefs.getString(KEY_MAIN_ORIGIN, null)
             )
-            lastRedirectCheckAt = 0L
             val savedPool = prefs.getString(KEY_WORKING_PROXIES, null).orEmpty()
                 .split("|")
                 .map { it.trim() }
@@ -146,36 +163,100 @@ object Anime4UpNetwork {
         }
     }
 
-    /** Resolves the site's current host through its official landing-page link in a hidden WebView. */
-    suspend fun resolveCurrentMainOrigin(force: Boolean = false): String? {
-        val now = SystemClock.elapsedRealtime()
-        if (!force && lastRedirectCheckAt > 0L && now - lastRedirectCheckAt < REDIRECT_CHECK_INTERVAL_MS) {
+    /**
+     * Schedules redirect discovery without holding up a page request. The current origin is returned
+     * immediately; successful discoveries update the shared cache for subsequent provider calls.
+     */
+    fun refreshCurrentMainOriginInBackground(): String? {
+        if (!shouldStartRedirectDiscovery(SystemClock.elapsedRealtime()) || redirectMutex.isLocked) {
             return cachedMainOrigin
         }
 
+        synchronized(redirectScheduleLock) {
+            val scheduledAt = SystemClock.elapsedRealtime()
+            if (!shouldStartRedirectDiscovery(scheduledAt) || redirectMutex.isLocked) {
+                return cachedMainOrigin
+            }
+            val attemptSequenceAtSchedule = redirectAttemptSequence
+            lastRedirectAttemptAt = scheduledAt
+            redirectDiscoveryInFlight = true
+
+            redirectScope.launch {
+                try {
+                    delay(REDIRECT_START_DELAY_MS)
+                    // A forced refresh triggered by a failed page fetch may have taken over while
+                    // this check was waiting; don't run a duplicate hidden WebView navigation.
+                    if (redirectAttemptSequence == attemptSequenceAtSchedule) {
+                        discoverCurrentMainOriginNow(expectedAttemptSequence = attemptSequenceAtSchedule)
+                    }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Throwable) {
+                    // Keep using the last known domain; the retry policy will schedule another check.
+                } finally {
+                    synchronized(redirectScheduleLock) {
+                        redirectDiscoveryInFlight = false
+                    }
+                }
+            }
+        }
+        return cachedMainOrigin
+    }
+
+    private fun shouldStartRedirectDiscovery(nowElapsedMs: Long): Boolean =
+        Anime4UpRedirectDiscoveryPolicy.shouldStart(
+            nowElapsedMs = nowElapsedMs,
+            lastAttemptElapsedMs = lastRedirectAttemptAt,
+            lastSuccessfulElapsedMs = lastSuccessfulRedirectAt,
+            inFlight = redirectDiscoveryInFlight
+        )
+
+    /**
+     * Non-forced callers only schedule discovery. Forced calls are reserved for recovery paths
+     * such as a failed page fetch or an episode URL on a host not yet validated by the portal.
+     */
+    suspend fun resolveCurrentMainOrigin(force: Boolean = false): String? {
+        if (!force) return refreshCurrentMainOriginInBackground()
+        return discoverCurrentMainOriginNow()
+    }
+
+    /** Resolves the site's current host through its official landing-page link in a hidden WebView. */
+    private suspend fun discoverCurrentMainOriginNow(expectedAttemptSequence: Long? = null): String? {
+        val completedSequenceAtCall = lastCompletedRedirectAttemptSequence
+        val resolverWasInFlight = redirectMutex.isLocked
         return redirectMutex.withLock {
-            val checkedAt = SystemClock.elapsedRealtime()
-            if (!force && lastRedirectCheckAt > 0L && checkedAt - lastRedirectCheckAt < REDIRECT_CHECK_INTERVAL_MS) {
+            if (expectedAttemptSequence != null && redirectAttemptSequence != expectedAttemptSequence) {
+                return@withLock cachedMainOrigin
+            }
+            if (resolverWasInFlight &&
+                lastCompletedRedirectAttemptSequence > completedSequenceAtCall
+            ) {
                 return@withLock cachedMainOrigin
             }
 
-            val activity = findActiveActivity() ?: return@withLock cachedMainOrigin
-            val discovered = try {
-                discoverMainOriginWithWebView(activity, cachedUa)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Throwable) {
-                null
+            val attemptSequence = redirectAttemptSequence + 1
+            redirectAttemptSequence = attemptSequence
+            lastRedirectAttemptAt = SystemClock.elapsedRealtime()
+            try {
+                val activity = findActiveActivity() ?: return@withLock cachedMainOrigin
+                val discovered = try {
+                    discoverMainOriginWithWebView(activity, cachedUa)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Throwable) {
+                    null
+                }
+                val verifiedOrigin = Anime4UpSiteUrls.rememberDiscoveredMainOrigin(discovered)
+                if (verifiedOrigin != null) {
+                    cachedMainOrigin = verifiedOrigin
+                    lastSuccessfulRedirectAt = SystemClock.elapsedRealtime()
+                    savePrefs()
+                    Log.i(TAG, "Resolved current Anime4Up host: ${safeHostForLog(verifiedOrigin)}")
+                }
+                cachedMainOrigin
+            } finally {
+                lastCompletedRedirectAttemptSequence = attemptSequence
             }
-            lastRedirectCheckAt = SystemClock.elapsedRealtime()
-
-            val verifiedOrigin = Anime4UpSiteUrls.rememberDiscoveredMainOrigin(discovered)
-            if (verifiedOrigin != null) {
-                cachedMainOrigin = verifiedOrigin
-                savePrefs()
-                Log.i(TAG, "Resolved current Anime4Up host: ${safeHostForLog(verifiedOrigin)}")
-            }
-            cachedMainOrigin
         }
     }
 
@@ -740,6 +821,8 @@ object Anime4UpNetwork {
                 view.settings.apply {
                     javaScriptEnabled = true
                     domStorageEnabled = true
+                    blockNetworkImage = true
+                    loadsImagesAutomatically = false
                     useWideViewPort = true
                     loadWithOverviewMode = true
                     mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
