@@ -351,7 +351,7 @@ class Animezid : MainAPI() {
             val handle = diagnosticWebView ?: return false
             AnimezidDiagnosticWebView.updateStatus(
                 diagnosticWebViewId,
-                "Cloudstream لم يجد رابطًا بعد؛ بانتظار HLS من StreamRuby داخل نافذة التشخيص أو إغلاقها.",
+                "Cloudstream لم يجد رابطًا بعد؛ اترك نافذة التشخيص مفتوحة حتى يلتقط HLS، وستغلق تلقائيًا عند الالتقاط.",
             )
             val media = withTimeoutOrNull(DIAGNOSTIC_MEDIA_CAPTURE_TIMEOUT_MS) {
                 handle.streamRubyMedia.await()
@@ -507,6 +507,7 @@ class Animezid : MainAPI() {
             "Cloudstream لم يجد روابط: sources=$sources. ستبقى نافذة التشخيص مفتوحة."
         }
         AnimezidDiagnosticWebView.updateStatus(diagnosticWebViewId, status)
+        if (result) AnimezidDiagnosticWebView.closeAfterLinks(diagnosticWebViewId)
     }
 
     private fun logLoadFinish(startedAt: Long, found: Boolean, sources: Int, emittedLinks: Int) {

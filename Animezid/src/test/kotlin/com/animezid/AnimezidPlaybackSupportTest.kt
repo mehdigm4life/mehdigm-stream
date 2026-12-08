@@ -111,6 +111,27 @@ class AnimezidPlaybackSupportTest {
     }
 
     @Test
+    fun browserPageScanChoosesOnlyTheFirstAllowedStreamRubyPlaylist() {
+        val allowed = "https://rap7c5roebejl0.streamruby.net/master.m3u8?sig=private"
+        assertEquals(
+            allowed,
+            AnimezidPlaybackSupport.firstStreamRubyHlsUrl(
+                listOf(
+                    "https://n2j9y0x0.bxcdn.net/master.m3u8",
+                    "https://streamruby.net.attacker.example/master.m3u8",
+                    allowed,
+                    "https://streamruby.com/other.m3u8",
+                ),
+            ),
+        )
+        assertNull(
+            AnimezidPlaybackSupport.firstStreamRubyHlsUrl(
+                listOf("https://cdn.example/master.m3u8", "https://streamruby.net/movie.mp4"),
+            ),
+        )
+    }
+
+    @Test
     fun diagnosticHelpersReturnOnlySafeHostAndKnownProviderLabels() {
         assertEquals("nuvorel.top", AnimezidPlaybackSupport.safeHost("https://nuvorel.top/e/signed-id?token=secret"))
         assertEquals("player.example", AnimezidPlaybackSupport.safeHost("blob:https://player.example/opaque-id"))
