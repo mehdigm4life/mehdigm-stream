@@ -76,8 +76,27 @@ jobs:
         run: |
           chmod +x gradlew
           echo "sdk.dir=$ANDROID_HOME" > local.properties
-          ./gradlew :Animezid:clean :Animezid:testDebugUnitTest :Animezid:make \
-            --no-daemon --console=plain --stacktrace
+          if ./gradlew :Animezid:clean :Animezid:testDebugUnitTest :Animezid:make \
+            --no-daemon --console=plain --stacktrace > /tmp/animezid-gradle.log 2>&1; then
+            tail -n 40 /tmp/animezid-gradle.log
+          else
+            status=$?
+            diagnostics="$(grep -E '(^e: |error:|FAILURE:|What went wrong:|Execution failed|Could not |^> Task .* FAILED|Caused by:)' /tmp/animezid-gradle.log | tail -n 40 || true)"
+            if [ -z "$diagnostics" ]; then
+              diagnostics="$(tail -n 60 /tmp/animezid-gradle.log)"
+            fi
+            {
+              echo "### Animezid Gradle failure diagnostics"
+              echo '```text'
+              printf '%s\n' "$diagnostics"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            while IFS= read -r line; do
+              escaped="$(printf '%s' "$line" | sed -e 's/%/%25/g' -e 's/\r/%0D/g')"
+              printf '::error::%s\n' "$escaped"
+            done <<< "$diagnostics"
+            exit "$status"
+          fi
           test -s Animezid/build/Animezid.cs3
 
       - name: Upload Animezid build for review
