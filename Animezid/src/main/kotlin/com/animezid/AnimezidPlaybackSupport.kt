@@ -158,10 +158,13 @@ internal object AnimezidPlaybackSupport {
         return scheme.takeIf { it in SAFE_WEBVIEW_SCHEMES } ?: "other"
     }
 
-    /** Report only the familiar Animezid route names, not IDs or arbitrary paths. */
+    /** Report only familiar Animezid routes or the about:blank state, not IDs or arbitrary paths. */
     fun safeWebViewPageLabel(url: String): String {
         val parsed = runCatching { URI(url) }.getOrNull() ?: return "other"
         val scheme = parsed.scheme?.lowercase(Locale.ROOT)
+        if (scheme == "about" && parsed.rawSchemeSpecificPart.equals("blank", ignoreCase = true)) {
+            return "blank"
+        }
         if (scheme != "http" && scheme != "https") return "other"
         val path = parsed.path.orEmpty().trimEnd('/')
         return when (path.substringAfterLast('/').lowercase(Locale.ROOT)) {
