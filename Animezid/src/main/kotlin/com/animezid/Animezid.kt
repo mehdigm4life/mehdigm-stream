@@ -375,7 +375,7 @@ class Animezid : MainAPI() {
         // The playback API allows only ~5 resolves per session, so the sources are
         // processed in batches, each with a freshly opened playback session.
         val batchSize = 5
-        var session = first
+        var session = first ?: return false
         var sources = first.sources
         var found = false
         var index = 0
