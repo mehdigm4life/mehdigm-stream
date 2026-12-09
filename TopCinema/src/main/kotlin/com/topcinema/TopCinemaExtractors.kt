@@ -12,6 +12,7 @@ import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.JsUnpacker
 import com.lagradost.cloudstream3.utils.Qualities
+import com.lagradost.cloudstream3.utils.evalJs
 import com.lagradost.cloudstream3.utils.newExtractorLink
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -382,6 +383,26 @@ class TCDoodstream : DoodLaExtractor() {
 class TCStreamTape : StreamTape() {
     override var mainUrl = "https://streamtape.cc"
     override var name = "Streamtape"
+
+    override suspend fun getUrl(url: String, referer: String?): List<ExtractorLink>? {
+        val response = app.get(
+            url,
+            headers = TC_HTML_HEADERS,
+            referer = TopCinemaStreamTapeSupport.pageReferer(referer)
+        )
+        val script = TopCinemaStreamTapeSupport.evaluationScript(
+            response.document.select("script").map { it.html() }
+        ) ?: return null
+        val result = evalJs(script, "url")?.toString()
+        val playbackUrl = TopCinemaStreamTapeSupport.playbackUrl(result) ?: return null
+
+        return listOf(
+            newExtractorLink(name, name, playbackUrl) {
+                this.referer = url
+                this.quality = Qualities.Unknown.value
+            }
+        )
+    }
 }
 
 /** Uqload mirror: packed player exposing an hls master playlist. */
