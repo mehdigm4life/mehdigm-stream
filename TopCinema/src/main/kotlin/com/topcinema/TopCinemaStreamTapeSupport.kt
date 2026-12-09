@@ -34,6 +34,15 @@ internal object TopCinemaStreamTapeSupport {
         return assignment.replaceFirst("=", "var url =")
     }
 
+    /**
+     * The working browser capture requests the media with `Accept-Encoding: identity`; keep
+     * byte-range offsets untransformed when CloudStream's native player follows the CDN redirect.
+     */
+    fun playbackHeaders(embedUrl: String): Map<String, String> = mapOf(
+        "Referer" to embedUrl,
+        "Accept-Encoding" to "identity"
+    )
+
     /** Streamtape returns a protocol-relative URL; the player endpoint needs `stream=1`. */
     fun playbackUrl(evaluatedUrl: String?): String? {
         val value = evaluatedUrl?.trim()?.takeIf { it.isNotEmpty() } ?: return null
