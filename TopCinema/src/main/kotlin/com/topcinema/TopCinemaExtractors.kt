@@ -399,6 +399,7 @@ class TCStreamTape : StreamTape() {
         return listOf(
             newExtractorLink(name, name, playbackUrl) {
                 this.referer = url
+                this.headers = TopCinemaStreamTapeSupport.playbackHeaders(url)
                 this.quality = Qualities.Unknown.value
             }
         )

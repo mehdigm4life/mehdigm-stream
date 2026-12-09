@@ -57,6 +57,18 @@ class TopCinemaStreamTapeSupportTest {
     }
 
     @Test
+    fun requestsIdentityEncodingForMediaRangesAndKeepsTheEmbedReferer() {
+        val embedUrl = "https://streamtape.cc/e/example"
+        assertEquals(
+            mapOf(
+                "Referer" to embedUrl,
+                "Accept-Encoding" to "identity"
+            ),
+            TopCinemaStreamTapeSupport.playbackHeaders(embedUrl)
+        )
+    }
+
+    @Test
     fun convertsEvaluatedEmbedUrlToHttpsAndAddsStreamMode() {
         assertEquals(
             "https://streamtape.cc/get_video?id=example&token=temporary&stream=1",
