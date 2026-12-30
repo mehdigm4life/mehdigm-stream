@@ -29,10 +29,18 @@ import kotlin.coroutines.resume
 
 /** Resolves and remembers TopCinema's live origin by following its landing page in a hidden WebView. */
 internal object TopCinemaRedirectResolver {
-    const val DEFAULT_MAIN_URL = "https://topcinema.io"
-    const val PRIMARY_HOST = "topcinema.io"
+    const val DEFAULT_MAIN_URL = "https://topcineema.cc"
+    const val PRIMARY_HOST = "topcineema.cc"
 
-    private const val PREFS_NAME = "topcinema_site_urls_v1"
+    private val BASE_SITE_HOSTS = setOf(
+        PRIMARY_HOST,
+        "www.$PRIMARY_HOST",
+        "topcinema.io",
+        "www.topcinema.io",
+    )
+
+    // Bump the preference namespace so an origin discovered for the retired default is not reused.
+    private const val PREFS_NAME = "topcinema_site_urls_v2"
     private const val KEY_MAIN_ORIGIN = "main_origin"
     private const val KEY_KNOWN_HOSTS = "known_hosts"
     private const val DISCOVERY_TIMEOUT_MS = 18_000L
@@ -46,7 +54,7 @@ internal object TopCinemaRedirectResolver {
     private var activeMainOrigin: String = DEFAULT_MAIN_URL
 
     private val knownHosts = ConcurrentHashMap.newKeySet<String>().apply {
-        add(PRIMARY_HOST)
+        addAll(BASE_SITE_HOSTS)
     }
     private val discoveryMutex = Mutex()
     private val discoveryScheduleLock = Any()
@@ -83,8 +91,8 @@ internal object TopCinemaRedirectResolver {
     /**
      * Starts redirect discovery in the background when its cache is stale. The current origin is
      * returned immediately by [currentMainOrigin], so homepage requests never wait for WebView.
-     * Discovery still follows the canonical topcinema.io entry point in a hidden WebView, which
-     * catches browser-side as well as HTTP redirects without pinning a final domain.
+     * Discovery follows the configured topcineema.cc entry point in a hidden WebView, which catches
+     * browser-side as well as HTTP redirects without pinning a final domain.
      */
     fun discoverCurrentMainOriginIfNeeded() {
         val now = SystemClock.elapsedRealtime()

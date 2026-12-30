@@ -8,25 +8,25 @@ class TopCinemaStreamTapeSupportTest {
     @Test
     fun sendsOnlyTheTopCinemaOriginAsTheEmbedReferer() {
         assertEquals(
-            "https://topcinemaa.here/",
+            "https://topcineema.cc/",
             TopCinemaStreamTapeSupport.pageReferer(
-                "https://topcinemaa.here/series/example/watch/?season=1#player"
+                "https://topcineema.cc/series/example/watch/?season=1#player"
             )
         )
         assertEquals(
-            "http://topcinemaa.here/",
-            TopCinemaStreamTapeSupport.pageReferer("http://topcinemaa.here/watch")
+            "http://topcineema.cc/",
+            TopCinemaStreamTapeSupport.pageReferer("http://topcineema.cc/watch")
         )
     }
 
     @Test
     fun usesTheObservedTopCinemaOriginWhenNoRefererIsAvailable() {
         assertEquals(
-            "https://topcinemaa.here/",
+            "https://topcineema.cc/",
             TopCinemaStreamTapeSupport.pageReferer(null)
         )
         assertEquals(
-            "https://topcinemaa.here/",
+            "https://topcineema.cc/",
             TopCinemaStreamTapeSupport.pageReferer("not a valid URL")
         )
     }

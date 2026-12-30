@@ -7,9 +7,37 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class TopCinemaUrlToolsTest {
-    private val primaryHost = "topcinema.io"
-    private val activeOrigin = "https://topcinema-new.example"
-    private val knownHosts = setOf("topcinema.io", "topcinema-old.example")
+    private val primaryHost = "topcineema.cc"
+    private val activeOrigin = "https://topcineema.cc"
+    private val knownHosts = setOf(
+        "topcineema.cc",
+        "www.topcineema.cc",
+        "topcinema.io",
+        "www.topcinema.io",
+    )
+
+    @Test
+    fun usesTheNewTopCinemaDomainAsTheCanonicalOrigin() {
+        assertEquals(activeOrigin, TopCinemaRedirectResolver.DEFAULT_MAIN_URL)
+        assertEquals(primaryHost, TopCinemaRedirectResolver.PRIMARY_HOST)
+        assertEquals(
+            "$activeOrigin/movie/example/",
+            TopCinemaUrlTools.resolveSiteUrl(
+                "https://www.topcineema.cc/movie/example/",
+                activeOrigin,
+                primaryHost,
+                knownHosts
+            )
+        )
+        assertTrue(
+            TopCinemaUrlTools.isSiteUrl(
+                "$activeOrigin/movie/example/",
+                activeOrigin,
+                primaryHost,
+                knownHosts
+            )
+        )
+    }
 
     @Test
     fun extractsAnyHttpOrHttpsRedirectOriginAndDropsItsPath() {
@@ -30,7 +58,7 @@ class TopCinemaUrlToolsTest {
         assertEquals(
             "$activeOrigin/series/example/?season=2#episodes",
             TopCinemaUrlTools.resolveSiteUrl(
-                "https://topcinema-old.example/series/example/?season=2#episodes",
+                "https://topcinema.io/series/example/?season=2#episodes",
                 activeOrigin,
                 primaryHost,
                 knownHosts
@@ -69,7 +97,7 @@ class TopCinemaUrlToolsTest {
     fun checksExactKnownHostsAndAppendsPlaybackRoutesWithoutLosingQueries() {
         assertTrue(
             TopCinemaUrlTools.isSiteUrl(
-                "https://topcinema-old.example/movie/example/",
+                "https://topcinema.io/movie/example/",
                 activeOrigin,
                 primaryHost,
                 knownHosts
