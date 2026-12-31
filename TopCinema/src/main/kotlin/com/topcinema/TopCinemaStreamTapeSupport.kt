@@ -4,7 +4,7 @@ import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
 /** Small, deterministic pieces of Streamtape embed handling, separated for unit testing. */
 internal object TopCinemaStreamTapeSupport {
-    private const val FALLBACK_REFERER = "https://topcinemaa.here/"
+    private val FALLBACK_REFERER = "${TopCinemaRedirectResolver.DEFAULT_MAIN_URL}/"
     private const val BOTLINK_MARKER = "botlink').innerHTML"
 
     /** Match the browser's cross-site referrer policy: send the TopCinema origin, not its page path. */

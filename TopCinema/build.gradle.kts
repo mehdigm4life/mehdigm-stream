@@ -1,4 +1,4 @@
-version = 16
+version = 17
 
 cloudstream {
     description = "مشاهدة وتحميل الأفلام والمسلسلات الأجنبية والآسيوية والأنمي مع دعم كل سيرفرات الموقع."
@@ -13,7 +13,7 @@ cloudstream {
         "Anime"
     )
 
-    iconUrl = "https://topcinema.io/wp-content/uploads/2023/05/cropped-icon-192x192.png"
+    iconUrl = "https://topcineema.cc/wp-content/uploads/2023/05/cropped-icon-192x192.png"
 }
 
 dependencies {
